@@ -1,0 +1,245 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+DECL_RW_BUF(0, b0); // trellis uint32
+DECL_RW_BUF(1, b1); // xh float
+DECL_RW_BUF(2, b2); // partials out
+DECL_RW_BUF(3, b_lut);
+// Push: u0=M(<=4), u1=K, u2=N, u3=bits, u4=KSPLIT, u5=tr_u32_off, u6=x_float_off, u7=part_float_off,
+//       u9=nt_stride, u10=x_row_stride, u11=cb. Grid: gx=ceil(N/128), gy=KSPLIT, gz=1. WG=256 (8 waves).
+
+layout(local_size_x = 256) in;
+
+float mcg_fast(uint w) {
+    uint y = ((w * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+    f16vec2 hv = f16vec2(unpackHalf2x16(y));
+    float16_t s = hv.x + hv.y;
+    return float(s);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint q = lane & 3u;
+    uint r0 = 2u * q;
+    uint M = min(p.u0, 4u), K = p.u1, N = p.u2, bits = p.u3;
+    uint KSPLIT = max(1u, p.u4);
+    uint cb = p.u11;
+    uint tr_off = p.u5, x_off = p.u6, part_off = p.u7;
+    uint x_stride = p.u10 != 0u ? p.u10 : K;
+    uint nt_stride = p.u9 != 0u ? p.u9 : (N / 16u);
+    uint b = gl_WorkGroupID.x * 8u + wave;
+    uint W = 8u * bits, T = W;
+    int sbit = int((8u * lane + 1u) * bits) - 16;
+    int dw = (sbit - 1 >= 0) ? ((sbit - 1) / 32) : (-((32 - sbit) / 32));
+    int Tw = int(T);
+    int d0i = ((dw % Tw) + Tw) % Tw;
+    uint d0 = uint(d0i);
+    uint d1 = d0 + 1u; if (d1 >= T) d1 -= T;
+    uint d2 = d0 + 2u; if (d2 >= T) d2 -= T;
+    uint shift = uint(sbit - dw * 32);
+    uint kt_count = K / 16u;
+    uint kt_per_split = (kt_count + KSPLIT - 1u) / KSPLIT;
+    uint kt_start = gl_WorkGroupID.y * kt_per_split;
+    uint kt_end = min(kt_count, kt_start + kt_per_split);
+    uint a0 = 0u, a1 = 0u, a2 = 0u;
+    uint a3 = 0u, a4 = 0u, a5 = 0u;
+    uint a6 = 0u, a7 = 0u, a8 = 0u;
+    uint a9 = 0u, a10 = 0u, a11 = 0u;
+    float acc0_0 = 0.0f, acc0_1 = 0.0f;
+    float acc1_0 = 0.0f, acc1_1 = 0.0f;
+    float acc2_0 = 0.0f, acc2_1 = 0.0f;
+    float acc3_0 = 0.0f, acc3_1 = 0.0f;
+    if (kt_start < kt_end && b < nt_stride) {
+        a0 = b0.data[(tr_off + (min(kt_start + 0u, kt_end - 1u) * nt_stride + b) * W) + d0]; a1 = b0.data[(tr_off + (min(kt_start + 0u, kt_end - 1u) * nt_stride + b) * W) + d1]; a2 = b0.data[(tr_off + (min(kt_start + 0u, kt_end - 1u) * nt_stride + b) * W) + d2];
+        a3 = b0.data[(tr_off + (min(kt_start + 1u, kt_end - 1u) * nt_stride + b) * W) + d0]; a4 = b0.data[(tr_off + (min(kt_start + 1u, kt_end - 1u) * nt_stride + b) * W) + d1]; a5 = b0.data[(tr_off + (min(kt_start + 1u, kt_end - 1u) * nt_stride + b) * W) + d2];
+        a6 = b0.data[(tr_off + (min(kt_start + 2u, kt_end - 1u) * nt_stride + b) * W) + d0]; a7 = b0.data[(tr_off + (min(kt_start + 2u, kt_end - 1u) * nt_stride + b) * W) + d1]; a8 = b0.data[(tr_off + (min(kt_start + 2u, kt_end - 1u) * nt_stride + b) * W) + d2];
+        a9 = b0.data[(tr_off + (min(kt_start + 3u, kt_end - 1u) * nt_stride + b) * W) + d0]; a10 = b0.data[(tr_off + (min(kt_start + 3u, kt_end - 1u) * nt_stride + b) * W) + d1]; a11 = b0.data[(tr_off + (min(kt_start + 3u, kt_end - 1u) * nt_stride + b) * W) + d2];
+        for (uint t = kt_start; t < kt_end; t += 4u) {
+            uint n0 = b0.data[(tr_off + (min(t + 4u, kt_end - 1u) * nt_stride + b) * W) + d0], n1 = b0.data[(tr_off + (min(t + 4u, kt_end - 1u) * nt_stride + b) * W) + d1], n2 = b0.data[(tr_off + (min(t + 4u, kt_end - 1u) * nt_stride + b) * W) + d2];
+            uint n3 = b0.data[(tr_off + (min(t + 5u, kt_end - 1u) * nt_stride + b) * W) + d0], n4 = b0.data[(tr_off + (min(t + 5u, kt_end - 1u) * nt_stride + b) * W) + d1], n5 = b0.data[(tr_off + (min(t + 5u, kt_end - 1u) * nt_stride + b) * W) + d2];
+            uint n6 = b0.data[(tr_off + (min(t + 6u, kt_end - 1u) * nt_stride + b) * W) + d0], n7 = b0.data[(tr_off + (min(t + 6u, kt_end - 1u) * nt_stride + b) * W) + d1], n8 = b0.data[(tr_off + (min(t + 6u, kt_end - 1u) * nt_stride + b) * W) + d2];
+            uint n9 = b0.data[(tr_off + (min(t + 7u, kt_end - 1u) * nt_stride + b) * W) + d0], n10 = b0.data[(tr_off + (min(t + 7u, kt_end - 1u) * nt_stride + b) * W) + d1], n11 = b0.data[(tr_off + (min(t + 7u, kt_end - 1u) * nt_stride + b) * W) + d2];
+            if (t + 0u < kt_end) {
+        uint s32_s0 = 32u - shift;
+        uint a0_s0 = ((s32_s0) == 0u ? a1 : ((a1 >> s32_s0) | (a0 << (32u - s32_s0))));
+        uint a1_s0 = ((s32_s0) == 0u ? a2 : ((a2 >> s32_s0) | (a1 << (32u - s32_s0))));
+        uint a2_s0 = (s32_s0 == 0u ? 0u : (a2 << (32u - s32_s0)));
+        uint st_s0_0 = ((0u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (0u * bits + 16u))) : (((0u * bits + 16u) <= 64u) ? (((64u - (0u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (0u * bits + 16u))) | (a0_s0 << (32u - (64u - (0u * bits + 16u)))))) : (((96u - (0u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (0u * bits + 16u))) | (a1_s0 << (32u - (96u - (0u * bits + 16u)))))));
+        uint cd_s0_0 = st_s0_0 & 0xffffu;
+        float wv_s0_0 = (cb == 1u) ? mcg_fast(cd_s0_0) : decode_cb(cd_s0_0, int(cb));
+        uint st_s0_1 = ((1u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (1u * bits + 16u))) : (((1u * bits + 16u) <= 64u) ? (((64u - (1u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (1u * bits + 16u))) | (a0_s0 << (32u - (64u - (1u * bits + 16u)))))) : (((96u - (1u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (1u * bits + 16u))) | (a1_s0 << (32u - (96u - (1u * bits + 16u)))))));
+        uint cd_s0_1 = st_s0_1 & 0xffffu;
+        float wv_s0_1 = (cb == 1u) ? mcg_fast(cd_s0_1) : decode_cb(cd_s0_1, int(cb));
+        uint st_s0_2 = ((2u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (2u * bits + 16u))) : (((2u * bits + 16u) <= 64u) ? (((64u - (2u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (2u * bits + 16u))) | (a0_s0 << (32u - (64u - (2u * bits + 16u)))))) : (((96u - (2u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (2u * bits + 16u))) | (a1_s0 << (32u - (96u - (2u * bits + 16u)))))));
+        uint cd_s0_2 = st_s0_2 & 0xffffu;
+        float wv_s0_2 = (cb == 1u) ? mcg_fast(cd_s0_2) : decode_cb(cd_s0_2, int(cb));
+        uint st_s0_3 = ((3u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (3u * bits + 16u))) : (((3u * bits + 16u) <= 64u) ? (((64u - (3u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (3u * bits + 16u))) | (a0_s0 << (32u - (64u - (3u * bits + 16u)))))) : (((96u - (3u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (3u * bits + 16u))) | (a1_s0 << (32u - (96u - (3u * bits + 16u)))))));
+        uint cd_s0_3 = st_s0_3 & 0xffffu;
+        float wv_s0_3 = (cb == 1u) ? mcg_fast(cd_s0_3) : decode_cb(cd_s0_3, int(cb));
+        uint st_s0_4 = ((4u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (4u * bits + 16u))) : (((4u * bits + 16u) <= 64u) ? (((64u - (4u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (4u * bits + 16u))) | (a0_s0 << (32u - (64u - (4u * bits + 16u)))))) : (((96u - (4u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (4u * bits + 16u))) | (a1_s0 << (32u - (96u - (4u * bits + 16u)))))));
+        uint cd_s0_4 = st_s0_4 & 0xffffu;
+        float wv_s0_4 = (cb == 1u) ? mcg_fast(cd_s0_4) : decode_cb(cd_s0_4, int(cb));
+        uint st_s0_5 = ((5u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (5u * bits + 16u))) : (((5u * bits + 16u) <= 64u) ? (((64u - (5u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (5u * bits + 16u))) | (a0_s0 << (32u - (64u - (5u * bits + 16u)))))) : (((96u - (5u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (5u * bits + 16u))) | (a1_s0 << (32u - (96u - (5u * bits + 16u)))))));
+        uint cd_s0_5 = st_s0_5 & 0xffffu;
+        float wv_s0_5 = (cb == 1u) ? mcg_fast(cd_s0_5) : decode_cb(cd_s0_5, int(cb));
+        uint st_s0_6 = ((6u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (6u * bits + 16u))) : (((6u * bits + 16u) <= 64u) ? (((64u - (6u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (6u * bits + 16u))) | (a0_s0 << (32u - (64u - (6u * bits + 16u)))))) : (((96u - (6u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (6u * bits + 16u))) | (a1_s0 << (32u - (96u - (6u * bits + 16u)))))));
+        uint cd_s0_6 = st_s0_6 & 0xffffu;
+        float wv_s0_6 = (cb == 1u) ? mcg_fast(cd_s0_6) : decode_cb(cd_s0_6, int(cb));
+        uint st_s0_7 = ((7u * bits + 16u) <= 32u) ? (a0_s0 >> (32u - (7u * bits + 16u))) : (((7u * bits + 16u) <= 64u) ? (((64u - (7u * bits + 16u))) == 0u ? a1_s0 : ((a1_s0 >> (64u - (7u * bits + 16u))) | (a0_s0 << (32u - (64u - (7u * bits + 16u)))))) : (((96u - (7u * bits + 16u))) == 0u ? a2_s0 : ((a2_s0 >> (96u - (7u * bits + 16u))) | (a1_s0 << (32u - (96u - (7u * bits + 16u)))))));
+        uint cd_s0_7 = st_s0_7 & 0xffffu;
+        float wv_s0_7 = (cb == 1u) ? mcg_fast(cd_s0_7) : decode_cb(cd_s0_7, int(cb));
+                float x00 = uintBitsToFloat(b1.data[x_off + ((t + 0u) * 16u + r0)]), x01 = uintBitsToFloat(b1.data[x_off + ((t + 0u) * 16u + r0) + 1u]);
+                float x10 = uintBitsToFloat(b1.data[x_off + ((t + 0u) * 16u + r0) + 8u]), x11 = uintBitsToFloat(b1.data[x_off + ((t + 0u) * 16u + r0) + 9u]);
+                acc0_0 += wv_s0_0*x00 + wv_s0_1*x01 + wv_s0_2*x10 + wv_s0_3*x11;
+                acc0_1 += wv_s0_4*x00 + wv_s0_5*x01 + wv_s0_6*x10 + wv_s0_7*x11;
+                if (M >= 2u) { float y00=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 0u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 0u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 0u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 0u) * 16u + r0) + 9u]); acc1_0 += wv_s0_0*y00 + wv_s0_1*y01 + wv_s0_2*y10 + wv_s0_3*y11; acc1_1 += wv_s0_4*y00 + wv_s0_5*y01 + wv_s0_6*y10 + wv_s0_7*y11; }
+                if (M >= 3u) { float y00=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 0u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 0u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 0u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 0u) * 16u + r0) + 9u]); acc2_0 += wv_s0_0*y00 + wv_s0_1*y01 + wv_s0_2*y10 + wv_s0_3*y11; acc2_1 += wv_s0_4*y00 + wv_s0_5*y01 + wv_s0_6*y10 + wv_s0_7*y11; }
+                if (M >= 4u) { float y00=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 0u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 0u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 0u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 0u) * 16u + r0) + 9u]); acc3_0 += wv_s0_0*y00 + wv_s0_1*y01 + wv_s0_2*y10 + wv_s0_3*y11; acc3_1 += wv_s0_4*y00 + wv_s0_5*y01 + wv_s0_6*y10 + wv_s0_7*y11; }
+            }
+            if (t + 1u < kt_end) {
+        uint s32_s1 = 32u - shift;
+        uint a0_s1 = ((s32_s1) == 0u ? a4 : ((a4 >> s32_s1) | (a3 << (32u - s32_s1))));
+        uint a1_s1 = ((s32_s1) == 0u ? a5 : ((a5 >> s32_s1) | (a4 << (32u - s32_s1))));
+        uint a2_s1 = (s32_s1 == 0u ? 0u : (a5 << (32u - s32_s1)));
+        uint st_s1_0 = ((0u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (0u * bits + 16u))) : (((0u * bits + 16u) <= 64u) ? (((64u - (0u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (0u * bits + 16u))) | (a0_s1 << (32u - (64u - (0u * bits + 16u)))))) : (((96u - (0u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (0u * bits + 16u))) | (a1_s1 << (32u - (96u - (0u * bits + 16u)))))));
+        uint cd_s1_0 = st_s1_0 & 0xffffu;
+        float wv_s1_0 = (cb == 1u) ? mcg_fast(cd_s1_0) : decode_cb(cd_s1_0, int(cb));
+        uint st_s1_1 = ((1u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (1u * bits + 16u))) : (((1u * bits + 16u) <= 64u) ? (((64u - (1u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (1u * bits + 16u))) | (a0_s1 << (32u - (64u - (1u * bits + 16u)))))) : (((96u - (1u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (1u * bits + 16u))) | (a1_s1 << (32u - (96u - (1u * bits + 16u)))))));
+        uint cd_s1_1 = st_s1_1 & 0xffffu;
+        float wv_s1_1 = (cb == 1u) ? mcg_fast(cd_s1_1) : decode_cb(cd_s1_1, int(cb));
+        uint st_s1_2 = ((2u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (2u * bits + 16u))) : (((2u * bits + 16u) <= 64u) ? (((64u - (2u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (2u * bits + 16u))) | (a0_s1 << (32u - (64u - (2u * bits + 16u)))))) : (((96u - (2u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (2u * bits + 16u))) | (a1_s1 << (32u - (96u - (2u * bits + 16u)))))));
+        uint cd_s1_2 = st_s1_2 & 0xffffu;
+        float wv_s1_2 = (cb == 1u) ? mcg_fast(cd_s1_2) : decode_cb(cd_s1_2, int(cb));
+        uint st_s1_3 = ((3u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (3u * bits + 16u))) : (((3u * bits + 16u) <= 64u) ? (((64u - (3u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (3u * bits + 16u))) | (a0_s1 << (32u - (64u - (3u * bits + 16u)))))) : (((96u - (3u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (3u * bits + 16u))) | (a1_s1 << (32u - (96u - (3u * bits + 16u)))))));
+        uint cd_s1_3 = st_s1_3 & 0xffffu;
+        float wv_s1_3 = (cb == 1u) ? mcg_fast(cd_s1_3) : decode_cb(cd_s1_3, int(cb));
+        uint st_s1_4 = ((4u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (4u * bits + 16u))) : (((4u * bits + 16u) <= 64u) ? (((64u - (4u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (4u * bits + 16u))) | (a0_s1 << (32u - (64u - (4u * bits + 16u)))))) : (((96u - (4u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (4u * bits + 16u))) | (a1_s1 << (32u - (96u - (4u * bits + 16u)))))));
+        uint cd_s1_4 = st_s1_4 & 0xffffu;
+        float wv_s1_4 = (cb == 1u) ? mcg_fast(cd_s1_4) : decode_cb(cd_s1_4, int(cb));
+        uint st_s1_5 = ((5u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (5u * bits + 16u))) : (((5u * bits + 16u) <= 64u) ? (((64u - (5u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (5u * bits + 16u))) | (a0_s1 << (32u - (64u - (5u * bits + 16u)))))) : (((96u - (5u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (5u * bits + 16u))) | (a1_s1 << (32u - (96u - (5u * bits + 16u)))))));
+        uint cd_s1_5 = st_s1_5 & 0xffffu;
+        float wv_s1_5 = (cb == 1u) ? mcg_fast(cd_s1_5) : decode_cb(cd_s1_5, int(cb));
+        uint st_s1_6 = ((6u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (6u * bits + 16u))) : (((6u * bits + 16u) <= 64u) ? (((64u - (6u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (6u * bits + 16u))) | (a0_s1 << (32u - (64u - (6u * bits + 16u)))))) : (((96u - (6u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (6u * bits + 16u))) | (a1_s1 << (32u - (96u - (6u * bits + 16u)))))));
+        uint cd_s1_6 = st_s1_6 & 0xffffu;
+        float wv_s1_6 = (cb == 1u) ? mcg_fast(cd_s1_6) : decode_cb(cd_s1_6, int(cb));
+        uint st_s1_7 = ((7u * bits + 16u) <= 32u) ? (a0_s1 >> (32u - (7u * bits + 16u))) : (((7u * bits + 16u) <= 64u) ? (((64u - (7u * bits + 16u))) == 0u ? a1_s1 : ((a1_s1 >> (64u - (7u * bits + 16u))) | (a0_s1 << (32u - (64u - (7u * bits + 16u)))))) : (((96u - (7u * bits + 16u))) == 0u ? a2_s1 : ((a2_s1 >> (96u - (7u * bits + 16u))) | (a1_s1 << (32u - (96u - (7u * bits + 16u)))))));
+        uint cd_s1_7 = st_s1_7 & 0xffffu;
+        float wv_s1_7 = (cb == 1u) ? mcg_fast(cd_s1_7) : decode_cb(cd_s1_7, int(cb));
+                float x00 = uintBitsToFloat(b1.data[x_off + ((t + 1u) * 16u + r0)]), x01 = uintBitsToFloat(b1.data[x_off + ((t + 1u) * 16u + r0) + 1u]);
+                float x10 = uintBitsToFloat(b1.data[x_off + ((t + 1u) * 16u + r0) + 8u]), x11 = uintBitsToFloat(b1.data[x_off + ((t + 1u) * 16u + r0) + 9u]);
+                acc0_0 += wv_s1_0*x00 + wv_s1_1*x01 + wv_s1_2*x10 + wv_s1_3*x11;
+                acc0_1 += wv_s1_4*x00 + wv_s1_5*x01 + wv_s1_6*x10 + wv_s1_7*x11;
+                if (M >= 2u) { float y00=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 1u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 1u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 1u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 1u) * 16u + r0) + 9u]); acc1_0 += wv_s1_0*y00 + wv_s1_1*y01 + wv_s1_2*y10 + wv_s1_3*y11; acc1_1 += wv_s1_4*y00 + wv_s1_5*y01 + wv_s1_6*y10 + wv_s1_7*y11; }
+                if (M >= 3u) { float y00=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 1u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 1u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 1u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 1u) * 16u + r0) + 9u]); acc2_0 += wv_s1_0*y00 + wv_s1_1*y01 + wv_s1_2*y10 + wv_s1_3*y11; acc2_1 += wv_s1_4*y00 + wv_s1_5*y01 + wv_s1_6*y10 + wv_s1_7*y11; }
+                if (M >= 4u) { float y00=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 1u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 1u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 1u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 1u) * 16u + r0) + 9u]); acc3_0 += wv_s1_0*y00 + wv_s1_1*y01 + wv_s1_2*y10 + wv_s1_3*y11; acc3_1 += wv_s1_4*y00 + wv_s1_5*y01 + wv_s1_6*y10 + wv_s1_7*y11; }
+            }
+            if (t + 2u < kt_end) {
+        uint s32_s2 = 32u - shift;
+        uint a0_s2 = ((s32_s2) == 0u ? a7 : ((a7 >> s32_s2) | (a6 << (32u - s32_s2))));
+        uint a1_s2 = ((s32_s2) == 0u ? a8 : ((a8 >> s32_s2) | (a7 << (32u - s32_s2))));
+        uint a2_s2 = (s32_s2 == 0u ? 0u : (a8 << (32u - s32_s2)));
+        uint st_s2_0 = ((0u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (0u * bits + 16u))) : (((0u * bits + 16u) <= 64u) ? (((64u - (0u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (0u * bits + 16u))) | (a0_s2 << (32u - (64u - (0u * bits + 16u)))))) : (((96u - (0u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (0u * bits + 16u))) | (a1_s2 << (32u - (96u - (0u * bits + 16u)))))));
+        uint cd_s2_0 = st_s2_0 & 0xffffu;
+        float wv_s2_0 = (cb == 1u) ? mcg_fast(cd_s2_0) : decode_cb(cd_s2_0, int(cb));
+        uint st_s2_1 = ((1u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (1u * bits + 16u))) : (((1u * bits + 16u) <= 64u) ? (((64u - (1u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (1u * bits + 16u))) | (a0_s2 << (32u - (64u - (1u * bits + 16u)))))) : (((96u - (1u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (1u * bits + 16u))) | (a1_s2 << (32u - (96u - (1u * bits + 16u)))))));
+        uint cd_s2_1 = st_s2_1 & 0xffffu;
+        float wv_s2_1 = (cb == 1u) ? mcg_fast(cd_s2_1) : decode_cb(cd_s2_1, int(cb));
+        uint st_s2_2 = ((2u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (2u * bits + 16u))) : (((2u * bits + 16u) <= 64u) ? (((64u - (2u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (2u * bits + 16u))) | (a0_s2 << (32u - (64u - (2u * bits + 16u)))))) : (((96u - (2u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (2u * bits + 16u))) | (a1_s2 << (32u - (96u - (2u * bits + 16u)))))));
+        uint cd_s2_2 = st_s2_2 & 0xffffu;
+        float wv_s2_2 = (cb == 1u) ? mcg_fast(cd_s2_2) : decode_cb(cd_s2_2, int(cb));
+        uint st_s2_3 = ((3u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (3u * bits + 16u))) : (((3u * bits + 16u) <= 64u) ? (((64u - (3u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (3u * bits + 16u))) | (a0_s2 << (32u - (64u - (3u * bits + 16u)))))) : (((96u - (3u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (3u * bits + 16u))) | (a1_s2 << (32u - (96u - (3u * bits + 16u)))))));
+        uint cd_s2_3 = st_s2_3 & 0xffffu;
+        float wv_s2_3 = (cb == 1u) ? mcg_fast(cd_s2_3) : decode_cb(cd_s2_3, int(cb));
+        uint st_s2_4 = ((4u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (4u * bits + 16u))) : (((4u * bits + 16u) <= 64u) ? (((64u - (4u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (4u * bits + 16u))) | (a0_s2 << (32u - (64u - (4u * bits + 16u)))))) : (((96u - (4u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (4u * bits + 16u))) | (a1_s2 << (32u - (96u - (4u * bits + 16u)))))));
+        uint cd_s2_4 = st_s2_4 & 0xffffu;
+        float wv_s2_4 = (cb == 1u) ? mcg_fast(cd_s2_4) : decode_cb(cd_s2_4, int(cb));
+        uint st_s2_5 = ((5u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (5u * bits + 16u))) : (((5u * bits + 16u) <= 64u) ? (((64u - (5u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (5u * bits + 16u))) | (a0_s2 << (32u - (64u - (5u * bits + 16u)))))) : (((96u - (5u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (5u * bits + 16u))) | (a1_s2 << (32u - (96u - (5u * bits + 16u)))))));
+        uint cd_s2_5 = st_s2_5 & 0xffffu;
+        float wv_s2_5 = (cb == 1u) ? mcg_fast(cd_s2_5) : decode_cb(cd_s2_5, int(cb));
+        uint st_s2_6 = ((6u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (6u * bits + 16u))) : (((6u * bits + 16u) <= 64u) ? (((64u - (6u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (6u * bits + 16u))) | (a0_s2 << (32u - (64u - (6u * bits + 16u)))))) : (((96u - (6u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (6u * bits + 16u))) | (a1_s2 << (32u - (96u - (6u * bits + 16u)))))));
+        uint cd_s2_6 = st_s2_6 & 0xffffu;
+        float wv_s2_6 = (cb == 1u) ? mcg_fast(cd_s2_6) : decode_cb(cd_s2_6, int(cb));
+        uint st_s2_7 = ((7u * bits + 16u) <= 32u) ? (a0_s2 >> (32u - (7u * bits + 16u))) : (((7u * bits + 16u) <= 64u) ? (((64u - (7u * bits + 16u))) == 0u ? a1_s2 : ((a1_s2 >> (64u - (7u * bits + 16u))) | (a0_s2 << (32u - (64u - (7u * bits + 16u)))))) : (((96u - (7u * bits + 16u))) == 0u ? a2_s2 : ((a2_s2 >> (96u - (7u * bits + 16u))) | (a1_s2 << (32u - (96u - (7u * bits + 16u)))))));
+        uint cd_s2_7 = st_s2_7 & 0xffffu;
+        float wv_s2_7 = (cb == 1u) ? mcg_fast(cd_s2_7) : decode_cb(cd_s2_7, int(cb));
+                float x00 = uintBitsToFloat(b1.data[x_off + ((t + 2u) * 16u + r0)]), x01 = uintBitsToFloat(b1.data[x_off + ((t + 2u) * 16u + r0) + 1u]);
+                float x10 = uintBitsToFloat(b1.data[x_off + ((t + 2u) * 16u + r0) + 8u]), x11 = uintBitsToFloat(b1.data[x_off + ((t + 2u) * 16u + r0) + 9u]);
+                acc0_0 += wv_s2_0*x00 + wv_s2_1*x01 + wv_s2_2*x10 + wv_s2_3*x11;
+                acc0_1 += wv_s2_4*x00 + wv_s2_5*x01 + wv_s2_6*x10 + wv_s2_7*x11;
+                if (M >= 2u) { float y00=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 2u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 2u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 2u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 2u) * 16u + r0) + 9u]); acc1_0 += wv_s2_0*y00 + wv_s2_1*y01 + wv_s2_2*y10 + wv_s2_3*y11; acc1_1 += wv_s2_4*y00 + wv_s2_5*y01 + wv_s2_6*y10 + wv_s2_7*y11; }
+                if (M >= 3u) { float y00=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 2u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 2u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 2u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 2u) * 16u + r0) + 9u]); acc2_0 += wv_s2_0*y00 + wv_s2_1*y01 + wv_s2_2*y10 + wv_s2_3*y11; acc2_1 += wv_s2_4*y00 + wv_s2_5*y01 + wv_s2_6*y10 + wv_s2_7*y11; }
+                if (M >= 4u) { float y00=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 2u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 2u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 2u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 2u) * 16u + r0) + 9u]); acc3_0 += wv_s2_0*y00 + wv_s2_1*y01 + wv_s2_2*y10 + wv_s2_3*y11; acc3_1 += wv_s2_4*y00 + wv_s2_5*y01 + wv_s2_6*y10 + wv_s2_7*y11; }
+            }
+            if (t + 3u < kt_end) {
+        uint s32_s3 = 32u - shift;
+        uint a0_s3 = ((s32_s3) == 0u ? a10 : ((a10 >> s32_s3) | (a9 << (32u - s32_s3))));
+        uint a1_s3 = ((s32_s3) == 0u ? a11 : ((a11 >> s32_s3) | (a10 << (32u - s32_s3))));
+        uint a2_s3 = (s32_s3 == 0u ? 0u : (a11 << (32u - s32_s3)));
+        uint st_s3_0 = ((0u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (0u * bits + 16u))) : (((0u * bits + 16u) <= 64u) ? (((64u - (0u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (0u * bits + 16u))) | (a0_s3 << (32u - (64u - (0u * bits + 16u)))))) : (((96u - (0u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (0u * bits + 16u))) | (a1_s3 << (32u - (96u - (0u * bits + 16u)))))));
+        uint cd_s3_0 = st_s3_0 & 0xffffu;
+        float wv_s3_0 = (cb == 1u) ? mcg_fast(cd_s3_0) : decode_cb(cd_s3_0, int(cb));
+        uint st_s3_1 = ((1u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (1u * bits + 16u))) : (((1u * bits + 16u) <= 64u) ? (((64u - (1u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (1u * bits + 16u))) | (a0_s3 << (32u - (64u - (1u * bits + 16u)))))) : (((96u - (1u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (1u * bits + 16u))) | (a1_s3 << (32u - (96u - (1u * bits + 16u)))))));
+        uint cd_s3_1 = st_s3_1 & 0xffffu;
+        float wv_s3_1 = (cb == 1u) ? mcg_fast(cd_s3_1) : decode_cb(cd_s3_1, int(cb));
+        uint st_s3_2 = ((2u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (2u * bits + 16u))) : (((2u * bits + 16u) <= 64u) ? (((64u - (2u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (2u * bits + 16u))) | (a0_s3 << (32u - (64u - (2u * bits + 16u)))))) : (((96u - (2u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (2u * bits + 16u))) | (a1_s3 << (32u - (96u - (2u * bits + 16u)))))));
+        uint cd_s3_2 = st_s3_2 & 0xffffu;
+        float wv_s3_2 = (cb == 1u) ? mcg_fast(cd_s3_2) : decode_cb(cd_s3_2, int(cb));
+        uint st_s3_3 = ((3u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (3u * bits + 16u))) : (((3u * bits + 16u) <= 64u) ? (((64u - (3u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (3u * bits + 16u))) | (a0_s3 << (32u - (64u - (3u * bits + 16u)))))) : (((96u - (3u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (3u * bits + 16u))) | (a1_s3 << (32u - (96u - (3u * bits + 16u)))))));
+        uint cd_s3_3 = st_s3_3 & 0xffffu;
+        float wv_s3_3 = (cb == 1u) ? mcg_fast(cd_s3_3) : decode_cb(cd_s3_3, int(cb));
+        uint st_s3_4 = ((4u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (4u * bits + 16u))) : (((4u * bits + 16u) <= 64u) ? (((64u - (4u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (4u * bits + 16u))) | (a0_s3 << (32u - (64u - (4u * bits + 16u)))))) : (((96u - (4u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (4u * bits + 16u))) | (a1_s3 << (32u - (96u - (4u * bits + 16u)))))));
+        uint cd_s3_4 = st_s3_4 & 0xffffu;
+        float wv_s3_4 = (cb == 1u) ? mcg_fast(cd_s3_4) : decode_cb(cd_s3_4, int(cb));
+        uint st_s3_5 = ((5u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (5u * bits + 16u))) : (((5u * bits + 16u) <= 64u) ? (((64u - (5u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (5u * bits + 16u))) | (a0_s3 << (32u - (64u - (5u * bits + 16u)))))) : (((96u - (5u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (5u * bits + 16u))) | (a1_s3 << (32u - (96u - (5u * bits + 16u)))))));
+        uint cd_s3_5 = st_s3_5 & 0xffffu;
+        float wv_s3_5 = (cb == 1u) ? mcg_fast(cd_s3_5) : decode_cb(cd_s3_5, int(cb));
+        uint st_s3_6 = ((6u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (6u * bits + 16u))) : (((6u * bits + 16u) <= 64u) ? (((64u - (6u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (6u * bits + 16u))) | (a0_s3 << (32u - (64u - (6u * bits + 16u)))))) : (((96u - (6u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (6u * bits + 16u))) | (a1_s3 << (32u - (96u - (6u * bits + 16u)))))));
+        uint cd_s3_6 = st_s3_6 & 0xffffu;
+        float wv_s3_6 = (cb == 1u) ? mcg_fast(cd_s3_6) : decode_cb(cd_s3_6, int(cb));
+        uint st_s3_7 = ((7u * bits + 16u) <= 32u) ? (a0_s3 >> (32u - (7u * bits + 16u))) : (((7u * bits + 16u) <= 64u) ? (((64u - (7u * bits + 16u))) == 0u ? a1_s3 : ((a1_s3 >> (64u - (7u * bits + 16u))) | (a0_s3 << (32u - (64u - (7u * bits + 16u)))))) : (((96u - (7u * bits + 16u))) == 0u ? a2_s3 : ((a2_s3 >> (96u - (7u * bits + 16u))) | (a1_s3 << (32u - (96u - (7u * bits + 16u)))))));
+        uint cd_s3_7 = st_s3_7 & 0xffffu;
+        float wv_s3_7 = (cb == 1u) ? mcg_fast(cd_s3_7) : decode_cb(cd_s3_7, int(cb));
+                float x00 = uintBitsToFloat(b1.data[x_off + ((t + 3u) * 16u + r0)]), x01 = uintBitsToFloat(b1.data[x_off + ((t + 3u) * 16u + r0) + 1u]);
+                float x10 = uintBitsToFloat(b1.data[x_off + ((t + 3u) * 16u + r0) + 8u]), x11 = uintBitsToFloat(b1.data[x_off + ((t + 3u) * 16u + r0) + 9u]);
+                acc0_0 += wv_s3_0*x00 + wv_s3_1*x01 + wv_s3_2*x10 + wv_s3_3*x11;
+                acc0_1 += wv_s3_4*x00 + wv_s3_5*x01 + wv_s3_6*x10 + wv_s3_7*x11;
+                if (M >= 2u) { float y00=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 3u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 3u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 3u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 1u*x_stride + ((t + 3u) * 16u + r0) + 9u]); acc1_0 += wv_s3_0*y00 + wv_s3_1*y01 + wv_s3_2*y10 + wv_s3_3*y11; acc1_1 += wv_s3_4*y00 + wv_s3_5*y01 + wv_s3_6*y10 + wv_s3_7*y11; }
+                if (M >= 3u) { float y00=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 3u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 3u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 3u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 2u*x_stride + ((t + 3u) * 16u + r0) + 9u]); acc2_0 += wv_s3_0*y00 + wv_s3_1*y01 + wv_s3_2*y10 + wv_s3_3*y11; acc2_1 += wv_s3_4*y00 + wv_s3_5*y01 + wv_s3_6*y10 + wv_s3_7*y11; }
+                if (M >= 4u) { float y00=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 3u) * 16u + r0)]), y01=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 3u) * 16u + r0) + 1u]), y10=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 3u) * 16u + r0) + 8u]), y11=uintBitsToFloat(b1.data[x_off + 3u*x_stride + ((t + 3u) * 16u + r0) + 9u]); acc3_0 += wv_s3_0*y00 + wv_s3_1*y01 + wv_s3_2*y10 + wv_s3_3*y11; acc3_1 += wv_s3_4*y00 + wv_s3_5*y01 + wv_s3_6*y10 + wv_s3_7*y11; }
+            }
+            a0 = n0;
+            a1 = n1;
+            a2 = n2;
+            a3 = n3;
+            a4 = n4;
+            a5 = n5;
+            a6 = n6;
+            a7 = n7;
+            a8 = n8;
+            a9 = n9;
+            a10 = n10;
+            a11 = n11;
+        }
+    }
+    acc0_0 += subgroupShuffleXor(acc0_0, 1u); acc0_0 += subgroupShuffleXor(acc0_0, 2u);
+    acc0_1 += subgroupShuffleXor(acc0_1, 1u); acc0_1 += subgroupShuffleXor(acc0_1, 2u);
+    acc1_0 += subgroupShuffleXor(acc1_0, 1u); acc1_0 += subgroupShuffleXor(acc1_0, 2u);
+    acc1_1 += subgroupShuffleXor(acc1_1, 1u); acc1_1 += subgroupShuffleXor(acc1_1, 2u);
+    acc2_0 += subgroupShuffleXor(acc2_0, 1u); acc2_0 += subgroupShuffleXor(acc2_0, 2u);
+    acc2_1 += subgroupShuffleXor(acc2_1, 1u); acc2_1 += subgroupShuffleXor(acc2_1, 2u);
+    acc3_0 += subgroupShuffleXor(acc3_0, 1u); acc3_0 += subgroupShuffleXor(acc3_0, 2u);
+    acc3_1 += subgroupShuffleXor(acc3_1, 1u); acc3_1 += subgroupShuffleXor(acc3_1, 2u);
+    uint col = b * 16u + (lane >> 2u);
+    if (q == 0u && col < N && b < nt_stride) {
+        b2.data[part_off + (gl_WorkGroupID.y * M + 0u) * N + col] = floatBitsToUint(acc0_0);
+        b2.data[part_off + (gl_WorkGroupID.y * M + 0u) * N + col + 8u] = floatBitsToUint(acc0_1);
+        if (M >= 2u) { b2.data[part_off + (gl_WorkGroupID.y * M + 1u) * N + col] = floatBitsToUint(acc1_0); b2.data[part_off + (gl_WorkGroupID.y * M + 1u) * N + col + 8u] = floatBitsToUint(acc1_1); }
+        if (M >= 3u) { b2.data[part_off + (gl_WorkGroupID.y * M + 2u) * N + col] = floatBitsToUint(acc2_0); b2.data[part_off + (gl_WorkGroupID.y * M + 2u) * N + col + 8u] = floatBitsToUint(acc2_1); }
+        if (M >= 4u) { b2.data[part_off + (gl_WorkGroupID.y * M + 3u) * N + col] = floatBitsToUint(acc3_0); b2.data[part_off + (gl_WorkGroupID.y * M + 3u) * N + col + 8u] = floatBitsToUint(acc3_1); }
+    }
+}

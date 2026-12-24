@@ -211,6 +211,83 @@ int main() {
         }
     }
 
+    // 3. lmhead_q8_gemv vs CPU reference on quantized rows (with nonzero x offset)
+    {
+        const uint32_t N = 500, K = 2048;
+        std::mt19937 rng(99);
+        std::vector<float> x(K, 0.0f), w_f(size_t(N) * K);
+        std::vector<float> xfull(K + 16, 0.0f);
+        for (auto& v : x) v = float(int(rng() % 200) - 100) * 0.01f;
+        for (uint32_t k = 0; k < K; ++k) xfull[16 + k] = x[k];
+        for (auto& v : w_f) v = float(int(rng() % 200) - 100) * 0.02f;
+        std::vector<uint8_t> wq(size_t(N) * K);
+        std::vector<float> sc(N);
+        std::vector<float> deq(size_t(N) * K);
+        for (uint32_t n = 0; n < N; ++n) {
+            float am = 1e-12f;
+            for (uint32_t k = 0; k < K; ++k) am = std::max(am, std::abs(w_f[size_t(n) * K + k]));
+            float s = am / 127.0f; sc[n] = s;
+            for (uint32_t k = 0; k < K; ++k) {
+                int q = int(std::lrint(w_f[size_t(n) * K + k] / s));
+                q = std::max(-127, std::min(127, q));
+                wq[size_t(n) * K + k] = uint8_t(int8_t(q));
+                deq[size_t(n) * K + k] = float(q) * s;
+            }
+        }
+        auto bx = ctx.create_buffer(xfull.size() * 4), bw = ctx.create_buffer(wq.size()), bsc = ctx.create_buffer(sc.size() * 4);
+        auto bo = ctx.create_buffer(N * 4);
+        ctx.upload(*bx, xfull.data(), xfull.size() * 4);
+        ctx.upload(*bw, wq.data(), wq.size());
+        ctx.upload(*bsc, sc.data(), sc.size() * 4);
+        P16 p{}; p.u[0] = K; p.u[1] = N; p.u[5] = 16;
+        ctx.run_simple("lmhead_q8_gemv", p.u, 64, (N + 7) / 8, 1, 1, {{bx.get(), 0}, {bw.get(), 0}, {bsc.get(), 0}, {bo.get(), 0}});
+        std::vector<float> got(N);
+        ctx.download(*bo, got.data(), got.size() * 4);
+        std::vector<float> ref(N);
+        double max_rel = 0.0;
+        for (uint32_t n = 0; n < N; ++n) {
+            float s = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) s += x[k] * float(int8_t(wq[size_t(n) * K + k]));
+            ref[n] = s * sc[n];
+            max_rel = std::max(max_rel, double(std::abs(ref[n] - got[n])) / (1.0 + std::abs(ref[n])));
+        }
+        std::printf("lmhead_q8_gemv relL2=%.3e max_rel=%.6f\n", rel_l2(got, ref), max_rel);
+        if (rel_l2(got, ref) > 1e-4f) ok = false;
+    }
+
+    // 4. exl3_gemv_wave vs exl3_gemv_fast partials across all bit widths 1..8 and M=1,2,3,4
+    {
+        std::mt19937 rng(2024);
+        for (uint32_t bits = 1; bits <= 8; ++bits) {
+            uint32_t K = 2048, N = 256, W = 8u * bits;
+            uint32_t nt = N / 16u;
+            std::vector<uint32_t> tr(size_t(K / 16u) * nt * W);
+            for (auto& v : tr) v = uint32_t(rng());
+            std::vector<uint32_t> lut(65536, 0x3c003c00u);
+            auto btr = ctx.create_buffer(tr.size() * 4), blut = ctx.create_buffer(lut.size() * 4);
+            ctx.upload(*btr, tr.data(), tr.size() * 4); ctx.upload(*blut, lut.data(), lut.size() * 4);
+            for (uint32_t M : {1u, 2u, 3u, 4u}) {
+                auto bx = ctx.create_buffer(size_t(M) * K * 4), bp1 = ctx.create_buffer(size_t(4) * M * N * 4), bp2 = ctx.create_buffer(size_t(4) * M * N * 4);
+                std::vector<float> xh(size_t(M) * K);
+                for (auto& v : xh) v = float(int(rng() % 100) - 50) * 0.02f;
+                ctx.upload(*bx, xh.data(), xh.size() * 4);
+                P16 pf{}; pf.u[0] = M; pf.u[1] = K; pf.u[2] = N; pf.u[3] = bits; pf.u[4] = 4; pf.u[5] = 0; pf.u[9] = nt; pf.u[10] = K; pf.u[11] = 1;
+                ctx.run_simple("exl3_gemv_fast", pf.u, 64, N / 64, 4, 1, {{btr.get(), 0}, {bx.get(), 0}, {bp1.get(), 0}, {blut.get(), 0}});
+                P16 pw = pf;
+                ctx.run_simple("exl3_gemv_wave", pw.u, 64, (N + 127) / 128, 4, 1, {{btr.get(), 0}, {bx.get(), 0}, {bp2.get(), 0}, {blut.get(), 0}});
+                std::vector<float> p1(size_t(4) * M * N), p2(size_t(4) * M * N);
+                ctx.download(*bp1, p1.data(), p1.size() * 4); ctx.download(*bp2, p2.data(), p2.size() * 4);
+                double rl = rel_l2(p2, p1);
+                double mx = 0.0; for (size_t i = 0; i < p1.size(); ++i) mx = std::max(mx, double(std::abs(p1[i] - p2[i])) / (1.0 + std::abs(p1[i])));
+                if (rl > 2e-5 || mx > 1e-4) {
+                    std::printf("exl3_gemv_wave FAIL bits=%u M=%u relL2=%.3e maxrel=%.5f\n", bits, M, rl, mx);
+                    ok = false;
+                }
+                if (M == 3) std::printf("exl3_gemv_wave bits=%u M=%u relL2=%.3e\n", bits, M, rl);
+            }
+        }
+    }
+
     std::printf("test_ported_kernels: %s\n", ok ? "PASS" : "FAIL");
     std::fflush(stdout);
     std::_Exit(ok ? 0 : 1);

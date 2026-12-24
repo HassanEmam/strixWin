@@ -196,6 +196,7 @@ private:
     void build_or_load_weights(const std::string& pack_cache_dir);
     void allocate_runtime_buffers();
     void build_hc_q8_weights();
+    void build_draft_q8_weights();
 
     void exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
                      GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M);
@@ -223,6 +224,9 @@ private:
     int64_t mtp_pending_tok_ = -1;
     uint32_t draft_v_cols_ = 98304, draft_tail_start_ = 247936;
     std::shared_ptr<GpuBuffer> draft_logits_buf_;
+    std::shared_ptr<GpuBuffer> draft_q8_buf_, draft_q8_scale_buf_;
+    uint32_t draft_q8_cols_ = 0;
+    bool draft_q8_ready_ = false;
     uint32_t mtp_kv_synced_pos_ = 0;
 
     std::vector<float> last_trunk_stacks_;

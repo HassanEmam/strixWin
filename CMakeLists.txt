@@ -125,3 +125,6 @@ target_link_libraries(test_ported_kernels PRIVATE strixwin_core)
 
 add_executable(bench_ported_kernels tests/bench_ported_kernels.cpp)
 target_link_libraries(bench_ported_kernels PRIVATE strixwin_core)
+
+add_executable(test_gemm_t64 tests/test_gemm_t64.cpp)
+target_link_libraries(test_gemm_t64 PRIVATE strixwin_core)

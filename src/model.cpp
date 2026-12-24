@@ -129,6 +129,7 @@ void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
     build_or_load_weights(pack_cache_dir);
     allocate_runtime_buffers();
     build_hc_q8_weights();
+    build_draft_q8_weights();
     reset_state();
 }
 
@@ -846,7 +847,45 @@ void Model::prof_section(const char* label, const std::function<void()>& fn) {
 void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
                         GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
     if (M == 0) return;
+    static const bool ne_fp16 = std::getenv("STRIXWIN_NE_FP16") != nullptr;
     static const bool ne_trellis = std::getenv("STRIXWIN_EXL3_TRELLIS") != nullptr;
+    static const bool old_prefill_gemv = std::getenv("STRIXWIN_OLD_PREFILL_GEMV") != nullptr;
+    if (!old_prefill_gemv && !ne_fp16 && M >= 64u && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u) {
+        P16 p{};
+        p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N; p.u[3] = in_off; p.u[4] = out_off;
+        p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
+        ctx_.record_dispatch("weff_gemm_t64", p.u, sizeof(p.u), (r.N + 63u) / 64u, (M + 63u) / 64u, 1,
+                             {{in_buf, 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}});
+        return;
+    }
+    if (!ne_fp16 && (ne_trellis || M <= 4u) && r.K % 128u == 0u && r.N % 16u == 0u && r.bits >= 1u && r.bits <= 8u) {
+        uint32_t kt_count = r.K / 16u;
+        uint32_t ks = (r.N >= 8192u) ? 4u : 8u;
+        ks = std::min(ks, std::max(1u, kt_count));
+        for (uint32_t mb = 0; mb < M; mb += 4u) {
+            uint32_t ms = std::min(4u, M - mb);
+            P16 hi{};
+            hi.u[0] = r.K; hi.u[1] = ms; hi.u[2] = in_off + mb * in_stride; hi.u[3] = r.suh_off; hi.u[4] = 0;
+            hi.u[5] = in_stride; hi.u[6] = r.K;
+            ctx_.record_dispatch("had_in", hi.u, sizeof(hi.u), (r.K + 127u) / 128u, ms, 1,
+                                 {{in_buf, 0}, {exl3_suh_buf_.get(), 0}, {xh_scratch_.get(), 0}});
+
+            P16 rg{};
+            rg.u[0] = ms; rg.u[1] = r.K; rg.u[2] = r.N; rg.u[3] = r.bits; rg.u[4] = ks;
+            rg.u[5] = r.tr_u32; rg.u[6] = 0; rg.u[7] = 0;
+            rg.u[9] = r.tr_nt_stride ? r.tr_nt_stride : (r.N / 16u); rg.u[10] = r.K; rg.u[11] = r.cb;
+            ctx_.record_dispatch("exl3_gemv_wave", rg.u, sizeof(rg.u), (r.N + 127u) / 128u, ks, 1,
+                                 {{exl3_trellis_buf_.get(), 0}, {xh_scratch_.get(), 0},
+                                  {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+
+            P16 so{};
+            so.u[0] = r.N; so.u[1] = ms; so.u[2] = 0; so.u[3] = r.svh_off;
+            so.u[4] = out_off + mb * out_stride; so.u[5] = out_stride; so.u[6] = ks; so.u[7] = r.N;
+            ctx_.record_dispatch("exl3_sum_had_out", so.u, sizeof(so.u), (r.N + 127u) / 128u, ms, 1,
+                                 {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}});
+        }
+        return;
+    }
     if (!ne_trellis && weff_w_buf_[r.weff_buf]) {
         if (M == 1u || M == 2u) {
             P16 p{};
@@ -1053,6 +1092,44 @@ void Model::build_hc_q8_weights() {
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "[strixwin] Built per-row int8 HC mix weights for " << sites.size() << " sites in "
               << sec << " s\n" << std::flush;
+}
+
+void Model::build_draft_q8_weights() {
+    static const bool disabled = std::getenv("STRIXWIN_OLD_DRAFT_HEAD") != nullptr;
+    if (disabled || draft_v_cols_ == 0u || !weff_w_buf_[lm_head_.weff_buf]) return;
+
+    auto t0 = std::chrono::steady_clock::now();
+    const uint32_t K = lm_head_.K, N = draft_v_cols_;
+    std::vector<uint16_t> wh(size_t(N) * K);
+    ctx_.download(*weff_w_buf_[lm_head_.weff_buf], wh.data(), uint64_t(N) * K * 2ull,
+                  uint64_t(lm_head_.weff_u32_off) * 4ull);
+
+    std::vector<uint8_t> q8(size_t(N) * K);
+    std::vector<float> scales(N, 1.0f);
+    std::vector<float> row(K);
+    for (uint32_t n = 0; n < N; ++n) {
+        const uint16_t* src = wh.data() + size_t(n) * K;
+        float amax = 1e-12f;
+        for (uint32_t k = 0; k < K; ++k) { row[k] = half_to_float(src[k]); amax = std::max(amax, std::abs(row[k])); }
+        float sc = amax / 127.0f;
+        scales[n] = sc;
+        uint8_t* dst = q8.data() + size_t(n) * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            int q = int(std::lrint(row[k] / sc));
+            q = std::max(-127, std::min(127, q));
+            dst[k] = uint8_t(int8_t(q));
+        }
+    }
+
+    draft_q8_buf_ = ctx_.create_buffer(q8.size());
+    draft_q8_scale_buf_ = ctx_.create_buffer(scales.size() * 4ull);
+    ctx_.upload(*draft_q8_buf_, q8.data(), q8.size());
+    ctx_.upload(*draft_q8_scale_buf_, scales.data(), scales.size() * 4ull);
+    draft_q8_cols_ = N;
+    draft_q8_ready_ = true;
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "[strixwin] Built per-row int8 draft head (" << N << " rows) in " << sec << " s\n" << std::flush;
 }
 
 void Model::hc_mix(const HCRef& hc, uint32_t M) {
@@ -1293,6 +1370,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
     auto moe_gemv = [&](uint32_t K, uint32_t N, uint32_t off_tab, uint32_t bits_tab, uint32_t svh_off,
                         const GpuBuffer* out_buf, uint32_t out_stride) {
         static const bool old_gemv = std::getenv("STRIXWIN_OLD_GEMV") != nullptr;
+        static const bool old_moe_gemv = std::getenv("STRIXWIN_OLD_MOE_GEMV") != nullptr;
         static const uint32_t moe_ks_env = []() { const char* s = std::getenv("STRIXWIN_MOE_KS"); return s ? uint32_t(std::atoi(s)) : 0u; }();
         uint32_t ks = moe_ks_env ? moe_ks_env : ((N <= 1024u) ? 8u : 4u);
         if (old_gemv) ks = (N <= 1024u) ? 16u : 8u;
@@ -1311,6 +1389,13 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
                                   {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
                                   {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0},
                                   {moe_gdesc_buf_.get(), 0}, {moe_sorted_buf_.get(), 0}});
+        } else if (!old_gemv && !old_moe_gemv && M < 16u) {
+            ctx_.record_dispatch("moe_expert_gemv_wave", mg.u, sizeof(mg.u), (N + 127u) / 128u, R, ks,
+                                 {{mt.trellis_slab.get(), 0},
+                                  {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
+                                  {meta_u32_buf_.get(), uint64_t(bits_tab) * 4ull},
+                                  {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
+                                  {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
         } else {
             ctx_.record_dispatch(old_gemv ? "moe_expert_gemv_reg" : "moe_expert_gemv_fast", mg.u, sizeof(mg.u), (N + 63u) / 64u, R, ks,
                                  {{mt.trellis_slab.get(), 0},
@@ -1730,10 +1815,19 @@ void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draf
         uint32_t V = uint32_t(cfg.vocab_size);
         uint32_t last_off = (M - 1u) * D;
         if (draft_v_cols_ > 0u) {
-            Exl3Ref head = lm_head_;
-            head.N = draft_v_cols_;
-            head.tr_nt_stride = lm_head_.N / 16u;
-            exl3_linear(head, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), 0, V, 1u);
+            static const bool old_draft_head = std::getenv("STRIXWIN_OLD_DRAFT_HEAD") != nullptr;
+            if (draft_q8_ready_ && !old_draft_head && draft_q8_cols_ == draft_v_cols_) {
+                P16 dq{};
+                dq.u[0] = D; dq.u[1] = draft_q8_cols_; dq.u[5] = last_off;
+                ctx_.record_dispatch("lmhead_q8_gemv", dq.u, sizeof(dq.u), (draft_q8_cols_ + 7u) / 8u, 1, 1,
+                                     {{gr_mixed_buf_.get(), 0}, {draft_q8_buf_.get(), 0},
+                                      {draft_q8_scale_buf_.get(), 0}, {draft_logits_buf_.get(), 0}});
+            } else {
+                Exl3Ref head = lm_head_;
+                head.N = draft_v_cols_;
+                head.tr_nt_stride = lm_head_.N / 16u;
+                exl3_linear(head, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), 0, V, 1u);
+            }
 
             Exl3Ref tail = lm_head_;
             uint32_t tw = V - draft_tail_start_;
@@ -1741,6 +1835,7 @@ void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draf
             tail.tr_nt_stride = lm_head_.N / 16u;
             tail.tr_u32 += (draft_tail_start_ / 16u) * (8u * lm_head_.bits);
             tail.svh_off += draft_tail_start_;
+            tail.weff_u32_off = lm_head_.weff_u32_off + draft_tail_start_ * (lm_head_.K / 2u);
             exl3_linear(tail, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), draft_tail_start_, V, 1u);
         } else {
             exl3_linear(lm_head_, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), 0, V, 1u);

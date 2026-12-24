@@ -4,7 +4,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 
 // Per-row int8 fused HC up projection + sigmoid gate mix (gr_tail equivalent).
-// Replaces act_vec + up linear + gr_tail when paired with gr_fn_q8 + gr_norm.
+// Bank-free transposed LDS tile for sh_t: logical k = l16*16 + j stored at sh_t[j*16 + l16],
+// so fixed-j reads across 16 lanes use consecutive banks (zero conflicts). Math identical to original.
 // Push: u0 = D, u1 = H (4), u2 = rank (256), u3 = site up q8 uvec4 offset, u4 = site scale float offset.
 // Grid: gx = D/4, gy = M, gz = 1. Workgroup = 256 threads = 16 groups of 16 lanes.
 
@@ -28,36 +29,35 @@ void main() {
     uint m = gl_WorkGroupID.y;
 
     float dm = uintBitsToFloat(b_dm.data[m * rank + tid]);
-    sh_t[tid] = silu_f(dm / float(H));
+    sh_t[(tid & 15u) * 16u + (tid >> 4u)] = silu_f(dm / float(H));
     barrier();
 
     uint d_global = gl_WorkGroupID.x * 4u + d_sub;
     uint col = h * D + d_global;
     uint wbase = p.u3 + col * (rank >> 4u) + l16;
     uvec4 w = b_wq.data[wbase];
-    uint tb = l16 * 16u;
 
     float acc = 0.0f;
     int q0 = int(w.x << 24) >> 24;
     int q1 = int(w.x << 16) >> 24;
     int q2 = int(w.x << 8) >> 24;
     int q3 = int(w.x) >> 24;
-    acc += float(q0) * sh_t[tb + 0u] + float(q1) * sh_t[tb + 1u] + float(q2) * sh_t[tb + 2u] + float(q3) * sh_t[tb + 3u];
+    acc += float(q0) * sh_t[0u * 16u + l16] + float(q1) * sh_t[1u * 16u + l16] + float(q2) * sh_t[2u * 16u + l16] + float(q3) * sh_t[3u * 16u + l16];
     int q4 = int(w.y << 24) >> 24;
     int q5 = int(w.y << 16) >> 24;
     int q6 = int(w.y << 8) >> 24;
     int q7 = int(w.y) >> 24;
-    acc += float(q4) * sh_t[tb + 4u] + float(q5) * sh_t[tb + 5u] + float(q6) * sh_t[tb + 6u] + float(q7) * sh_t[tb + 7u];
+    acc += float(q4) * sh_t[4u * 16u + l16] + float(q5) * sh_t[5u * 16u + l16] + float(q6) * sh_t[6u * 16u + l16] + float(q7) * sh_t[7u * 16u + l16];
     int q8 = int(w.z << 24) >> 24;
     int q9 = int(w.z << 16) >> 24;
     int q10 = int(w.z << 8) >> 24;
     int q11 = int(w.z) >> 24;
-    acc += float(q8) * sh_t[tb + 8u] + float(q9) * sh_t[tb + 9u] + float(q10) * sh_t[tb + 10u] + float(q11) * sh_t[tb + 11u];
+    acc += float(q8) * sh_t[8u * 16u + l16] + float(q9) * sh_t[9u * 16u + l16] + float(q10) * sh_t[10u * 16u + l16] + float(q11) * sh_t[11u * 16u + l16];
     int q12 = int(w.w << 24) >> 24;
     int q13 = int(w.w << 16) >> 24;
     int q14 = int(w.w << 8) >> 24;
     int q15 = int(w.w) >> 24;
-    acc += float(q12) * sh_t[tb + 12u] + float(q13) * sh_t[tb + 13u] + float(q14) * sh_t[tb + 14u] + float(q15) * sh_t[tb + 15u];
+    acc += float(q12) * sh_t[12u * 16u + l16] + float(q13) * sh_t[13u * 16u + l16] + float(q14) * sh_t[14u * 16u + l16] + float(q15) * sh_t[15u * 16u + l16];
 
     acc *= b_sc.data[p.u4 + col];
     for (uint s = 1u; s <= 8u; s <<= 1u) acc += subgroupShuffleXor(acc, s);

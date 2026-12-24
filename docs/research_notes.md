@@ -136,3 +136,94 @@ The repositories and articles below were studied for design choices, pitfalls, a
     Host RAM for Windows is ~31.8 GB (GPU carveout ~103 GB); 67 GB `MappedFile` pack reads cause working-set trims and 60–110 s load times.
     For trustworthy A/Bs, prefer (a) batched kernel microbenchmarks with interleaved A/B reps (`bench_ported_kernels`), (b) cooled runs
     checked with `bench_wrap.ps1` `avg_bg_cores`, and discard runs where Chrome/Taskmgr/AMDRSServ consume >1 core of background CPU/GPU.
+
+18. **Cross-repo EXL3 / Strix Halo research (2026-12-24, read-only clones under `../research_repos/`, sparse source checkouts)**:
+    - **[Yamz-Labs/kyojin](https://github.com/Yamz-Labs/kyojin/tree/main/exllamav3)**: ExLlamaV3 fork starting from `vcruz305/exllamav3-amd`
+      (its `doc/strix-halo.md` carries the same Strix Halo kernel notes: STG pad `gcd(S,32)=1` +10% decode, int8 HC mixers to 40 tok/s,
+      verify width fit `ms/fwd ≈ 32.4 + 9.04*rows` driven by marginal unique expert bytes per extra row) plus later host/graph/depth-gate
+      work. Notably its own `strix-halo.md` reports `D=2` (`ndt=2`) static beating dynamic on favourable prompts (47.3 tok/s) and dynamic
+      `ndt=3 dc=0.6` default ~42.5 six-prompt mean; extra verify rows are not free because unique expert count scales with rows. `hipsp/`
+      contains sparse/MLA probes (`occ.cu`, `sp_mla.cu`, `wpeak.cu`).
+    - **[jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo)**: native C++/HIP + Rust engine supporting Qwen4-35B-A3B
+      EXL3 (`5.05 bpw`, `4.08 bpw HQ`, Turboderp `3.17`/`2.17 bpw`) and FP8. Headline Qwen4 EXL3: cold prefill ~3,358–4,615 tok/s (4K–32K),
+      C=1 greedy MTP-7 + prompt lookup decode ~69 prose / ~108 code / ~178 copy tok/s (MTP-7 without lookup beats DFlash2 on all tested
+      greedy tiers). Measured conditions differ from this Windows box: Linux, ROCm 10.2 (and 7.2.4 for some sweeps), `performance` power
+      profile with 110–140 W sustained package power (2.67–2.69 GHz during 4-minute prefill soak), and `--prefill 4096` (4096-token chunks).
+      Also uses `CRUCIBLE_PLE_HOST=1` (PLE table in host memory instead of VRAM), `CRUCIBLE_COMPACT_STATE=1`, conversation prefix cache,
+      and adaptive wide copy spans (grow 7→11→15 tokens on full accepts; +19–25% on code copy/edit, neutral on prose).
+    - **Crucible EXL3 GEMV design** (`engine/exl3/exl3.h` `LinGemvBody`, `kernels/exl3_gemv.h`, `lane_window.h`, `codebook.h`): weights are
+      repacked column-block-major ("crucible order", tile `(a,b)` at `(b*A+a)*T` dwords so one wave walks contiguous memory over K); one
+      wave32 per 16-column block, lane `L` owns positions `8L..8L+7` (tensor-core fragment order `row = 2(L%4)+(e&1)+8((e>>1)&1)`,
+      `col = L/4+8(e>>2)`), whose 8 trellis states span one contiguous `(7K+16)`-bit window -> **3 dword loads + 2 alignbit ops per tile**
+      with a register prefetch ring (`kPrefetch = 8`); `Dot2` (`__builtin_amdgcn_fdot2` on fp16 `x` and fp16 codebook pairs) with fixed
+      per-lane chains and **2 `shfl_xor` reductions (masks 1, 2)** at the end; **only 2 workgroup barriers per kernel** (staging `xs`),
+      not 2 per k-tile. Input transform rounds `RoundH(RoundH(x)*suh)` and output `fp16(v*kHadNorm)` (`kHadNorm = 1/sqrt(128)`).
+    - **Crucible coarse low-bit draft head** (`engine/runtime/draft_quant.h`, `CRUCIBLE_DRAFT_HEAD=q4|q2`): scores draft candidates from a
+      coarse 4- or 2-bit copy of head rows (one WG per 128-token block, max per block), then recomputes the best blocks from original EXL3
+      tiles (`DraftQRescoreKernel`) and argmaxes only rescored logits. Their design rule is explicit: "this head changes the drafts and the
+      speed, never the output" — the trunk verifies every token with the full EXL3 head. (Our strixWin earlier draft-tail `weff` bug
+      violated proposal correctness on the tail rows only — fixed; it never affected target tokens.)
+    - **Crucible lever-ledger nulls worth noting** (`engine/exl3/README.md`, `engine/layers/README.md`, `engine/gfx1151/README.md`):
+      GDN state in bf16 = not exact; GDN VGPR fix and row-parallel GDN at R=8 = no gain; QSA key union in decode = saves only 0.02–0.15 ms;
+      larger GPU pages for expert gather = no change; persistent MALL weight residency = 4.62 GB/token streams once, 32 MB cache only helps
+      as staging; int8/int4 WMMA for prefill = iu8 same rate as f16, iu4 lossy for mul1; `v_sad_hi_u8` pair decode no gain in full MoE body;
+      separate mul1 LUT (128 KiB) exceeds 64 KB LDS. `engine/layers/README.md` lists `int8 HC mixers` as "Not exact" (while `QWEN4.md`
+      documents `LaunchHcQ8Rows` batch-row-invariant for R<=16 in specific EXL3 paths — different exactness contracts).
+    - **Other repos found**: `CarouselAether/rocm_exl3` (`RDNA_NOTES.md` documents fdot2 multi-row GEMV m=2..8 cutting m=3 GEMV from 284→71 µs,
+      `moe_decode` 4 launches per layer with gate+up as 2S-slot GEMV and `silu*up` folded into down's rotation, router+top-k fusion with last-
+      arriving block, GEMV tiles core `v_pk_mul_lo_u16`/`v_mad_u32_u16`/`v_sad_u8` to cut VALU from 97 to 39 cycles per tile, and `rocm_wmma_gemm`
+      MIT library with tuned `wmma_gemm_tuned_gfx1151.json`); `hyukudan/strix-trellis` (independent EXL3/QTIP HIP GEMV/GEMM with `SADDR` M-1
+      lane plans and bit-exact multi-rank gates); `shawnshekari/strixite` (Qwen4-35B-A3B in 8-bit `strixw` ~35 GiB -> ~70 tok/s decode and
+      ~3,190 tok/s prefill via WMMA + 2k–8k chunks + confidence-gated MTP; prompt-lookup on top of draft head, HIP graphs, adaptive draft
+      count without confidence gate, and zero-copy logits are documented nulls there).
+
+19. **Crucible-style wave GEMV ported to Vulkan GLSL (`exl3_gemv_wave`, `moe_expert_gemv_wave`)**:
+    - Kept strixWin's existing tile order `(kt*nt_stride + b)*W` and FP32 `had_in`/`moe_had_in` and `sum_had_out`, so **no pack rebuild** and
+      unchanged partial `[ks][R][N]` layout. Used `mcg_fast` for `cb==1` (Cyber-Frost is 100% `.mcg` from safetensors headers) and
+      `decode_cb(code, cb)` otherwise (unlike old `exl3_linear` trellis branch which mapped non-`mcg` to `b_lut` cb1). No FP16 `Dot2`
+      intrinsic in GLSL — used FP32 FMAs on `mcg` weights with FP32 `xh` (keeps strixWin FP32 input precision, avoiding half rounding of `xh`).
+    - In a barrier-free kernel (`#pragma unroll` avoided via Python-emitted named scalars `a0..a11`, `n0..n11`, `wv_s_j`), we saw no
+      `OpVariable` Function arrays. Partial outputs match `exl3_gemv_fast` to `relL2 ~4.4e-7` for `bits = 1..8`, `M = 1..4`.
+    - Measured DRAM-scale wins: MoE GEMV `-28%` to `-34.5%`; non-expert K6 wave GEMV ~2× faster than old trellis `exl3_gemv_fast` and ~44%
+      faster than FP16 `weff_gemv_b4` (`0.083` vs `0.147` ms at `K=2048,N=8192` M=1; Cyber-Frost non-expert/lm_head is K6 = 12.6 MB vs 33.6 MB FP16).
+      Whole-model calibrated GPU-time A/B (`ref_gemv_ms` 0.0361 vs 0.0373 ms, ~3% clock difference): plain decode GPU time **53.12 vs 81.64 ms**
+      (−35%) and M=2/M=3 pass GPU time **60.1/64.3 vs 87.5/93.3 ms** (−31%). Default domains: non-expert `M <= 4` (`STRIXWIN_NE_FP16=1` opt out)
+      and MoE `M < 16` (`STRIXWIN_OLD_MOE_GEMV=1` opt out). Must NOT be used as the `M >= 16` ungrouped reference in `test_grouped` because its
+      per-lane fragment sum order differs from `moe_group_gemm16` (~1e-6 partial diffs amplify to ~0.9 logit diffs; we gated it to `M < 16`
+      to preserve `test_grouped`'s `max_abs_diff = 0` check).
+    - Natural next step from Crucible: repack trellis tiles to column-block-major (`(b*A+a)*T`) and/or use K8/NT streaming cache behavior so
+      the 3 lane dword loads stream contiguous DRAM without strided tile-to-tile steps (`b` fixed across K split currently steps
+      `nt_stride*W` per tile). Our non-expert K6 wave already runs at ~150 GB/s without repacking, and sibling DRAM roofline is ~206–226 GB/s.
+
+20. **Prefill `weff_gemm_t64` and rejected MoE micro-variants**:
+    - Root cause of slow prefill (`M > 4`): `exl3_linear` looped `weff_gemv_b4` in 4-row slices -> `M/4` full weight reads per chunk (128× at
+      `chunk_size=512`, ~400 GB of DRAM reads per chunk just for dense FP16 weights). `weff_gemm_t64` (64×64×32 LDS tiles, 4×4 `vec4` micro-tile,
+      16 named scalar FP32 accumulators, `sh_xv`/`sh_wv` stride 17 `vec4`) runs at ~4.8 TF/s best burst (near practical gfx1151 FP32 SIMT FMA
+      ceiling; sibling notes measured SIMT FMA prototypes at 4–6 TF/s and WMMA GEMMs at 5–13 TF/s on Windows Vulkan). Still 2.7–6.3× faster
+      than the 4-row GEMV loop at `M=512` and passes accuracy to `relL2 ~7.9e-7` (opt out `STRIXWIN_OLD_PREFILL_GEMV=1`). Real 2,000–4,600 tok/s
+      EXL3 prefill (Crucible) needs fast WMMA EXL3 GEMM + MoE WMMA tiles (`rocm_wmma_gemm` / Crucible `exl3_gemm.h`) plus 4096-row prefill
+      chunks to reduce MoE group padding waste (`R + ~8*E_active` row slots per chunk; at `chunk_size=512`, `R=4096` has ~50% tail-row waste
+      in 16-row expert tiles vs ~6% at `chunk_size=4096`).
+    - Measured nulls in GLSL on this driver (not adopted): (a) unique-expert multi-row MoE GEMV sharing trellis across group rows (`cnt` in
+      1..8, specialized loop bodies): partials were **bit-exact (`max_abs_diff = 0`)** vs `moe_expert_gemv_fast`, but ran **1.8–2.4× slower**
+      (extra LDS broadcasts/accumulators per weight decode and small cross-token expert overlap at M=2–4; matches sibling's earlier
+      `moe_group_gemv_fast` null); (b) fused MoE gate+up Hadamard + fused gate+up GEMV (`gy=2R`) + fused sum_had/silu: only −1.7 to −3.1% at
+      M=2–4 and +7.6% slower at M=1, so rejected.
+
+21. **Draft head int8 (`lmhead_q8_gemv`) + draft tail fix + thermal diagnosis**:
+    - Per-row symmetric int8 draft head on `0..draft_v_cols_` (98304 rows, K=2048): 8 wave32 rows per 256-thread WG, 4 batched `uvec4` loads
+      per K128 block, bank-free swizzled LDS `x` (`k = s*1024 + l*16 + j` -> `phys = s*1024 + j*64 + l`, bank = `lid % 32`), 5 shuffle steps,
+      no inner barriers. Runs at **0.928 ms vs 1.670 ms FP16** (−44.5%, ~216 GB/s effective). Default on (`STRIXWIN_OLD_DRAFT_HEAD=1` opt out).
+      Also fixed `tail.weff_u32_off` on `weff` draft path (was reading rows `0..tw` instead of tail rows). Note: `lmhead_q8_gemv` loads `x`
+      from `b_x.data[xoff + ...]` (float offset `p.u5` passed as `last_off`).
+    - `gr_up_q8_gate` `sh_t` 16×16 transpose (`sh_t[(tid&15)*16 + (tid>>4)]` stored, read `sh_t[j*16 + l16]`) removed 8-way LDS bank conflicts
+      with bit-identical math; `gr_fn_q8` was reverted to `7cbafad` version to keep target trunk FP32 math bit-identical to `7cbafad` (HC q8
+      mix remains bit-identical math to FP16 within ~1 ulp contraction differences). Target greedy outputs can still shift slightly vs
+      `7cbafad` on near-tie prompts due to wave GEMV summation partition, and were coherent (`Paris...` etc.) with D=2 and D=3 both **6/6 exact**.
+    - **Windows thermal/background load interference quantified**: mid-session CPU thermal zone read **85–92 °C** (`\_tz.cpuz`) and non-idle
+      CPU load reached **~14 cores** (`\Process(*)\% Processor Time` sum excluding idle ≈ 13.8 cores, incl. `python`, `backgrounddownload`,
+      Chrome, `omp`, DWM, Taskmgr); `bench_wrap` measured `avg_bg_cores` 1.4–4.0. Under `HP Optimized (Modern Standby)`, CPU-heavy background
+      jobs consume APU package power budget and trigger GPU clock throttling: identical old code's single-command-buffer GPU timestamp span
+      varied **35.6 ms (cool)** to **82.7 ms (hot/contended)** — a 2.3× difference on GPU timestamps alone. Only reference-GEMV calibration or
+      tight interleaved microbenchmarks are trustworthy until the machine is cool and idle (or power plan set to performance/unconstrained
+      by user choice — never modify TDR registry).

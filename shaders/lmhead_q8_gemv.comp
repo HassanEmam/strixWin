@@ -1,0 +1,102 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Per-row int8 lm_head draft projection (crucible quantized draft-head style, symmetric per-row int8).
+// WG = 256 threads = 8 wave32 rows per WG; each wave32 handles one output row n = wg_x*8 + wid.
+// Lane l loads 4 uvec4 (64 int8 weights) per K128 block, dots against bank-free swizzled LDS x,
+// and reduces with 5 subgroupShuffleXor steps (no workgroup barriers inside the mainloop or reduction).
+// Push: u0 = K (mult of 1024), u1 = N, u2 = w_q8 uvec4 offset, u3 = scale float offset, u4 = out float offset, u5 = x float offset.
+// Grid: gx = ceil(N/8), gy = 1, gz = 1.
+
+layout(set = 0, binding = 0) readonly buffer X_t { float data[]; } b_x;
+layout(set = 0, binding = 1) readonly buffer Wq_t { uvec4 data[]; } b_wq;
+layout(set = 0, binding = 2) readonly buffer Sc_t { float data[]; } b_sc;
+DECL_RW_BUF(3, b_out);
+
+layout(local_size_x = 256) in;
+shared float sh_x[8192];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint l = tid & 31u;
+    uint w = tid >> 5u;
+    uint K = p.u0, N = p.u1;
+    uint r = gl_WorkGroupID.x * 8u + w;
+    uint kuv = K >> 4u;
+    uint xoff = p.u5;
+
+    for (uint i4 = tid * 4u; i4 < K; i4 += 1024u) {
+        uint s = i4 >> 10u;
+        uint rem = i4 & 1023u;
+        uint l0 = rem >> 4u, j0 = rem & 15u;
+        uint pb = s * 1024u + j0 * 64u + l0;
+        sh_x[pb + 0u] = b_x.data[xoff + i4 + 0u];
+        sh_x[pb + 64u] = b_x.data[xoff + i4 + 1u];
+        sh_x[pb + 128u] = b_x.data[xoff + i4 + 2u];
+        sh_x[pb + 192u] = b_x.data[xoff + i4 + 3u];
+    }
+    barrier();
+
+    float acc = 0.0f;
+    if (r < N) {
+        uint wbase = p.u2 + r * kuv;
+        for (uint kb = 0u; kb < kuv; kb += 128u) {
+            uint ku0 = kb + l, ku1 = kb + 32u + l, ku2 = kb + 64u + l, ku3 = kb + 96u + l;
+            uint ku0c = min(ku0, kuv - 1u), ku1c = min(ku1, kuv - 1u), ku2c = min(ku2, kuv - 1u), ku3c = min(ku3, kuv - 1u);
+            uvec4 w0 = b_wq.data[wbase + ku0c];
+            uvec4 w1 = b_wq.data[wbase + ku1c];
+            uvec4 w2 = b_wq.data[wbase + ku2c];
+            uvec4 w3 = b_wq.data[wbase + ku3c];
+
+            if (ku0 < kuv) {
+                uint sb = (ku0 >> 6u) << 10u, lb = ku0 & 63u;
+                int q0=int(w0.x<<24)>>24, q1=int(w0.x<<16)>>24, q2=int(w0.x<<8)>>24, q3=int(w0.x)>>24;
+                acc += sh_x[sb+lb]*float(q0) + sh_x[sb+64u+lb]*float(q1) + sh_x[sb+128u+lb]*float(q2) + sh_x[sb+192u+lb]*float(q3);
+                int q4=int(w0.y<<24)>>24, q5=int(w0.y<<16)>>24, q6=int(w0.y<<8)>>24, q7=int(w0.y)>>24;
+                acc += sh_x[sb+256u+lb]*float(q4) + sh_x[sb+320u+lb]*float(q5) + sh_x[sb+384u+lb]*float(q6) + sh_x[sb+448u+lb]*float(q7);
+                int q8=int(w0.z<<24)>>24, q9=int(w0.z<<16)>>24, q10=int(w0.z<<8)>>24, q11=int(w0.z)>>24;
+                acc += sh_x[sb+512u+lb]*float(q8) + sh_x[sb+576u+lb]*float(q9) + sh_x[sb+640u+lb]*float(q10) + sh_x[sb+704u+lb]*float(q11);
+                int q12=int(w0.w<<24)>>24, q13=int(w0.w<<16)>>24, q14=int(w0.w<<8)>>24, q15=int(w0.w)>>24;
+                acc += sh_x[sb+768u+lb]*float(q12) + sh_x[sb+832u+lb]*float(q13) + sh_x[sb+896u+lb]*float(q14) + sh_x[sb+960u+lb]*float(q15);
+            }
+            if (ku1 < kuv) {
+                uint sb = (ku1 >> 6u) << 10u, lb = ku1 & 63u;
+                int q0=int(w1.x<<24)>>24, q1=int(w1.x<<16)>>24, q2=int(w1.x<<8)>>24, q3=int(w1.x)>>24;
+                acc += sh_x[sb+lb]*float(q0) + sh_x[sb+64u+lb]*float(q1) + sh_x[sb+128u+lb]*float(q2) + sh_x[sb+192u+lb]*float(q3);
+                int q4=int(w1.y<<24)>>24, q5=int(w1.y<<16)>>24, q6=int(w1.y<<8)>>24, q7=int(w1.y)>>24;
+                acc += sh_x[sb+256u+lb]*float(q4) + sh_x[sb+320u+lb]*float(q5) + sh_x[sb+384u+lb]*float(q6) + sh_x[sb+448u+lb]*float(q7);
+                int q8=int(w1.z<<24)>>24, q9=int(w1.z<<16)>>24, q10=int(w1.z<<8)>>24, q11=int(w1.z)>>24;
+                acc += sh_x[sb+512u+lb]*float(q8) + sh_x[sb+576u+lb]*float(q9) + sh_x[sb+640u+lb]*float(q10) + sh_x[sb+704u+lb]*float(q11);
+                int q12=int(w1.w<<24)>>24, q13=int(w1.w<<16)>>24, q14=int(w1.w<<8)>>24, q15=int(w1.w)>>24;
+                acc += sh_x[sb+768u+lb]*float(q12) + sh_x[sb+832u+lb]*float(q13) + sh_x[sb+896u+lb]*float(q14) + sh_x[sb+960u+lb]*float(q15);
+            }
+            if (ku2 < kuv) {
+                uint sb = (ku2 >> 6u) << 10u, lb = ku2 & 63u;
+                int q0=int(w2.x<<24)>>24, q1=int(w2.x<<16)>>24, q2=int(w2.x<<8)>>24, q3=int(w2.x)>>24;
+                acc += sh_x[sb+lb]*float(q0) + sh_x[sb+64u+lb]*float(q1) + sh_x[sb+128u+lb]*float(q2) + sh_x[sb+192u+lb]*float(q3);
+                int q4=int(w2.y<<24)>>24, q5=int(w2.y<<16)>>24, q6=int(w2.y<<8)>>24, q7=int(w2.y)>>24;
+                acc += sh_x[sb+256u+lb]*float(q4) + sh_x[sb+320u+lb]*float(q5) + sh_x[sb+384u+lb]*float(q6) + sh_x[sb+448u+lb]*float(q7);
+                int q8=int(w2.z<<24)>>24, q9=int(w2.z<<16)>>24, q10=int(w2.z<<8)>>24, q11=int(w2.z)>>24;
+                acc += sh_x[sb+512u+lb]*float(q8) + sh_x[sb+576u+lb]*float(q9) + sh_x[sb+640u+lb]*float(q10) + sh_x[sb+704u+lb]*float(q11);
+                int q12=int(w2.w<<24)>>24, q13=int(w2.w<<16)>>24, q14=int(w2.w<<8)>>24, q15=int(w2.w)>>24;
+                acc += sh_x[sb+768u+lb]*float(q12) + sh_x[sb+832u+lb]*float(q13) + sh_x[sb+896u+lb]*float(q14) + sh_x[sb+960u+lb]*float(q15);
+            }
+            if (ku3 < kuv) {
+                uint sb = (ku3 >> 6u) << 10u, lb = ku3 & 63u;
+                int q0=int(w3.x<<24)>>24, q1=int(w3.x<<16)>>24, q2=int(w3.x<<8)>>24, q3=int(w3.x)>>24;
+                acc += sh_x[sb+lb]*float(q0) + sh_x[sb+64u+lb]*float(q1) + sh_x[sb+128u+lb]*float(q2) + sh_x[sb+192u+lb]*float(q3);
+                int q4=int(w3.y<<24)>>24, q5=int(w3.y<<16)>>24, q6=int(w3.y<<8)>>24, q7=int(w3.y)>>24;
+                acc += sh_x[sb+256u+lb]*float(q4) + sh_x[sb+320u+lb]*float(q5) + sh_x[sb+384u+lb]*float(q6) + sh_x[sb+448u+lb]*float(q7);
+                int q8=int(w3.z<<24)>>24, q9=int(w3.z<<16)>>24, q10=int(w3.z<<8)>>24, q11=int(w3.z)>>24;
+                acc += sh_x[sb+512u+lb]*float(q8) + sh_x[sb+576u+lb]*float(q9) + sh_x[sb+640u+lb]*float(q10) + sh_x[sb+704u+lb]*float(q11);
+                int q12=int(w3.w<<24)>>24, q13=int(w3.w<<16)>>24, q14=int(w3.w<<8)>>24, q15=int(w3.w)>>24;
+                acc += sh_x[sb+768u+lb]*float(q12) + sh_x[sb+832u+lb]*float(q13) + sh_x[sb+896u+lb]*float(q14) + sh_x[sb+960u+lb]*float(q15);
+            }
+        }
+    }
+
+    for (uint s = 1u; s <= 16u; s <<= 1u) acc += subgroupShuffleXor(acc, s);
+    if (l == 0u && r < N) b_out.data[p.u4 + r] = floatBitsToUint(acc * b_sc.data[p.u3 + r]);
+}

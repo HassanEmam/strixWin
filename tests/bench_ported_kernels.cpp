@@ -123,6 +123,46 @@ int main() {
         }
     }
 
+    // Draft head: FP16 weff_gemv_b4 (98304 x 2048 halfs = 400 MB) vs per-row int8 lmhead_q8_gemv (200 MB)
+    {
+        const uint32_t N = 98304, K = 2048;
+        std::vector<uint32_t> wfp16(size_t(N) * K / 2, 0x3c003c00u);
+        std::vector<uint8_t> wq8(size_t(N) * K, 1u);
+        std::vector<float> sc(N, 0.01f), x(K, 0.5f);
+        auto bf16 = ctx.create_buffer(wfp16.size() * 4), bq8 = ctx.create_buffer(wq8.size());
+        auto bsc = ctx.create_buffer(sc.size() * 4), bx = ctx.create_buffer(x.size() * 4), by = ctx.create_buffer(N * 4);
+        ctx.upload(*bf16, wfp16.data(), wfp16.size() * 4);
+        ctx.upload(*bq8, wq8.data(), wq8.size());
+        ctx.upload(*bsc, sc.data(), sc.size() * 4);
+        ctx.upload(*bx, x.data(), x.size() * 4);
+
+        auto run_fp16 = [&]() {
+            ctx.begin_commands();
+            for (int i = 0; i < 10; ++i) {
+                P16 p{}; p.u[0] = 1; p.u[1] = K; p.u[2] = N; p.u[4] = 0; p.u[5] = N; p.u[6] = 0; p.u[7] = K;
+                ctx.record_dispatch("weff_gemv_b4", p.u, 64, (N + 3) / 4, 1, 1, {{bf16.get(), 0}, {bx.get(), 0}, {by.get(), 0}});
+            }
+            ctx.submit_and_wait();
+        };
+        auto run_q8 = [&]() {
+            ctx.begin_commands();
+            for (int i = 0; i < 10; ++i) {
+                P16 p{}; p.u[0] = K; p.u[1] = N;
+                ctx.record_dispatch("lmhead_q8_gemv", p.u, 64, (N + 7) / 8, 1, 1, {{bx.get(), 0}, {bq8.get(), 0}, {bsc.get(), 0}, {by.get(), 0}});
+            }
+            ctx.submit_and_wait();
+        };
+        run_fp16(); run_q8();
+        double b16 = 1e9, bq = 1e9;
+        for (int r = 0; r < 7; ++r) {
+            auto t0 = std::chrono::steady_clock::now(); run_fp16(); auto t1 = std::chrono::steady_clock::now();
+            auto t2 = std::chrono::steady_clock::now(); run_q8(); auto t3 = std::chrono::steady_clock::now();
+            b16 = std::min(b16, std::chrono::duration<double, std::milli>(t1 - t0).count() / 10.0);
+            bq = std::min(bq, std::chrono::duration<double, std::milli>(t3 - t2).count() / 10.0);
+        }
+        std::printf("Draft head N=98304 K=2048: fp16_gemv=%.3f ms  q8_gemv=%.3f ms (%+.1f%%)\n", b16, bq, (bq / b16 - 1.0) * 100.0);
+    }
+
     std::fflush(stdout);
     std::_Exit(0);
 }

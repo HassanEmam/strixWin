@@ -85,6 +85,16 @@ Manifest tag: `strixwin-v3-weff-<layers>-<vocab>-<ple_chunk_rows>` (currently `s
        (8192×256) to symmetric per-row int8 (`scale = absmax/127`, scale applied once per result). `gr_fn_q8` computes `dm` (256) and
        `post = 2*sigmoid(dm_inject/4)`; `gr_up_q8_gate` computes `silu(dm/4)` in LDS, dots `up` int8 rows, and writes half-rounded
        `mean_h(sigmoid(g_h)*gr_normed[h,d])`. Weights are not folded with `w_h`; `w_h` stays inside `gr_norm` (`w + 1`).
+     - Non-expert EXL3 linear dispatch (`exl3_linear`) now defaults by row count (Crucible wave GEMV port):
+       - `M <= 4` (decode / verify): `had_in` -> `exl3_gemv_wave` -> `exl3_sum_had_out` on native trellis (`W_code`) weights. `exl3_gemv_wave`
+         uses 8 wave32s per 256-thread workgroup, one 16-column tile block per wave over a K-split, 3-dword lane ring loads (4-tile
+         double-buffer prefetch in named registers), `7K+16`-bit window extraction, 8 fragment states per lane, and 2 `subgroupShuffleXor`
+         reductions — no LDS or workgroup barriers inside the kernel. Opt out `STRIXWIN_NE_FP16=1` to use FP16 `W_eff`.
+       - `5 <= M < 64`: legacy 4-row `weff_gemv_b4` / `weff_gemv_b2` loop on FP16 `W_eff` (or `exl3_gemv_fast` trellis if `STRIXWIN_NE_FP16` set).
+       - `M >= 64` (prefill): `weff_gemm_t64` tiled 64×64×32 LDS FP16 GEMM on `W_eff` (4×4 `vec4` micro-tile, 16 named scalar accumulators),
+         replacing the old 4-row GEMV loop that re-read FP16 weights `M/4` times per chunk. Opt out `STRIXWIN_OLD_PREFILL_GEMV=1`.
+     - Routed MoE GEMV (`M < 16`, non-grouped) defaults to `moe_expert_gemv_wave` (same wave32 window-decode design on per-expert trellis with
+       `mcg`/`decode_cb` codebook), writing partials to the same `[ks][R][N]` slots so `moe_sum_had_out` is unchanged. Opt out `STRIXWIN_OLD_MOE_GEMV=1`.
      - Fallback (`M > 4`, non-EXL3, or `STRIXWIN_OLD_HC_MIX=1`):
        Down (`W_eff` GEMV to rank 256) -> `act_vec` (`silu(dm/4)`) -> Up (`W_eff` GEMV to 8192) -> `gr_tail_post` / `gr_tail`.
    - Sublayer attention:

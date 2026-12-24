@@ -1,0 +1,680 @@
+#version 460
+#include "common.glsl"
+
+// Tiled FP16 W_eff GEMM on W_t [N][K] row-major halfs for prefill chunks.
+// BM = 64, BN = 64, BK = 32. 256 threads = 16x16 grid, 4x4 output micro-tile per thread via two vec4 LDS loads per k
+// (16 FMAs per 2 LDS instructions). Row stride 17 vec4 keeps vec4 loads conflict-free.
+// Push: u0 = M, u1 = K (mult of 32), u2 = N, u3 = in_float_off, u4 = out_float_off,
+//       u5 = out_row_stride, u6 = w_u32_off (uint32 word offset of W_eff row 0), u7 = in_row_stride.
+// Bindings: 0 = x float, 1 = W uvec4, 2 = out uint(float).
+// Grid: gx = ceil(N/64), gy = ceil(M/64), gz = 1. Workgroup = 256 threads.
+
+layout(set = 0, binding = 0) readonly buffer X_t { float data[]; } b_x;
+layout(set = 0, binding = 1) readonly buffer W_t { uvec4 data[]; } b_w;
+DECL_RW_BUF(2, b_out);
+
+layout(local_size_x = 256) in;
+shared vec4 sh_xv[544]; // [k=32][mg=16] row stride 17 vec4; holds x[m_base + 4*mg + 0..3]
+shared vec4 sh_wv[544]; // [k=32][ng=16] row stride 17 vec4; holds W[n_base + 4*ng + 0..3][k]
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tm = tid >> 4u;      // 0..15 -> m = m_base + 4*tm + r
+    uint tn = tid & 15u;      // 0..15 -> n = n_base + 4*tn + c
+    uint M = p.u0, K = p.u1, N = p.u2;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint in_off = p.u3, out_off = p.u4, out_stride = p.u5, w_u32_off = p.u6;
+    uint in_stride = p.u7 != 0u ? p.u7 : K;
+
+    uint w_vbase = (w_u32_off >> 2u);
+    uint w_row_u4 = K >> 3u;
+
+    uint w_ng = tid >> 2u;    // 0..15 for tid < 64
+    uint w_k4 = tid & 3u;     // 0..3
+
+    float acc_0_0=0.0, acc_0_1=0.0, acc_0_2=0.0, acc_0_3=0.0;
+    float acc_1_0=0.0, acc_1_1=0.0, acc_1_2=0.0, acc_1_3=0.0;
+    float acc_2_0=0.0, acc_2_1=0.0, acc_2_2=0.0, acc_2_3=0.0;
+    float acc_3_0=0.0, acc_3_1=0.0, acc_3_2=0.0, acc_3_3=0.0;
+
+
+    for (uint kc = 0u; kc < K; kc += 32u) {
+        // Stage x: 512 vec4 elements, 2 per thread; lanes with consecutive tid read consecutive kk of same row group (coalesced).
+        for (uint i = tid; i < 512u; i += 256u) {
+            uint kk = i & 31u;
+            uint mg = i >> 5u;
+            uint m0 = m_base + mg * 4u;
+            float v0 = b_x.data[in_off + min(m0 + 0u, M - 1u) * in_stride + kc + kk];
+            float v1 = b_x.data[in_off + min(m0 + 1u, M - 1u) * in_stride + kc + kk];
+            float v2 = b_x.data[in_off + min(m0 + 2u, M - 1u) * in_stride + kc + kk];
+            float v3 = b_x.data[in_off + min(m0 + 3u, M - 1u) * in_stride + kc + kk];
+            sh_xv[kk * 17u + mg] = vec4(v0, v1, v2, v3);
+        }
+        if (tid < 64u) {
+            uint r_base = n_base + w_ng * 4u;
+            uint kcol = w_k4 * 8u;
+            uvec4 w0 = b_w.data[w_vbase + min(r_base + 0u, N - 1u) * w_row_u4 + kc / 8u + w_k4];
+            uvec4 w1 = b_w.data[w_vbase + min(r_base + 1u, N - 1u) * w_row_u4 + kc / 8u + w_k4];
+            uvec4 w2 = b_w.data[w_vbase + min(r_base + 2u, N - 1u) * w_row_u4 + kc / 8u + w_k4];
+            uvec4 w3 = b_w.data[w_vbase + min(r_base + 3u, N - 1u) * w_row_u4 + kc / 8u + w_k4];
+            vec2 a01=unpackHalf2x16(w0.x), a23=unpackHalf2x16(w0.y), a45=unpackHalf2x16(w0.z), a67=unpackHalf2x16(w0.w);
+            vec2 b01=unpackHalf2x16(w1.x), b23=unpackHalf2x16(w1.y), b45=unpackHalf2x16(w1.z), b67=unpackHalf2x16(w1.w);
+            vec2 c01=unpackHalf2x16(w2.x), c23=unpackHalf2x16(w2.y), c45=unpackHalf2x16(w2.z), c67=unpackHalf2x16(w2.w);
+            vec2 d01=unpackHalf2x16(w3.x), d23=unpackHalf2x16(w3.y), d45=unpackHalf2x16(w3.z), d67=unpackHalf2x16(w3.w);
+            uint kb = (kcol) * 17u + w_ng;
+            sh_wv[kb + 0u * 17u] = vec4(a01.x, b01.x, c01.x, d01.x);
+            sh_wv[kb + 1u * 17u] = vec4(a01.y, b01.y, c01.y, d01.y);
+            sh_wv[kb + 2u * 17u] = vec4(a23.x, b23.x, c23.x, d23.x);
+            sh_wv[kb + 3u * 17u] = vec4(a23.y, b23.y, c23.y, d23.y);
+            sh_wv[kb + 4u * 17u] = vec4(a45.x, b45.x, c45.x, d45.x);
+            sh_wv[kb + 5u * 17u] = vec4(a45.y, b45.y, c45.y, d45.y);
+            sh_wv[kb + 6u * 17u] = vec4(a67.x, b67.x, c67.x, d67.x);
+            sh_wv[kb + 7u * 17u] = vec4(a67.y, b67.y, c67.y, d67.y);
+        }
+        barrier();
+
+        { vec4 xv = sh_xv[0u + tm]; vec4 wv = sh_wv[0u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[17u + tm]; vec4 wv = sh_wv[17u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[34u + tm]; vec4 wv = sh_wv[34u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[51u + tm]; vec4 wv = sh_wv[51u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[68u + tm]; vec4 wv = sh_wv[68u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[85u + tm]; vec4 wv = sh_wv[85u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[102u + tm]; vec4 wv = sh_wv[102u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[119u + tm]; vec4 wv = sh_wv[119u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[136u + tm]; vec4 wv = sh_wv[136u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[153u + tm]; vec4 wv = sh_wv[153u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[170u + tm]; vec4 wv = sh_wv[170u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[187u + tm]; vec4 wv = sh_wv[187u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[204u + tm]; vec4 wv = sh_wv[204u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[221u + tm]; vec4 wv = sh_wv[221u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[238u + tm]; vec4 wv = sh_wv[238u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[255u + tm]; vec4 wv = sh_wv[255u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[272u + tm]; vec4 wv = sh_wv[272u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[289u + tm]; vec4 wv = sh_wv[289u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[306u + tm]; vec4 wv = sh_wv[306u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[323u + tm]; vec4 wv = sh_wv[323u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[340u + tm]; vec4 wv = sh_wv[340u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[357u + tm]; vec4 wv = sh_wv[357u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[374u + tm]; vec4 wv = sh_wv[374u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[391u + tm]; vec4 wv = sh_wv[391u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[408u + tm]; vec4 wv = sh_wv[408u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[425u + tm]; vec4 wv = sh_wv[425u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[442u + tm]; vec4 wv = sh_wv[442u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[459u + tm]; vec4 wv = sh_wv[459u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[476u + tm]; vec4 wv = sh_wv[476u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[493u + tm]; vec4 wv = sh_wv[493u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[510u + tm]; vec4 wv = sh_wv[510u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[527u + tm]; vec4 wv = sh_wv[527u + tn];
+          acc_0_0 += xv.x * wv.x;
+          acc_0_1 += xv.x * wv.y;
+          acc_0_2 += xv.x * wv.z;
+          acc_0_3 += xv.x * wv.w;
+          acc_1_0 += xv.y * wv.x;
+          acc_1_1 += xv.y * wv.y;
+          acc_1_2 += xv.y * wv.z;
+          acc_1_3 += xv.y * wv.w;
+          acc_2_0 += xv.z * wv.x;
+          acc_2_1 += xv.z * wv.y;
+          acc_2_2 += xv.z * wv.z;
+          acc_2_3 += xv.z * wv.w;
+          acc_3_0 += xv.w * wv.x;
+          acc_3_1 += xv.w * wv.y;
+          acc_3_2 += xv.w * wv.z;
+          acc_3_3 += xv.w * wv.w;
+        }
+        barrier();
+    }
+
+    uint m0 = m_base + tm * 4u + 0u;
+    uint m1 = m_base + tm * 4u + 1u;
+    uint m2 = m_base + tm * 4u + 2u;
+    uint m3 = m_base + tm * 4u + 3u;
+    uint n0 = n_base + tn * 4u + 0u;
+    uint n1 = n_base + tn * 4u + 1u;
+    uint n2 = n_base + tn * 4u + 2u;
+    uint n3 = n_base + tn * 4u + 3u;
+    if (m0 < M && n0 < N) b_out.data[out_off + m0 * out_stride + n0] = floatBitsToUint(acc_0_0);
+    if (m0 < M && n1 < N) b_out.data[out_off + m0 * out_stride + n1] = floatBitsToUint(acc_0_1);
+    if (m0 < M && n2 < N) b_out.data[out_off + m0 * out_stride + n2] = floatBitsToUint(acc_0_2);
+    if (m0 < M && n3 < N) b_out.data[out_off + m0 * out_stride + n3] = floatBitsToUint(acc_0_3);
+    if (m1 < M && n0 < N) b_out.data[out_off + m1 * out_stride + n0] = floatBitsToUint(acc_1_0);
+    if (m1 < M && n1 < N) b_out.data[out_off + m1 * out_stride + n1] = floatBitsToUint(acc_1_1);
+    if (m1 < M && n2 < N) b_out.data[out_off + m1 * out_stride + n2] = floatBitsToUint(acc_1_2);
+    if (m1 < M && n3 < N) b_out.data[out_off + m1 * out_stride + n3] = floatBitsToUint(acc_1_3);
+    if (m2 < M && n0 < N) b_out.data[out_off + m2 * out_stride + n0] = floatBitsToUint(acc_2_0);
+    if (m2 < M && n1 < N) b_out.data[out_off + m2 * out_stride + n1] = floatBitsToUint(acc_2_1);
+    if (m2 < M && n2 < N) b_out.data[out_off + m2 * out_stride + n2] = floatBitsToUint(acc_2_2);
+    if (m2 < M && n3 < N) b_out.data[out_off + m2 * out_stride + n3] = floatBitsToUint(acc_2_3);
+    if (m3 < M && n0 < N) b_out.data[out_off + m3 * out_stride + n0] = floatBitsToUint(acc_3_0);
+    if (m3 < M && n1 < N) b_out.data[out_off + m3 * out_stride + n1] = floatBitsToUint(acc_3_1);
+    if (m3 < M && n2 < N) b_out.data[out_off + m3 * out_stride + n2] = floatBitsToUint(acc_3_2);
+    if (m3 < M && n3 < N) b_out.data[out_off + m3 * out_stride + n3] = floatBitsToUint(acc_3_3);
+}

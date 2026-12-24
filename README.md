@@ -55,7 +55,13 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   (`temperature > 0`) use standard top-k/top-p sampling. Optional env knobs:
   - `STRIXWIN_DRAFT_TOKENS`: default draft count for `--mtp` (default `2`).
   - `STRIXWIN_DRAFT_VOCAB`: draft head vocabulary slice size in columns, multiple of 128 (default `98304`; `0` = full vocab).
-  - `STRIXWIN_EXL3_TRELLIS=1`: run non-expert linears from trellis GEMV instead of pre-decoded FP16 `W_eff` (A/B knob).
+  - `STRIXWIN_NE_FP16=1`: force non-expert linears on pre-decoded FP16 `W_eff` (`weff_gemv_b4` / `weff_gemm_t64`) instead of the default
+    wave trellis GEMV for `M <= 4` (`exl3_gemv_wave`).
+  - `STRIXWIN_EXL3_TRELLIS=1`: run non-expert linears from trellis GEMV for all `M` (default uses wave trellis GEMV for `M <= 4` and FP16 tiled GEMM for `M >= 64`).
+  - `STRIXWIN_OLD_MOE_GEMV=1`: use legacy `moe_expert_gemv_fast` for small-M (`M < 16`) MoE GEMV instead of default `moe_expert_gemv_wave` (A/B knob).
+  - `STRIXWIN_OLD_PREFILL_GEMV=1`: disable `weff_gemm_t64` tiled FP16 GEMM for `M >= 64` (restores 4-row `weff_gemv_b4` loop; A/B knob).
+  - `STRIXWIN_OLD_DRAFT_HEAD=1`: use FP16 `W_eff` draft head projection instead of default per-row int8 `lmhead_q8_gemv` (also skips its
+    ~201 MB int8 build at load). Target greedy tokens are unchanged either way — MTP target verifies every proposal.
   - `STRIXWIN_MOE_GROUPED=0`: disable grouped expert-tile MoE prefill (`M >= 16`), reverting to per-assignment MoE GEMV (A/B knob; default grouped on).
   - `STRIXWIN_OLD_HC_MIX=1`: disable per-row int8 HC mix (`gr_fn_q8` + `gr_up_q8_gate`, default on for `M <= 4` on the 82 EXL3 combine
     sites) and skip building its ~340 MB int8 weights at load (A/B knob).
@@ -86,7 +92,67 @@ CLI one-shot generation:
 
 ## Measured Performance (Windows 11, Strix Halo 8060S)
 
-### Latest pass: sibling `exllamav3-amd` optimization ports
+### Latest pass: Crucible / other Strix Halo EXL3 engine research ports
+
+Researched [Yamz-Labs/kyojin](https://github.com/Yamz-Labs/kyojin/tree/main/exllamav3),
+[jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo) (native C++/HIP Qwen4 EXL3 engine),
+[CarouselAether/rocm_exl3](https://github.com/CarouselAether/rocm_exl3) (`RDNA_NOTES.md` and gfx1151 WMMA/MoE kernels),
+[hyukudan/strix-trellis](https://github.com/hyukudan/strix-trellis), and
+[shawnshekari/strixite](https://github.com/shawnshekari/strixite) (from-scratch Qwen4-35B-A3B engine; ~70 tok/s decode and ~3,190 tok/s
+prefill on **8-bit `strixw` weights**, not EXL3 — its throughput mostly comes from simpler 8-bit kernels plus big prefill chunks and wide MTP).
+Crucible's Qwen4 EXL3 4.08/5.05 bpw numbers (~3,360–4,615 tok/s cold prefill, C=1 greedy MTP-7 decode ~69 prose / ~108–129 code tok/s, and
+plain AR ~65–70 tok/s) were measured on Linux ROCm 10.2 with `performance` power profile (~110–140 W package power, 2.67–2.69 GHz clocks).
+See `docs/research_notes.md` items 18–21 for full sources and details.
+
+Ports implemented in this pass (details and A/B opt-out knobs in the list above):
+- **Crucible-style wave trellis GEMV** (`exl3_gemv_wave`, `moe_expert_gemv_wave`) adapted from Crucible's `LinGemvBody` (`exl3.h`,
+  `exl3_gemv.h`, `lane_window.h`): one wave32 per 16-column tile block, 3-dword lane window loads (4-tile register prefetch), contiguous
+  `7K+16`-bit extraction into 8 fragment states, 2 `subgroupShuffleXor` reduction steps, and **zero workgroup barriers and zero LDS** in the
+  kernel (replacing 2 barriers + 32 LDS weight reads per 16-k tile in the old LDS GEMV). Non-expert Cyber-Frost EXL3 weights are **K6**
+  (3.5 bpw avg pack, `mcg` codebook); wave trellis GEMV replaces FP16 `W_eff` GEMV for `M <= 4`, cutting dense weight bytes **2.67x**
+  (e.g. `lm_head` 381 MB trellis vs 1017 MB FP16; GDN qkv 12.6 MB vs 33.6 MB). Routed MoE uses it for `M < 16` (opt out `STRIXWIN_OLD_MOE_GEMV=1`).
+- **Tiled prefill FP16 GEMM `weff_gemm_t64`** (64×64×32 LDS tiles, 4×4 `vec4` micro-tile, 16 named scalar FP32 accumulators): fixes a major
+  prefill bug where `M >= 5` looped `weff_gemv_b4` in 4-row GEMV slices, re-reading all non-expert FP16 weights `M/4` times per chunk
+  (~128× at `chunk_size=512`). Default for `M >= 64` (opt out `STRIXWIN_OLD_PREFILL_GEMV=1`).
+- **Per-row int8 draft head `lmhead_q8_gemv`** (simpler alternative to Crucible's q4/q2 coarse draft-head + EXL3 block-rescore in `draft_quant.h`):
+  symmetric per-row int8 on the 98,304-row draft slice (~201 MB vs ~402 MB FP16), wave32-shuffle reduction, reads at **~216 GB/s**.
+  Also fixed a bug in the draft tail on the `weff` path where `tail.weff_u32_off` was not offset by `draft_tail_start_`.
+- **Bank-free `gr_up_q8_gate` LDS transpose**: eliminates 8-way LDS bank conflicts on `sh_t` reads; bit-identical output.
+
+Measured kernel-level and GPU-timestamp results (reliable under desktop CPU noise; wall-clock tok/s caveat below):
+
+| Measurement | Old path | New path | Delta |
+|---|---|---|---|
+| MoE wave GEMV partial time, gate `K=2048, N=512` M=1 / M=2 / M=4 | 46.2 / 91.8 / 176.2 µs | 33.3 / 60.1 / 116.9 µs | **−28% / −34.5% / −34%** |
+| MoE wave GEMV partial time, down `K=512, N=2048` M=1 / M=2 | 51.2 / 92.7 µs | 34.8 / 60.7 µs | **−32% / −34%** |
+| Non-expert wave K6 GEMV (`K=2048, N=8192`, M=1 / M=2) vs FP16 `weff_gemv_b4` | 0.147 / 0.151 ms | 0.083 / 0.085 ms (ks4) | **−44% kernel time** (bytes 12.6 MB vs 33.6 MB) |
+| Non-expert wave vs previous trellis `exl3_gemv_fast` | 33–71 GB/s | 108–151 GB/s (shapes tested) | **~2–2.7× throughput** |
+| `weff_gemm_t64` prefill GEMM vs 4-row `weff_gemv_b4` loop (`M=512`) | 9.70 ms (`K=2048,N=8192`), 1.52 ms (`K=512,N=2048`) | 3.60 ms / 0.24 ms (best burst, 4.8 TF/s) | **2.7–6.3× faster** |
+| Draft head GEMV `N=98304, K=2048` (`weff_gemv_b4` vs `lmhead_q8_gemv`) | 1.670 ms (402 MB FP16) | 0.928 ms (201 MB int8) | **−44.5%** |
+| Whole-model GPU time per plain token (calibrated: ref GEMV 0.0361 vs 0.0373 ms, ~3% clock diff) | 81.64 ms (FP16 `W_eff` + old MoE) | **53.12 ms** (wave trellis + wave MoE) | **−35% GPU time** |
+| Whole-model GPU time for M=2 / M=3 verify-shaped pass (same calibration) | 87.45 / 93.31 ms | **60.13 / 64.26 ms** | **−31% GPU time** |
+
+Accuracy & exactness for the new wave build: partials match `exl3_gemv_fast` to `relL2 ≈ 4.2–4.5e-7` for every `bits = 1..8` and `M = 1..4`;
+`t64` matches `weff_gemv_b4` to `relL2 ≈ 7.9e-7`; `test_grouped` grouped vs ungrouped MoE prefill is **bit-exact (`max_abs_diff = 0`)**;
+`test_mtp 96` gave **6/6 exact vs plain on both D=2 and D=3**; fixed-prompt logits vs `7cbafad` default have **cosine 0.9973** with top-1
+`11751` (`' Paris'`) and **top-5 5/5** overlap. Plain greedy token IDs can differ from `7cbafad` on a few prompts because wave GEMV uses a
+different (fixed per-row) FP32 summation partition over trellis weights rather than FP16-rounded `W_eff` (greedy outputs remain coherent).
+`test_core`, `test_gpu`, `test_decode_kernels`, `test_ported_kernels`, and `test_gemm_t64` all passed, and `dumpbin /dependents` lists only
+`vulkan-1.dll`, `WS2_32.dll`, Win32/CRT. **HTTP functional suite on this exact commit was not re-run to completion**: an external
+`exllamav3-amd\serve_model.py` process (port 8090, holding ~25 GB GPU memory) was concurrently loading/serving a second model on the GPU,
+preventing our server from finishing pack load within the 240 s health window (server cleanup verified 0 remaining processes; HTTP server
+code itself is unchanged from the passing `7cbafad` run, and full-model `test_mtp` and `test_grouped` passed on this code).
+
+**Wall-clock throughput caveat (machine heavily contended this session)**: clean wall-clock throughput could not be re-measured after
+~10:30 local because external background jobs (Chrome, Python, `omp`, `backgrounddownload`, Taskmgr) were consuming **~4 to ~14 non-idle CPU
+cores** (`bench_wrap` `avg_bg_cores` 1.4–4.0, spikes to 3.1–4.0) and CPU thermal zone sat at **85–92 °C** on `HP Optimized (Modern Standby)`
+power plan. Under that thermal/power pressure APU package throttling cut both plain and MTP wall rates 2–5× (4–25 tok/s spikes on identical
+code). The calibrated GPU-timestamp deltas (−35% decode GPU time, −31% verify GPU time) and isolated kernel microbenchmarks above are the
+trustworthy measurements for this pass; wall-clock multi-prompt means should be re-run on a cool, idle machine. Earlier sibling ports
+(`7cbafad`) still measured 25.0 plain / 31.6 MTP D=2 tok/s on a cool window; this pass reduces GPU work well below that baseline.
+The ≥40 tok/s decode / ≥2000 tok/s prefill targets are still not demonstrated as clean wall-clock numbers.
+
+### Previous pass: sibling `exllamav3-amd` optimization ports (`7cbafad`)
 
 Applied techniques from `../exllamav3-amd` (see `docs/research_notes.md` items 14–17 for exact sources and skipped nulls):
 per-row int8 HC mix weights (from `gr_mix_q8`, applied to strixWin's exact `W_eff` down + `inject` and `up` formulas without folding
@@ -201,7 +267,9 @@ Comparison context: AMD's published Strix Halo `llama.cpp` Vulkan numbers for Qw
   - `bench_weff.cpp`, `bench_kernels.cpp`: kernel benchmarks (run alone, on quiet machine).
   - `test_decode_kernels.cpp`: `weff_gemv_b4` K=256..2048 vs CPU and `gr_tail_post` vs `gr_tail`+`gr_post` unit checks.
   - `test_grouped.cpp`: grouped MoE prefill bit-exactness check vs ungrouped (`STRIXWIN_MOE_GROUPED=0/1`) and throughput benchmark at L=512/1024.
-  - `test_ported_kernels.cpp`, `bench_ported_kernels.cpp`: correctness and batched GPU timing for `gdn_recur_reg` and int8 HC kernels.
+  - `test_ported_kernels.cpp`, `bench_ported_kernels.cpp`: correctness and batched GPU timing for `gdn_recur_reg`, int8 HC kernels,
+    `lmhead_q8_gemv`, and `exl3_gemv_wave` across `bits = 1..8`.
+  - `test_gemm_t64.cpp`: `weff_gemm_t64` prefill tiled GEMM accuracy vs `weff_gemv_b4` and throughput comparison.
   - `bench_stages.cpp`: prefill lengths (128/512/1024) plus plain and MTP D=2/D=3 decode throughput benchmark.
   - `test_layers.cpp`, `test_model.cpp`, `test_ref.cpp` (+ `cpu_ref.cpp`): early-layer and debug harnesses.
   - `dump_logits.cpp`: fixed-prompt logits/stream dump helper.
