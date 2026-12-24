@@ -1,0 +1,57 @@
+#version 460
+#include "common.glsl"
+
+// PLE dilated causal depthwise conv1d (kernel 4, dilation 3) + silu + gated delta add into streams.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b_hist);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.u0) return;
+
+    float w0 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 0u]);
+    float w1 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 1u]);
+    float w2 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 2u]);
+    float w3 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 3u]);
+
+    float r0 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 0u]);
+    float r1 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 1u]);
+    float r2 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 2u]);
+    float r3 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 3u]);
+    float r4 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 4u]);
+    float r5 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 5u]);
+    float r6 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 6u]);
+    float r7 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 7u]);
+    float r8 = uintBitsToFloat(b2.data[p.u4 + c * 9u + 8u]);
+
+    uint seq = p.u1;
+    for (uint t = 0; t < seq; ++t) {
+        float cur = uintBitsToFloat(b0.data[p.u2 + t * p.u0 + c]);
+        float conv = w0 * r0 + w1 * r3 + w2 * r6 + w3 * cur;
+        float delta = uintBitsToFloat(b3.data[p.u5 + t * p.u0 + c]) + silu_f(conv);
+        uint sidx = p.u6 + t * p.u7 + c;
+        b4.data[sidx] = floatBitsToUint(uintBitsToFloat(b4.data[sidx]) + delta);
+        r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
+        if (p.u8 != 0u) {
+            uint hb = t * (p.u0 * 9u) + c * 9u;
+            b_hist.data[hb + 0u] = floatBitsToUint(r0); b_hist.data[hb + 1u] = floatBitsToUint(r1);
+            b_hist.data[hb + 2u] = floatBitsToUint(r2); b_hist.data[hb + 3u] = floatBitsToUint(r3);
+            b_hist.data[hb + 4u] = floatBitsToUint(r4); b_hist.data[hb + 5u] = floatBitsToUint(r5);
+            b_hist.data[hb + 6u] = floatBitsToUint(r6); b_hist.data[hb + 7u] = floatBitsToUint(r7);
+            b_hist.data[hb + 8u] = floatBitsToUint(r8);
+        }
+    }
+
+    uint sb = p.u4 + c * 9u;
+    b2.data[sb + 0u] = floatBitsToUint(r0); b2.data[sb + 1u] = floatBitsToUint(r1);
+    b2.data[sb + 2u] = floatBitsToUint(r2); b2.data[sb + 3u] = floatBitsToUint(r3);
+    b2.data[sb + 4u] = floatBitsToUint(r4); b2.data[sb + 5u] = floatBitsToUint(r5);
+    b2.data[sb + 6u] = floatBitsToUint(r6); b2.data[sb + 7u] = floatBitsToUint(r7);
+    b2.data[sb + 8u] = floatBitsToUint(r8);
+}

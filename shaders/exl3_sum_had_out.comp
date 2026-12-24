@@ -1,0 +1,41 @@
+#version 460
+#include "common.glsl"
+
+// Sums KSPLIT partials for each (m, n), applies Hadamard-128 block and multiplies by svh.
+// Used by non-expert EXL3 GEMV split (partials layout [ksplit][M][N] or out_stride N).
+// Push: u0 = N, u1 = M, u2 = in_base_off (floats, into b0), u3 = svh_off (floats, into b1),
+//       u4 = out_off (floats, into b2), u5 = out_row_stride, u6 = KSPLIT, u7 = partial_row_stride (0 -> N)
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 128) in;
+shared float sh[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n = gl_WorkGroupID.x * 128u + tid;
+    uint m = gl_WorkGroupID.y;
+    uint N = p.u0;
+    uint KSPLIT = p.u6;
+    uint pstride = p.u7 != 0u ? p.u7 : N;
+
+    float v = 0.0f;
+    if (m < p.u1 && n < N) {
+        for (uint s = 0; s < KSPLIT; ++s)
+            v += uintBitsToFloat(b0.data[p.u2 + (s * p.u1 + m) * pstride + n]);
+    }
+    sh[tid] = v;
+    barrier();
+    for (int st = 1; st < 128; st <<= 1) {
+        float mine = sh[tid];
+        float other = sh[tid ^ st];
+        barrier();
+        sh[tid] = ((int(tid) & st) == 0) ? (mine + other) : (other - mine);
+        barrier();
+    }
+    if (m < p.u1 && n < N) {
+        float sv = uintBitsToFloat(b1.data[p.u3 + n]);
+        b2.data[p.u4 + m * p.u5 + n] = floatBitsToUint(sh[tid] * (0.08838834764831845 * sv));
+    }
+}

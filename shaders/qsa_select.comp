@@ -1,0 +1,83 @@
+#version 460
+#include "common.glsl"
+
+// QSA block top-k selection per query row.
+// Fast path when nb_q <= block_topk: all visible blocks selected -> mask all 1s.
+// Push: u0 = M (query rows), u1 = past_len, u2 = block_topk (512), u3 = mask_words,
+//       u4 = mask_row_stride (words), u5 = mask_off (uint words), u6 = score_scratch_off (floats),
+//       u7 = score_row_stride, u8 = pooled_blocks_total
+DECL_RW_BUF(0, b0); // idx_q [M][4][128] float
+DECL_RW_BUF(1, b1); // pooled_keys float
+DECL_RW_BUF(2, b2); // block_mask uint words
+DECL_RW_BUF(3, b3); // score_scratch float
+
+layout(local_size_x = 256) in;
+shared float sh_val[256];
+shared uint sh_idx[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint abs_pos = p.u1 + m;
+    uint nb_q = (abs_pos + 1u) / 4u;
+    uint mask_words = p.u3;
+
+    if (nb_q <= p.u2) {
+        for (uint w = tid; w < mask_words; w += 256u)
+            b2.data[p.u5 + m * p.u4 + w] = 0xffffffffu;
+        return;
+    }
+
+    for (uint w = tid; w < mask_words; w += 256u)
+        b2.data[p.u5 + m * p.u4 + w] = 0u;
+
+    uint avail = min(nb_q, p.u8);
+    float scale = 1.0f / sqrt(128.0f);
+    for (uint j = tid; j < avail; j += 256u) {
+        float score = 0.0f;
+        for (uint h = 0; h < 4u; ++h) {
+            float dot = 0.0f;
+            uint qb = (m * 4u + h) * 128u;
+            uint pb = j * 128u;
+            for (uint d = 0; d < 128u; ++d)
+                dot += uintBitsToFloat(b0.data[qb + d]) * uintBitsToFloat(b1.data[pb + d]);
+            score += max(dot, 0.0f);
+        }
+        b3.data[p.u6 + m * p.u7 + j] = floatBitsToUint(score * scale);
+    }
+    barrier();
+
+    uint sel_k = min(p.u2, nb_q);
+    for (uint s = 0; s < sel_k; ++s) {
+        float bv = -1e30f;
+        uint bi = 0xffffffffu;
+        for (uint j = tid; j < avail; j += 256u) {
+            float v = uintBitsToFloat(b3.data[p.u6 + m * p.u7 + j]);
+            if (v > bv || (v == bv && j < bi)) { bv = v; bi = j; }
+        }
+        sh_val[tid] = bv;
+        sh_idx[tid] = bi;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                float ov = sh_val[tid + off];
+                uint oi = sh_idx[tid + off];
+                if (ov > sh_val[tid] || (ov == sh_val[tid] && oi < sh_idx[tid])) {
+                    sh_val[tid] = ov;
+                    sh_idx[tid] = oi;
+                }
+            }
+            barrier();
+        }
+        uint best = sh_idx[0];
+        barrier();
+        if (tid == 0u && best != 0xffffffffu) {
+            b3.data[p.u6 + m * p.u7 + best] = floatBitsToUint(-1e30f);
+            uint widx = best >> 5;
+            uint bmask = 1u << (best & 31u);
+            uint addr = p.u5 + m * p.u4 + widx;
+            b2.data[addr] = b2.data[addr] | bmask;
+        }
+        barrier();
+    }
+}

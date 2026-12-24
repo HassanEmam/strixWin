@@ -1,0 +1,7 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+layout(local_size_x = 64) in;
+void main() {
+    if (gl_GlobalInvocationID.x == 0u && p.u0 == 0xdeadbeefu) b0.data[0] = 1u;
+}

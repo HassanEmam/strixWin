@@ -1,0 +1,56 @@
+#version 460
+#include "common.glsl"
+
+// Vectorized row-major FP16 GEMV. Weights stored transposed as W_t [N][K] halfs, loaded via uvec4 (8 halfs).
+// xh read via vec4 (4 floats, 16B aligned) directly from L1-resident global buffer (no LDS bank conflicts).
+// Workgroup = 256 threads = 4 groups of 64 threads; each group reduces one output row n.
+// Push: u0 = M, u1 = K (multiple of 8), u2 = N, u3 = x_base_float_off (mult of 4), u4 = out_base_float_off,
+//       u5 = out_row_stride (floats), u6 = w_u32_off (mult of 4)
+// Grid: gx = ceil(N/4), gy = M.
+
+layout(set = 0, binding = 0) buffer W4_t { uvec4 data[]; } b0;
+layout(set = 0, binding = 1) buffer X4_t { vec4 data[]; } b1;
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 256) in;
+shared float sh_red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    uint m = gl_WorkGroupID.y;
+    uint n = gl_WorkGroupID.x * 4u + wid;
+    uint K = p.u1, N = p.u2;
+    uint K4 = K >> 3u;  // uvec4 per weight row
+    uint x_vec4_row = p.u3 / 4u + m * (K >> 2u);
+    uint w_base_u4 = p.u6 >> 2u;
+    uint row_u4 = n * K4;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (n < N) {
+        uint base_idx = w_base_u4 + row_u4;
+        for (uint kv = lid; kv < K4; kv += 64u) {
+            uvec4 v = b0.data[base_idx + kv];
+            vec4 x01 = b1.data[x_vec4_row + kv * 2u];
+            vec4 x23 = b1.data[x_vec4_row + kv * 2u + 1u];
+            vec2 w01 = unpackHalf2x16(v.x);
+            vec2 w23 = unpackHalf2x16(v.y);
+            vec2 w45 = unpackHalf2x16(v.z);
+            vec2 w67 = unpackHalf2x16(v.w);
+            acc0 += (x01.x * w01.x + x01.y * w01.y) + (x01.z * w23.x + x01.w * w23.y);
+            acc1 += (x23.x * w45.x + x23.y * w45.y) + (x23.z * w67.x + x23.w * w67.y);
+        }
+    }
+
+    sh_red[tid] = acc0 + acc1;
+    barrier();
+    for (uint off = 32u; off > 0u; off >>= 1u) {
+        if (lid < off) sh_red[tid] += sh_red[tid + off];
+        barrier();
+    }
+    uint out_stride = p.u5 != 0u ? p.u5 : N;
+    if (lid == 0u && n < N) {
+        b2.data[p.u4 + m * out_stride + n] = floatBitsToUint(sh_red[tid]);
+    }
+}

@@ -1,0 +1,66 @@
+#version 460
+#include "common.glsl"
+#include "exl3_tables.glsl"
+
+// Barrier-free K-split EXL3 GEMV: each thread computes one output column over a K-slice.
+// Writes partial sums to b2 at layout [ksplit][size_m][out_stride] floats.
+// Grid: gx = ceil(N/64), gy = KSPLIT. Workgroup = 64 threads.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b_lut);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint col = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint ks = gl_WorkGroupID.y;
+    uint KSPLIT = p.u4;
+    int K = int(p.u1), N = int(p.u2);
+    uint size_m = p.u0;
+    int bits = int(p.u3);
+    uint words_per_tile = uint(8 * bits);
+
+    uint kt_count = uint(K) / 16u;
+    uint kt_per_split = (kt_count + KSPLIT - 1u) / KSPLIT;
+    uint kt_start = ks * kt_per_split;
+    uint kt_end = min(kt_count, kt_start + kt_per_split);
+    uint nt_count = p.u9 != 0u ? p.u9 : (p.u2 / 16u);
+
+    uint nt = col >> 4;
+    uint c = col & 15u;
+
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    for (uint kt = kt_start; kt < kt_end; ++kt) {
+        uint tile_wbase = p.u5 + (kt * nt_count + nt) * words_per_tile;
+        uint kbase = kt * 16u;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            if (col < p.u2 && (kbase + uint(r)) < uint(K)) {
+                uint pk = EXL3_POS_PACKED[bits - 1][r * 16 + int(c)];
+                uint a = b0.data[tile_wbase + (pk & 63u)];
+                uint b = b0.data[tile_wbase + ((pk >> 6) & 63u)];
+                uint s0 = pk >> 12;
+                uint w = (s0 == 0u) ? b : ((b >> s0) | (a << (32u - s0)));
+                float wv = uintBitsToFloat(b_lut.data[w & 0xffffu]);
+                #pragma unroll
+                for (int m = 0; m < 16; ++m) {
+                    if (m < int(size_m)) {
+                        float xv = uintBitsToFloat(b1.data[p.u6 + uint(m) * uint(K) + kbase + uint(r)]);
+                        acc[m] += xv * wv;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint m = 0; m < size_m; ++m) {
+        if (m < 16u && col < p.u2) {
+            uint idx = p.u7 + ((ks * size_m + m) * p.u8) + col;
+            b2.data[idx] = floatBitsToUint(acc[m]);
+        }
+    }
+}

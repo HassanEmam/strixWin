@@ -1,0 +1,46 @@
+#version 460
+#include "common.glsl"
+
+// Depthwise causal conv1d (kernel 4, dilation 1) + SiLU, in-place on qkv [seq, C] float rows.
+// Each thread owns one channel c and keeps last 3 inputs in local ring.
+// State layout: b2.data[c * 3 + {0,1,2}] holds previous 3 inputs (oldest first).
+// Push: u0 = channels (8192), u1 = seq (tokens in this chunk), u2 = qkv_off (floats),
+//       u3 = conv_w_off (floats, row stride 4), u4 = conv_state_off (floats, row stride 3)
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b_hist);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.u0) return;
+
+    float w0 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 0u]);
+    float w1 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 1u]);
+    float w2 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 2u]);
+    float w3 = uintBitsToFloat(b1.data[p.u3 + c * 4u + 3u]);
+
+    float h0 = uintBitsToFloat(b2.data[p.u4 + c * 3u + 0u]);
+    float h1 = uintBitsToFloat(b2.data[p.u4 + c * 3u + 1u]);
+    float h2 = uintBitsToFloat(b2.data[p.u4 + c * 3u + 2u]);
+
+    uint seq = p.u1;
+    for (uint t = 0; t < seq; ++t) {
+        uint idx = p.u2 + t * p.u0 + c;
+        float cur = uintBitsToFloat(b0.data[idx]);
+        float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        b0.data[idx] = floatBitsToUint(silu_f(conv));
+        h0 = h1; h1 = h2; h2 = cur;
+        if (p.u5 != 0u) {
+            uint hb = t * (p.u0 * 3u) + c * 3u;
+            b_hist.data[hb + 0u] = floatBitsToUint(h0);
+            b_hist.data[hb + 1u] = floatBitsToUint(h1);
+            b_hist.data[hb + 2u] = floatBitsToUint(h2);
+        }
+    }
+    b2.data[p.u4 + c * 3u + 0u] = floatBitsToUint(h0);
+    b2.data[p.u4 + c * 3u + 1u] = floatBitsToUint(h1);
+    b2.data[p.u4 + c * 3u + 2u] = floatBitsToUint(h2);
+}

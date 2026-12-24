@@ -1,0 +1,18 @@
+#version 460
+#include "common.glsl"
+
+// out[i] = silu(gate[i]) * up[i]
+// Push: u0 = count, u1 = gate_off, u2 = up_off, u3 = out_off
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 256) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.u0) return;
+    float g = uintBitsToFloat(b0.data[p.u1 + i]);
+    float u = uintBitsToFloat(b1.data[p.u2 + i]);
+    b2.data[p.u3 + i] = floatBitsToUint(silu_f(g) * u);
+}

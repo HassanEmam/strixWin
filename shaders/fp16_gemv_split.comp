@@ -1,0 +1,53 @@
+#version 460
+#include "common.glsl"
+
+// Coalesced packed-FP16 GEMV partial sums. Weight layout: row-major [K][N] packed 2 halfs per uint32
+// (uint index = k * (N/2) + (col >> 1)). Supports N multiple of 2; columns handled in pairs by even threads.
+// To keep adjacent threads reading adjacent uint words (perfect coalescing), each thread handles TWO
+// adjacent columns (col0 = 2*tid_in_block, col1 = col0+1) -> one uint load yields both weights via unpackHalf2x16!
+// Grid: gx = ceil(N / 128), gy = KSPLIT. Workgroup = 64 threads.
+DECL_RW_BUF(0, b0); // weights packed half2 uint32 array [K][N/2]
+DECL_RW_BUF(1, b1); // xh float [M][K] (or single x)
+DECL_RW_BUF(2, b2); // partials float [ks][M][N]
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint pair_id = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x; // each thread handles columns 2*pair_id, 2*pair_id+1
+    uint ks = gl_WorkGroupID.y;
+    uint KSPLIT = p.u4;
+    uint K = p.u1, N = p.u2, M = p.u0;
+    uint pair_count = N / 2u;
+    if (pair_id >= pair_count) return;
+
+    uint kt_per_split = (K + KSPLIT - 1u) / KSPLIT; // K slice per split in rows (use K directly)
+    uint k_per_split = (K + KSPLIT - 1u) / KSPLIT;
+    uint k_start = ks * k_per_split;
+    uint k_end = min(K, k_start + k_per_split);
+    uint w_row_stride = N / 2u; // uint words per K row
+
+    float acc0[8];
+    float acc1[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) { acc0[m] = 0.0f; acc1[m] = 0.0f; }
+
+    for (uint k = k_start; k < k_end; ++k) {
+        uint wpair = b0.data[p.u5 + k * w_row_stride + pair_id];
+        vec2 w2 = unpackHalf2x16(wpair);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < int(M)) {
+                float xv = uintBitsToFloat(b1.data[p.u6 + uint(m) * K + k]);
+                acc0[m] += xv * w2.x;
+                acc1[m] += xv * w2.y;
+            }
+        }
+    }
+
+    uint col0 = pair_id * 2u;
+    for (uint m = 0; m < M && m < 8u; ++m) {
+        uint base = p.u7 + (ks * M + m) * N + col0;
+        b2.data[base] = floatBitsToUint(acc0[m]);
+        b2.data[base + 1u] = floatBitsToUint(acc1[m]);
+    }
+}

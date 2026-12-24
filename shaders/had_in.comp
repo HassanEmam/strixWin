@@ -1,0 +1,37 @@
+#version 460
+#include "common.glsl"
+
+// y_had = HAD128(x * suh) per 128-element block.
+// Push: u0 = K, u1 = M, u2 = x_offset_float, u3 = suh_offset_float,
+//       u4 = out_offset_float, u5 = x_row_stride, u6 = out_row_stride
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 128) in;
+shared float sh[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint k = gl_WorkGroupID.x * 128u + tid;
+    uint m = gl_WorkGroupID.y;
+    uint K = p.u0;
+    bool valid = (m < p.u1 && k < K);
+
+    float v = 0.0f;
+    if (valid) {
+        v = uintBitsToFloat(b0.data[p.u2 + m * p.u5 + k]) * uintBitsToFloat(b1.data[p.u3 + k]);
+    }
+    sh[tid] = v;
+    barrier();
+    for (int s = 1; s < 128; s <<= 1) {
+        float mine = sh[tid];
+        float other = sh[tid ^ s];
+        barrier();
+        sh[tid] = ((int(tid) & s) == 0) ? (mine + other) : (other - mine);
+        barrier();
+    }
+    if (valid) {
+        b2.data[p.u4 + m * p.u6 + k] = floatBitsToUint(sh[tid] * 0.08838834764831845);
+    }
+}

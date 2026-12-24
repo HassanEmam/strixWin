@@ -1,0 +1,1827 @@
+#include "model.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+#include "exl3.hpp"
+#include "half.hpp"
+#include "json.hpp"
+
+namespace strixwin {
+
+namespace {
+
+uint32_t align_u32(uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; }
+uint64_t align_u64(uint64_t v, uint64_t a) { return (v + a - 1u) / a * a; }
+
+uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+
+std::string join_path(const std::string& a, const std::string& b) {
+    return (std::filesystem::path(a) / b).string();
+}
+
+std::vector<uint32_t> pack_u16_to_u32_raw(const void* src, size_t u16_count) {
+    std::vector<uint32_t> out(u16_count / 2);
+    std::memcpy(out.data(), src, u16_count * 2);
+    return out;
+}
+
+} // namespace
+
+ModelConfig ModelConfig::from_dir(const std::string& dir) {
+    Json root = parse_json_file(join_path(dir, "config.json"));
+    Json tc = root.at("text_config");
+    ModelConfig c;
+    c.hidden_size = tc.at("hidden_size").as_int();
+    c.num_hidden_layers = tc.at("num_hidden_layers").as_int();
+    c.hc_mult = tc.value_or_int("hc_count", 4);
+    c.hc_rank = 256;
+    if (tc.has("hc_lowrank")) c.hc_rank = tc.at("hc_lowrank").as_int();
+    c.num_experts = tc.at("num_experts").as_int();
+    c.num_experts_per_tok = tc.at("num_experts_per_tok").as_int();
+    c.moe_intermediate_size = tc.at("moe_intermediate_size").as_int();
+    c.shared_expert_intermediate_size = tc.value_or_int("shared_expert_intermediate_size", c.moe_intermediate_size);
+    c.num_q_heads = tc.at("num_attention_heads").as_int();
+    c.num_kv_heads = tc.at("num_key_value_heads").as_int();
+    c.head_dim = tc.at("head_dim").as_int();
+    c.linear_num_key_heads = tc.at("linear_num_key_heads").as_int();
+    c.linear_num_value_heads = tc.at("linear_num_value_heads").as_int();
+    c.linear_key_head_dim = tc.at("linear_key_head_dim").as_int();
+    c.linear_value_head_dim = tc.at("linear_value_head_dim").as_int();
+    c.linear_conv_kernel = tc.value_or_int("linear_conv_kernel_dim", 4);
+    c.indexer_n_heads = tc.at("indexer_n_heads").as_int();
+    c.indexer_kv_heads = tc.at("indexer_kv_heads").as_int();
+    c.indexer_head_dim = tc.at("indexer_head_dim").as_int();
+    c.indexer_budget = tc.at("indexer_budget").as_int();
+    c.indexer_compress_ratio = tc.at("indexer_compress_ratio").as_int();
+    c.rms_norm_eps = float(tc.value_or_double("rms_norm_eps", 1e-6));
+    if (tc.has("rope_parameters") && tc.at("rope_parameters").is_object()) {
+        const Json& rp = tc.at("rope_parameters");
+        if (rp.has("rope_theta")) c.rope_theta = float(rp.at("rope_theta").as_double());
+        if (rp.has("partial_rotary_factor")) c.partial_rotary_factor = float(rp.at("partial_rotary_factor").as_double());
+    }
+    c.vocab_size = tc.at("vocab_size").as_int();
+    c.max_position_embeddings = tc.at("max_position_embeddings").as_int();
+    c.eos_token_id = int(tc.at("eos_token_id").as_int());
+    c.ple_eos_token_id = c.eos_token_id;
+    if (tc.has("ple_layer_ids") && !tc.at("ple_layer_ids").arr.empty())
+        c.ple_layer_id_1based = tc.at("ple_layer_ids").at(0).as_int();
+    c.ngram_size = tc.value_or_int("ngram_size", 3);
+    c.heads_per_ngram = tc.value_or_int("heads_per_ngram", 8);
+    c.ple_embed_dim = tc.value_or_int("ple_embed_dim", 2048);
+    c.ple_conv_kernel_size = tc.value_or_int("ple_conv_kernel_size", 4);
+    c.ple_conv_dilation = float(c.ngram_size);
+
+    c.layer_is_full_attn.assign(size_t(c.num_hidden_layers), 0);
+    if (tc.has("layer_types")) {
+        const auto& lt = tc.at("layer_types").arr;
+        for (int i = 0; i < c.num_hidden_layers && size_t(i) < lt.size(); ++i)
+            c.layer_is_full_attn[size_t(i)] = (lt[size_t(i)].as_string() == "full_attention") ? 1 : 0;
+    } else {
+        int interval = tc.value_or_int("full_attention_interval", 4);
+        for (int i = 0; i < c.num_hidden_layers; ++i)
+            c.layer_is_full_attn[size_t(i)] = ((i + 1) % interval == 0) ? 1 : 0;
+    }
+    return c;
+}
+
+namespace {
+
+uint32_t load_bits(const TensorView& tv) {
+    return uint32_t(tv.shape[2]) / 16u;
+}
+
+} // namespace
+
+Model::Model() = default;
+Model::~Model() = default;
+
+void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
+                 const std::string& pack_cache_dir, int max_ctx, int chunk_size, int device_index) {
+    model_dir_ = model_dir;
+    max_ctx_ = max_ctx;
+    chunk_size_ = chunk_size;
+    cfg = ModelConfig::from_dir(model_dir);
+
+    ctx_.init(std::getenv("STRIXWIN_VALIDATION") != nullptr, device_index);
+    ctx_.gpu_timestamps_enabled = true;
+    tok_ = std::make_unique<Tokenizer>(tokenizer_dir);
+    build_or_load_weights(pack_cache_dir);
+    allocate_runtime_buffers();
+    reset_state();
+}
+
+void Model::build_or_load_weights(const std::string& pack_cache_dir) {
+    auto t_start = std::chrono::steady_clock::now();
+    std::filesystem::create_directories(pack_cache_dir);
+    const std::string pack_bin_path = join_path(pack_cache_dir, "weights.pack");
+    const std::string manifest_path = join_path(pack_cache_dir, "manifest.json");
+
+    SafeTensorsDir st(model_dir_);
+    cfg.hc_rank = 256;
+    // Read hc rank from input_mix down weight shape if needed
+    if (st.has("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.trellis")) {
+        const auto& tr = st.get("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.trellis");
+        cfg.hc_rank = int(tr.shape[1]) * 16;  // out features = rank (256)
+    }
+
+    struct PlannedExl3 { Exl3Ref ref; std::string prefix; size_t tr_bytes = 0; };
+    struct PlannedDense { DenseRef ref; std::string name; int K = 0, N = 0; };
+    struct PlannedVec { uint32_t off = 0; std::string name; size_t count = 0; };
+
+    std::vector<PlannedExl3> p_exl3;
+    std::vector<PlannedDense> p_dense;
+    std::vector<PlannedVec> p_vec;
+
+    uint32_t cur_tr_u32 = 0, cur_suh = 0, cur_svh = 0;
+    uint32_t cur_weff_u32[2] = {0u, 0u};
+
+    // Lightweight metadata-only EXL3 planner (reads headers, no weight copy)
+    auto plan_exl3 = [&](const std::string& prefix) -> Exl3Ref {
+        auto it = exl3_map_.find(prefix);
+        if (it != exl3_map_.end()) return it->second;
+        const TensorView& tr = st.get(prefix + ".trellis");
+        Exl3Ref r;
+        r.K = uint32_t(tr.shape[0]) * 16u;
+        r.N = uint32_t(tr.shape[1]) * 16u;
+        r.bits = load_bits(tr);
+        r.cb = st.has(prefix + ".mcg") ? 1u : (st.has(prefix + ".mul1") ? 2u : 0u);
+        cur_tr_u32 = align_u32(cur_tr_u32, 64);
+        r.tr_u32 = cur_tr_u32;
+        uint32_t tr_u32_words = uint32_t(tr.numel() / 2);
+        cur_tr_u32 += tr_u32_words;
+        cur_suh = align_u32(cur_suh, 64);
+        r.suh_off = cur_suh;
+        cur_suh += uint32_t(tr.shape[0] * 16);
+        cur_svh = align_u32(cur_svh, 64);
+        r.svh_off = cur_svh;
+        cur_svh += uint32_t(tr.shape[1] * 16);
+        int wp = (uint64_t(cur_weff_u32[0]) * 4ull > 3400000000ull) ? 1 : 0;
+        r.weff_buf = uint32_t(wp);
+        r.weff_u32_off = align_u32(cur_weff_u32[wp], 64);
+        uint64_t wu32 = (uint64_t(r.K) * uint64_t(r.N)) / 2ull;
+        cur_weff_u32[wp] = align_u32(uint32_t(uint64_t(cur_weff_u32[wp]) + wu32), 64);
+        exl3_map_[prefix] = r;
+        PlannedExl3 pe; pe.ref = r; pe.prefix = prefix; pe.tr_bytes = tr.nbytes;
+        p_exl3.push_back(std::move(pe));
+        return r;
+    };
+
+    uint32_t cur_dense_f = 0, cur_vec_f = 0;
+    auto plan_dense_t = [&](const std::string& name) -> DenseRef {
+        auto it = dense_map_.find(name);
+        if (it != dense_map_.end()) return it->second;
+        const TensorView& tv = st.get(name);
+        DenseRef r;
+        r.N = uint32_t(tv.shape[0]);  // out features
+        r.K = uint32_t(tv.shape[1]);  // in features
+        cur_dense_f = align_u32(cur_dense_f, 64);
+        r.w_off = cur_dense_f;
+        cur_dense_f += r.K * r.N;
+        dense_map_[name] = r;
+        PlannedDense pd; pd.ref = r; pd.name = name; pd.K = int(r.K); pd.N = int(r.N);
+        p_dense.push_back(std::move(pd));
+        return r;
+    };
+
+    auto plan_vec = [&](const std::string& name) -> uint32_t {
+        auto it = vec_map_.find(name);
+        if (it != vec_map_.end()) return it->second;
+        const TensorView& tv = st.get(name);
+        cur_vec_f = align_u32(cur_vec_f, 64);
+        uint32_t off = cur_vec_f;
+        cur_vec_f += uint32_t(tv.numel());
+        vec_map_[name] = off;
+        PlannedVec pv; pv.off = off; pv.name = name; pv.count = tv.numel();
+        p_vec.push_back(std::move(pv));
+        return off;
+    };
+
+    // Build block descriptors: trunk 0..N-1, then MTP block (index num_hidden_layers) if present
+    struct BlockDesc { int layer_idx; std::string bprefix; bool full; std::string mlp_prefix; };
+    std::vector<BlockDesc> bdesc;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        std::string lp = "model.language_model.layers." + std::to_string(l);
+        bdesc.push_back({l, lp, cfg.layer_is_full_attn[size_t(l)] == 1, lp + ".mlp"});
+    }
+    has_mtp_ = st.has("mtp.layers.0.mlp.shared_expert.gate_proj.trellis");
+    if (has_mtp_)
+        bdesc.push_back({cfg.num_hidden_layers, "mtp.layers.0", true, "mtp.layers.0.mlp"});
+
+    blocks_.resize(bdesc.size());
+    moe_tables_.resize(bdesc.size());
+    gdn_slot_of_block_.assign(bdesc.size(), -1);
+    attn_slot_of_block_.assign(bdesc.size(), -1);
+
+    // Plan block-level weights
+    int gdn_count = 0, attn_count = 0;
+    std::vector<HCRef> pending_hc;  // store directly in blocks_
+
+    struct ExpertMetaPlan {
+        std::vector<uint32_t> gate_off_u32, gate_bits, up_off_u32, up_bits, dn_off_u32, dn_bits;
+        uint32_t slab_u32_size = 0;
+    };
+    std::vector<ExpertMetaPlan> expert_meta(bdesc.size());
+
+    uint32_t cur_meta_u32 = 0, cur_msuh = 0, cur_msvh = 0;
+
+    auto plan_hc = [&](HCRef& hc, const std::string& hp, bool use_combine) {
+        hc.norm_w_off = plan_vec(hp + ".hc_norm.weight");
+        hc.has_combine = use_combine ? 1u : 0u;
+        if (use_combine) hc.inject_off = plan_vec(hp + ".block_inject_weight.weight");
+        std::string dname = hp + ".input_mix_weight_down";
+        std::string uname = hp + ".input_mix_weight_up";
+        if (st.has(dname + ".trellis")) {
+            hc.is_exl3 = true;
+            hc.down_exl3 = plan_exl3(dname);
+            hc.up_exl3 = plan_exl3(uname);
+        } else {
+            hc.is_exl3 = false;
+            hc.down_dense = plan_dense_t(dname + ".weight");
+            hc.up_dense = plan_dense_t(uname + ".weight");
+        }
+    };
+
+    auto plan_moe_meta = [&](size_t bi, const std::string& mlp_prefix) {
+        MoELayerTables& mt = moe_tables_[bi];
+        mt.cb = st.has(mlp_prefix + ".experts.0.gate_proj.mcg") ? 1u : 0u;
+        ExpertMetaPlan& emp = expert_meta[bi];
+        emp.gate_off_u32.resize(cfg.num_experts); emp.gate_bits.resize(cfg.num_experts);
+        emp.up_off_u32.resize(cfg.num_experts); emp.up_bits.resize(cfg.num_experts);
+        emp.dn_off_u32.resize(cfg.num_experts); emp.dn_bits.resize(cfg.num_experts);
+
+        uint32_t slab_u32 = 0;
+        auto do_proj = [&](const char* proj, std::vector<uint32_t>& offs, std::vector<uint32_t>& bits,
+                          uint32_t& off_tab_off, uint32_t& bits_tab_off, uint32_t& suh_off, uint32_t& svh_off,
+                          uint32_t& cur_suh_c, uint32_t& cur_svh_c) {
+            for (int e = 0; e < cfg.num_experts; ++e) {
+                std::string p = mlp_prefix + ".experts." + std::to_string(e) + "." + proj;
+                const TensorView& tr = st.get(p + ".trellis");
+                slab_u32 = align_u32(slab_u32, 64);  // 256-byte aligned u32 offset
+                offs[size_t(e)] = slab_u32;
+                bits[size_t(e)] = load_bits(tr);
+                slab_u32 += uint32_t(tr.numel() / 2);
+            }
+            cur_meta_u32 = align_u32(cur_meta_u32, 64);
+            off_tab_off = cur_meta_u32;
+            cur_meta_u32 += uint32_t(cfg.num_experts);
+            cur_meta_u32 = align_u32(cur_meta_u32, 64);
+            bits_tab_off = cur_meta_u32;
+            cur_meta_u32 += uint32_t(cfg.num_experts);
+
+            const TensorView& suh0 = st.get(mlp_prefix + ".experts.0." + proj + ".suh");
+            const TensorView& svh0 = st.get(mlp_prefix + ".experts.0." + proj + ".svh");
+            uint32_t suh_len = uint32_t(suh0.numel());
+            uint32_t svh_len = uint32_t(svh0.numel());
+            cur_suh_c = align_u32(cur_suh_c, 64);
+            suh_off = cur_suh_c;
+            cur_suh_c += suh_len * uint32_t(cfg.num_experts);
+            cur_svh_c = align_u32(cur_svh_c, 64);
+            svh_off = cur_svh_c;
+            cur_svh_c += svh_len * uint32_t(cfg.num_experts);
+        };
+
+        do_proj("gate_proj", emp.gate_off_u32, emp.gate_bits, mt.gate_off_tab_off, mt.gate_bits_tab_off, mt.gate_suh_off, mt.gate_svh_off, cur_msuh, cur_msvh);
+        do_proj("up_proj", emp.up_off_u32, emp.up_bits, mt.up_off_tab_off, mt.up_bits_tab_off, mt.up_suh_off, mt.up_svh_off, cur_msuh, cur_msvh);
+        do_proj("down_proj", emp.dn_off_u32, emp.dn_bits, mt.dn_off_tab_off, mt.dn_bits_tab_off, mt.dn_suh_off, mt.dn_svh_off, cur_msuh, cur_msvh);
+        emp.slab_u32_size = align_u32(slab_u32, 64);
+    };
+
+    for (size_t bi = 0; bi < bdesc.size(); ++bi) {
+        BlockWeights& bw = blocks_[bi];
+        bw.layer_idx = bdesc[bi].layer_idx;
+        bw.is_full_attn = bdesc[bi].full;
+        bw.block_prefix = bdesc[bi].bprefix;
+        bw.mlp_prefix = bdesc[bi].mlp_prefix;
+        const std::string& bp = bw.block_prefix;
+
+        plan_hc(bw.attn_hc, bp + ".attn_hyper_connection", true);
+        plan_hc(bw.mlp_hc, bp + ".mlp_hyper_connection", true);
+
+        if (!bw.is_full_attn) {
+            gdn_slot_of_block_[bi] = gdn_count++;
+            bw.gdn_qkv = plan_exl3(bp + ".linear_attn.in_proj_qkv");
+            bw.gdn_z = plan_exl3(bp + ".linear_attn.in_proj_z");
+            bw.gdn_out = plan_exl3(bp + ".linear_attn.out_proj");
+            bw.gdn_a = plan_dense_t(bp + ".linear_attn.in_proj_a.weight");
+            bw.gdn_b = plan_dense_t(bp + ".linear_attn.in_proj_b.weight");
+            bw.conv_w_off = plan_vec(bp + ".linear_attn.conv1d.weight");
+            bw.dt_bias_off = plan_vec(bp + ".linear_attn.dt_bias");
+            bw.a_log_off = plan_vec(bp + ".linear_attn.A_log");
+            bw.gdn_norm_w_off = plan_vec(bp + ".linear_attn.norm.weight");
+        } else {
+            attn_slot_of_block_[bi] = attn_count++;
+            bw.q_proj = plan_exl3(bp + ".self_attn.q_proj");
+            bw.k_proj = plan_exl3(bp + ".self_attn.k_proj");
+            bw.v_proj = plan_exl3(bp + ".self_attn.v_proj");
+            bw.o_proj = plan_exl3(bp + ".self_attn.o_proj");
+            bw.idx_qk_proj = plan_exl3(bp + ".self_attn.indexer.index_qk_proj");
+            bw.q_norm_w_off = plan_vec(bp + ".self_attn.q_norm.weight");
+            bw.k_norm_w_off = plan_vec(bp + ".self_attn.k_norm.weight");
+            bw.idx_q_ln_w_off = plan_vec(bp + ".self_attn.indexer.q_layernorm.weight");
+            bw.idx_k_ln_w_off = plan_vec(bp + ".self_attn.indexer.k_layernorm.weight");
+        }
+
+        bw.router_gate = plan_dense_t(bw.mlp_prefix + ".gate.weight");
+        bw.shared_gate = plan_dense_t(bw.mlp_prefix + ".shared_expert_gate.weight");
+        bw.sh_gate = plan_exl3(bw.mlp_prefix + ".shared_expert.gate_proj");
+        bw.sh_up = plan_exl3(bw.mlp_prefix + ".shared_expert.up_proj");
+        bw.sh_down = plan_exl3(bw.mlp_prefix + ".shared_expert.down_proj");
+
+        plan_moe_meta(bi, bw.mlp_prefix);
+    }
+
+    // PLE weights (trunk layer ple_layer_id_1based - 1)
+    ple_layer_before_block_ = cfg.ple_layer_id_1based - 1;
+    std::string ple_prefix = "model.language_model.layers." + std::to_string(ple_layer_before_block_) + ".ple";
+    has_ple_ = st.has(ple_prefix + ".key_proj.trellis");
+    if (has_ple_) {
+        ple_w_.key_proj = plan_exl3(ple_prefix + ".key_proj");
+        ple_w_.value_proj = plan_exl3(ple_prefix + ".value_proj");
+        ple_w_.norm_key_w_off = plan_vec(ple_prefix + ".norm_key.weight");
+        ple_w_.norm_query_w_off = plan_vec(ple_prefix + ".norm_query.weight");
+        ple_w_.norm_conv_w_off = plan_vec(ple_prefix + ".norm_conv.weight");
+        ple_w_.conv_w_off = plan_vec(ple_prefix + ".conv1d.weight");
+        auto mults = st.get(ple_prefix + ".ple_embedding.layer_multipliers").to_i64();
+        auto offs = st.get(ple_prefix + ".ple_embedding.ngram_heads_offsets").to_i64();
+        auto sizes = st.get(ple_prefix + ".ple_embedding.ngram_heads_vocab_sizes").to_i64();
+        for (int i = 0; i < 3; ++i) ple_w_.multipliers[size_t(i)] = mults[size_t(i)];
+        for (int i = 0; i < 16; ++i) {
+            ple_w_.head_offsets[size_t(i)] = offs[size_t(i)];
+            ple_w_.head_vocab_sizes[size_t(i)] = sizes[size_t(i)];
+        }
+    }
+
+    lm_head_ = plan_exl3("lm_head");
+    plan_hc(final_mixer_, "model.language_model.hyper_connection_mixer", false);
+    final_mixer_.is_exl3 = false;
+
+    if (has_mtp_) {
+        plan_hc(mtp_mixer_, "mtp.hyper_connection_mixer", false);
+        mtp_mixer_.is_exl3 = false;
+        mtp_norm_emb_w_off_ = plan_vec("mtp.pre_fc_norm_embedding.weight");
+        mtp_norm_hid_w_off_ = plan_vec("mtp.pre_fc_norm_hidden.weight");
+        mtp_fc_hid_ = plan_dense_t("mtp.fc_hidden.weight");
+        mtp_fc_emb_ = plan_dense_t("mtp.fc_embedding.weight");
+    }
+
+    // PLE chunk layout (14 buffers, 10 original shards per chunk)
+    const TensorView& ple_sh0 = st.get(ple_prefix + ".ple_embedding.ngram_embedding.shard_0.weight");
+    uint32_t rows_per_shard = uint32_t(ple_sh0.shape[0]);
+    ple_chunk_rows_ = 10u * rows_per_shard;
+    ple_max_valid_row_ = 128u * rows_per_shard;
+
+    // Embedding raw BF16 bytes -> GPU packed BF16 (2 per uint32) byte size = numel*2
+    const TensorView& emb_tv = st.get("model.language_model.embed_tokens.weight");
+    uint64_t emb_bytes = emb_tv.nbytes;
+
+    std::vector<std::pair<std::string, uint64_t>> blob_sizes;
+    blob_sizes.push_back({"exl3_trellis", uint64_t(cur_tr_u32) * 4ull});
+    blob_sizes.push_back({"exl3_suh", uint64_t(cur_suh) * 4ull});
+    blob_sizes.push_back({"exl3_svh", uint64_t(cur_svh) * 4ull});
+    blob_sizes.push_back({"weff_w_0", uint64_t(cur_weff_u32[0]) * 4ull});
+    blob_sizes.push_back({"weff_w_1", uint64_t(cur_weff_u32[1]) * 4ull});
+    blob_sizes.push_back({"dense_w", uint64_t(cur_dense_f) * 4ull});
+    blob_sizes.push_back({"vec_buf", uint64_t(cur_vec_f) * 4ull});
+    blob_sizes.push_back({"meta_u32", uint64_t(cur_meta_u32) * 4ull});
+    blob_sizes.push_back({"moe_suh", uint64_t(cur_msuh) * 4ull});
+    blob_sizes.push_back({"moe_svh", uint64_t(cur_msvh) * 4ull});
+    blob_sizes.push_back({"embed_bf16", emb_bytes});
+    for (size_t bi = 0; bi < bdesc.size(); ++bi)
+        blob_sizes.push_back({"expert_slab_" + std::to_string(bi), uint64_t(expert_meta[bi].slab_u32_size) * 4ull});
+    for (int i = 0; i < 14; ++i)
+        blob_sizes.push_back({"ple_chunk_" + std::to_string(i), uint64_t(ple_chunk_rows_) * 256ull});
+
+    std::string tag = "strixwin-v3-weff-" + std::to_string(cfg.num_hidden_layers) + "-" +
+                      std::to_string(cfg.vocab_size) + "-" + std::to_string(ple_chunk_rows_);
+
+    // Allocate all global GPU buffers to planned sizes
+    weff_w_buf_[0] = ctx_.create_buffer(std::max<uint64_t>(64ull, cur_weff_u32[0]) * 4ull);
+    weff_w_buf_[1] = ctx_.create_buffer(std::max<uint64_t>(64ull, cur_weff_u32[1]) * 4ull);
+    exl3_trellis_buf_ = ctx_.create_buffer(cur_tr_u32 * 4ull);
+    exl3_suh_buf_ = ctx_.create_buffer(cur_suh * 4ull);
+    exl3_svh_buf_ = ctx_.create_buffer(cur_svh * 4ull);
+    dense_w_buf_ = ctx_.create_buffer(cur_dense_f * 4ull);
+    vec_buf_ = ctx_.create_buffer(cur_vec_f * 4ull);
+    meta_u32_buf_ = ctx_.create_buffer(cur_meta_u32 * 4ull);
+    moe_suh_buf_ = ctx_.create_buffer(cur_msuh * 4ull);
+    moe_svh_buf_ = ctx_.create_buffer(cur_msvh * 4ull);
+    embed_bf16_buf_ = ctx_.create_buffer(emb_bytes);
+    for (size_t bi = 0; bi < bdesc.size(); ++bi)
+        moe_tables_[bi].trellis_slab = ctx_.create_buffer(uint64_t(expert_meta[bi].slab_u32_size) * 4ull);
+    ple_table_bufs_.clear();
+    for (int i = 0; i < 14; ++i)
+        ple_table_bufs_.push_back(ctx_.create_buffer(uint64_t(ple_chunk_rows_) * 256ull));
+
+    // Target lookup helpers for GPU buffer + offsets used in upload phase
+    auto gpu_ptr_for_blob = [&](const std::string& name) -> GpuBuffer* {
+        if (name == "exl3_trellis") return exl3_trellis_buf_.get();
+        if (name == "exl3_suh") return exl3_suh_buf_.get();
+        if (name == "exl3_svh") return exl3_svh_buf_.get();
+        if (name == "weff_w_0") return weff_w_buf_[0].get();
+        if (name == "weff_w_1") return weff_w_buf_[1].get();
+        if (name == "dense_w") return dense_w_buf_.get();
+        if (name == "vec_buf") return vec_buf_.get();
+        if (name == "meta_u32") return meta_u32_buf_.get();
+        if (name == "moe_suh") return moe_suh_buf_.get();
+        if (name == "moe_svh") return moe_svh_buf_.get();
+        if (name == "embed_bf16") return embed_bf16_buf_.get();
+        if (name.rfind("expert_slab_", 0) == 0) return moe_tables_[size_t(std::stoi(name.substr(12)))].trellis_slab.get();
+        if (name.rfind("ple_chunk_", 0) == 0) return ple_table_bufs_[size_t(std::stoi(name.substr(10)))].get();
+        throw std::runtime_error("Unknown blob name " + name);
+    };
+
+    // Check if valid pack cache exists
+    bool use_pack = false;
+    if (std::filesystem::exists(manifest_path) && std::filesystem::exists(pack_bin_path)) {
+        try {
+            Json man = parse_json_file(manifest_path);
+            if (man.at("tag").as_string() == tag) {
+                const Json& blobs = man.at("blobs");
+                use_pack = true;
+                for (const auto& bs : blob_sizes) {
+                    if (!blobs.has(bs.first) || uint64_t(blobs.at(bs.first).at(1).as_int()) != bs.second) {
+                        use_pack = false;
+                        break;
+                    }
+                }
+            }
+        } catch (...) { use_pack = false; }
+    }
+
+    if (use_pack) {
+        std::cout << "[strixwin] Loading weights from pack cache: " << pack_bin_path << "\n";
+        MappedFile pack_file(pack_bin_path);
+        Json man = parse_json_file(manifest_path);
+        const Json& blobs = man.at("blobs");
+        for (const auto& bs : blob_sizes) {
+            uint64_t off = uint64_t(blobs.at(bs.first).at(0).as_int());
+            uint64_t sz = bs.second;
+            GpuBuffer* dst = gpu_ptr_for_blob(bs.first);
+            ctx_.upload(*dst, pack_file.data + off, VkDeviceSize(sz));
+        }
+        return;
+    }
+
+    std::cout << "[strixwin] Building weights pack from EXL3 safetensors (first run)...\n";
+    std::string tmp_pack = pack_bin_path + ".tmp";
+    std::ofstream out(tmp_pack, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("Cannot write pack temp file: " + tmp_pack);
+    uint64_t write_off = 0;
+    Json blobs_json = Json::make_object();
+
+    auto write_and_upload_blob = [&](const std::string& name, const void* host_data, uint64_t bytes) {
+        out.write(reinterpret_cast<const char*>(host_data), std::streamsize(bytes));
+        if (!out) throw std::runtime_error("Failed writing pack blob " + name);
+        Json pair = Json::make_array();
+        pair.arr.push_back(Json::make_int(int64_t(write_off)));
+        pair.arr.push_back(Json::make_int(int64_t(bytes)));
+        blobs_json.obj[name] = std::move(pair);
+        write_off += bytes;
+
+        GpuBuffer* dst = gpu_ptr_for_blob(name);
+        ctx_.upload(*dst, host_data, VkDeviceSize(bytes));
+    };
+
+    // 1. Global EXL3 trellis blob
+    {
+        std::vector<uint8_t> host(size_t(cur_tr_u32) * 4ull, 0);
+        for (const auto& pe : p_exl3) {
+            const TensorView& tr = st.get(pe.prefix + ".trellis");
+            std::memcpy(host.data() + size_t(pe.ref.tr_u32) * 4ull, tr.data, pe.tr_bytes);
+        }
+        write_and_upload_blob("exl3_trellis", host.data(), host.size());
+        std::vector<uint8_t>().swap(host);
+    }
+    // 2. suh / svh floats
+    {
+        std::vector<float> suh_h(cur_suh, 0.0f), svh_h(cur_svh, 0.0f);
+        for (const auto& pe : p_exl3) {
+            std::vector<float> s1 = st.get(pe.prefix + ".suh").to_f32();
+            std::vector<float> s2 = st.get(pe.prefix + ".svh").to_f32();
+            std::memcpy(suh_h.data() + pe.ref.suh_off, s1.data(), s1.size() * 4);
+            std::memcpy(svh_h.data() + pe.ref.svh_off, s2.data(), s2.size() * 4);
+        }
+        write_and_upload_blob("exl3_suh", suh_h.data(), suh_h.size() * 4);
+        write_and_upload_blob("exl3_svh", svh_h.data(), svh_h.size() * 4);
+    }
+    // 2b. Pre-decoded FP16 W_eff (half2 packed [N][K]) in two <4GB blobs
+    {
+        auto tw0 = std::chrono::steady_clock::now();
+        std::vector<uint32_t> wh0(cur_weff_u32[0], 0u), wh1(cur_weff_u32[1], 0u);
+        std::vector<uint32_t>* wh[2] = {&wh0, &wh1};
+        for (size_t i = 0; i < p_exl3.size(); ++i) {
+            const auto& pe = p_exl3[i];
+            Exl3Matrix m = load_exl3_matrix(st, pe.prefix);
+            std::vector<uint32_t> h2 = exl3_dequantize_weight_half2(m);
+            std::memcpy(wh[pe.ref.weff_buf]->data() + pe.ref.weff_u32_off, h2.data(), h2.size() * 4);
+            if ((i + 1) % 40 == 0 || i + 1 == p_exl3.size()) {
+                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+                std::cout << "[strixwin] W_eff FP16 dequant " << (i + 1) << "/" << p_exl3.size() << " (" << sec << " s)\n" << std::flush;
+            }
+        }
+        write_and_upload_blob("weff_w_0", wh0.data(), uint64_t(wh0.size()) * 4ull);
+        write_and_upload_blob("weff_w_1", wh1.data(), uint64_t(wh1.size()) * 4ull);
+        std::vector<uint32_t>().swap(wh0);
+        std::vector<uint32_t>().swap(wh1);
+    }
+
+    // 3. Dense transposed FP32 weights
+    {
+        std::vector<float> dense_h(cur_dense_f, 0.0f);
+        for (const auto& pd : p_dense) {
+            const TensorView& tv = st.get(pd.name);
+            std::vector<float> src = tv.to_f32();  // [out=N][in=K] row-major
+            for (int k = 0; k < pd.K; ++k)
+                for (int n = 0; n < pd.N; ++n)
+                    dense_h[size_t(pd.ref.w_off) + size_t(k) * pd.N + n] = src[size_t(n) * pd.K + k];
+        }
+        write_and_upload_blob("dense_w", dense_h.data(), dense_h.size() * 4);
+    }
+    // 4. Vector buffer
+    {
+        std::vector<float> vec_h(cur_vec_f, 0.0f);
+        for (const auto& pv : p_vec) {
+            std::vector<float> src = st.get(pv.name).to_f32();
+            std::memcpy(vec_h.data() + pv.off, src.data(), src.size() * 4);
+        }
+        write_and_upload_blob("vec_buf", vec_h.data(), vec_h.size() * 4);
+    }
+    // 5. Metadata tables, MoE suh and svh
+    {
+        std::vector<uint32_t> meta_h(cur_meta_u32, 0u);
+        std::vector<float> msuh_h(cur_msuh, 0.0f), msvh_h(cur_msvh, 0.0f);
+        for (size_t bi = 0; bi < bdesc.size(); ++bi) {
+            const MoELayerTables& mt = moe_tables_[bi];
+            const ExpertMetaPlan& emp = expert_meta[bi];
+            std::memcpy(meta_h.data() + mt.gate_off_tab_off, emp.gate_off_u32.data(), emp.gate_off_u32.size() * 4);
+            std::memcpy(meta_h.data() + mt.gate_bits_tab_off, emp.gate_bits.data(), emp.gate_bits.size() * 4);
+            std::memcpy(meta_h.data() + mt.up_off_tab_off, emp.up_off_u32.data(), emp.up_off_u32.size() * 4);
+            std::memcpy(meta_h.data() + mt.up_bits_tab_off, emp.up_bits.data(), emp.up_bits.size() * 4);
+            std::memcpy(meta_h.data() + mt.dn_off_tab_off, emp.dn_off_u32.data(), emp.dn_off_u32.size() * 4);
+            std::memcpy(meta_h.data() + mt.dn_bits_tab_off, emp.dn_bits.data(), emp.dn_bits.size() * 4);
+
+            struct ProjSuh { const char* proj; uint32_t base_off; };
+            ProjSuh suh_ps[3] = {{"gate_proj", mt.gate_suh_off}, {"up_proj", mt.up_suh_off}, {"down_proj", mt.dn_suh_off}};
+            ProjSuh svh_ps[3] = {{"gate_proj", mt.gate_svh_off}, {"up_proj", mt.up_svh_off}, {"down_proj", mt.dn_svh_off}};
+            for (int pi = 0; pi < 3; ++pi) {
+                const char* proj = suh_ps[pi].proj;
+                uint32_t sbase = suh_ps[pi].base_off;
+                uint32_t vbase = svh_ps[pi].base_off;
+                uint32_t slen = pi < 2 ? cfg.hidden_size : cfg.moe_intermediate_size;
+                uint32_t vlen = pi < 2 ? cfg.moe_intermediate_size : cfg.hidden_size;
+                for (int e = 0; e < cfg.num_experts; ++e) {
+                    std::string p = bdesc[bi].mlp_prefix + ".experts." + std::to_string(e) + "." + proj;
+                    std::vector<float> s1 = st.get(p + ".suh").to_f32();
+                    std::vector<float> s2 = st.get(p + ".svh").to_f32();
+                    std::memcpy(msuh_h.data() + sbase + size_t(e) * slen, s1.data(), size_t(slen) * 4);
+                    std::memcpy(msvh_h.data() + vbase + size_t(e) * vlen, s2.data(), size_t(vlen) * 4);
+                }
+            }
+        }
+        write_and_upload_blob("meta_u32", meta_h.data(), meta_h.size() * 4);
+        write_and_upload_blob("moe_suh", msuh_h.data(), msuh_h.size() * 4);
+        write_and_upload_blob("moe_svh", msvh_h.data(), msvh_h.size() * 4);
+    }
+
+    // 6. Per-layer expert trellis slabs
+    for (size_t bi = 0; bi < bdesc.size(); ++bi) {
+        const ExpertMetaPlan& emp = expert_meta[bi];
+        std::vector<uint32_t> slab(emp.slab_u32_size, 0u);
+        struct PP { const char* proj; const std::vector<uint32_t>* offs; };
+        PP pps[3] = {{"gate_proj", &emp.gate_off_u32}, {"up_proj", &emp.up_off_u32}, {"down_proj", &emp.dn_off_u32}};
+        for (const auto& pp : pps) {
+            for (int e = 0; e < cfg.num_experts; ++e) {
+                std::string p = bdesc[bi].mlp_prefix + ".experts." + std::to_string(e) + "." + pp.proj;
+                const TensorView& tr = st.get(p + ".trellis");
+                std::memcpy(slab.data() + (*pp.offs)[size_t(e)], tr.data, tr.nbytes);
+            }
+        }
+        write_and_upload_blob("expert_slab_" + std::to_string(bi), slab.data(), slab.size() * 4);
+    }
+
+    // 7. Embedding raw BF16 upload + blob
+    {
+        out.write(reinterpret_cast<const char*>(emb_tv.data), std::streamsize(emb_bytes));
+        Json pair = Json::make_array();
+        pair.arr.push_back(Json::make_int(int64_t(write_off)));
+        pair.arr.push_back(Json::make_int(int64_t(emb_bytes)));
+        blobs_json.obj["embed_bf16"] = std::move(pair);
+        write_off += emb_bytes;
+        ctx_.upload(*embed_bf16_buf_, emb_tv.data, VkDeviceSize(emb_bytes));
+    }
+
+    // 8. PLE 14 chunks (memcpy 10 original shards per chunk; last chunks padded with zeros)
+    {
+        std::vector<uint8_t> chunk_h(size_t(ple_chunk_rows_) * 256ull, 0);
+        for (int c = 0; c < 14; ++c) {
+            std::memset(chunk_h.data(), 0, chunk_h.size());
+            for (int local_s = 0; local_s < 10; ++local_s) {
+                int global_s = c * 10 + local_s;
+                if (global_s >= 128) break;
+                std::string key = ple_prefix + ".ple_embedding.ngram_embedding.shard_" + std::to_string(global_s) + ".weight";
+                const TensorView& tv = st.get(key);
+                std::memcpy(chunk_h.data() + size_t(local_s) * rows_per_shard * 256ull, tv.data, size_t(rows_per_shard) * 256ull);
+            }
+            write_and_upload_blob("ple_chunk_" + std::to_string(c), chunk_h.data(), chunk_h.size());
+        }
+        std::vector<uint8_t>().swap(chunk_h);
+    }
+
+    out.close();
+    { std::error_code ec; std::filesystem::remove(pack_bin_path, ec); }
+    if (std::rename(tmp_pack.c_str(), pack_bin_path.c_str()) != 0)
+        throw std::runtime_error("Failed to finalize pack file");
+    Json man = Json::make_object();
+    man.obj["tag"] = Json::make_string(tag);
+    man.obj["blobs"] = std::move(blobs_json);
+    std::string tmp_man = manifest_path + ".tmp";
+    {
+        std::ofstream mf(tmp_man, std::ios::binary | std::ios::trunc);
+        std::string dump = man.dump();
+        mf.write(dump.data(), std::streamsize(dump.size()));
+    }
+    { std::error_code ec; std::filesystem::remove(manifest_path, ec); }
+    std::rename(tmp_man.c_str(), manifest_path.c_str());
+
+    auto t_end = std::chrono::steady_clock::now();
+    double sec = std::chrono::duration<double>(t_end - t_start).count();
+    std::cout << "[strixwin] Pack built and weights uploaded in " << sec << " s\n";
+}
+
+namespace {
+struct P16 {
+    uint32_t u[16] = {0};
+};
+uint32_t f_to_u(float f) { uint32_t v; std::memcpy(&v, &f, 4); return v; }
+} // namespace
+
+void Model::allocate_runtime_buffers() {
+    const uint32_t M = uint32_t(chunk_size_);
+    const uint32_t D = uint32_t(cfg.hidden_size);
+    const uint32_t HD = uint32_t(cfg.hc_mult * cfg.hidden_size);  // 8192
+    const uint32_t inter = uint32_t(cfg.moe_intermediate_size);   // 512
+    const uint32_t top_k = uint32_t(cfg.num_experts_per_tok);     // 8
+    const uint32_t R = M * top_k;
+
+    streams_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    gr_normed_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    gr_mixed_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
+    gr_post_buf_ = ctx_.create_buffer(size_t(M) * cfg.hc_mult * 4);
+    dm_buf_ = ctx_.create_buffer(size_t(M) * cfg.hc_rank * 4);
+    t_buf_ = ctx_.create_buffer(size_t(M) * cfg.hc_rank * 4);
+    wpre_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    xh_scratch_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    uint32_t zh_floats = std::max<uint32_t>(M * HD, uint32_t(cfg.vocab_size));
+    zh_scratch_ = ctx_.create_buffer(size_t(zh_floats) * 4);
+    part_scratch_buf_ = ctx_.create_buffer(48ull * 1024 * 1024);
+    moe_part_buf_ = ctx_.create_buffer(80ull * 1024 * 1024);
+    tok_ids_buf_ = ctx_.create_buffer(size_t(M) * 4);
+
+    qkv_buf_ = ctx_.create_buffer(size_t(M) * 8192 * 4);
+    z_buf_ = ctx_.create_buffer(size_t(M) * 4096 * 4);
+    a_in_buf_ = ctx_.create_buffer(size_t(M) * 32 * 4);
+    b_in_buf_ = ctx_.create_buffer(size_t(M) * 32 * 4);
+    ba_out_buf_ = ctx_.create_buffer(size_t(M) * 64 * 4);
+    gdn_core_buf_ = ctx_.create_buffer(size_t(M) * 4096 * 4);
+    gdn_normed_buf_ = ctx_.create_buffer(size_t(M) * 4096 * 4);
+    sub_out_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
+
+    qg_buf_ = ctx_.create_buffer(size_t(M) * 8192 * 4);
+    k_in_buf_ = ctx_.create_buffer(size_t(M) * 512 * 4);
+    v_in_buf_ = ctx_.create_buffer(size_t(M) * 512 * 4);
+    q_out_buf_ = ctx_.create_buffer(size_t(M) * cfg.num_q_heads * cfg.head_dim * 4);
+    attn_gate_buf_ = ctx_.create_buffer(size_t(M) * cfg.num_q_heads * cfg.head_dim * 4);
+    attn_o_buf_ = ctx_.create_buffer(size_t(M) * cfg.num_q_heads * cfg.head_dim * 4);
+    idx_qk_buf_ = ctx_.create_buffer(size_t(M) * 640 * 4);
+    idx_q_buf_ = ctx_.create_buffer(size_t(M) * cfg.indexer_n_heads * cfg.indexer_head_dim * 4);
+
+    uint32_t max_blocks = uint32_t(max_ctx_) / cfg.indexer_compress_ratio + 2;
+    uint32_t mask_words = (max_blocks + 31u) / 32u;
+    block_mask_buf_ = ctx_.create_buffer(size_t(M) * mask_words * 4);
+    score_scratch_buf_ = ctx_.create_buffer(size_t(M) * max_blocks * 4);
+
+    router_sel_buf_ = ctx_.create_buffer(size_t(R) * 4);
+    router_logits_buf_ = ctx_.create_buffer(size_t(M) * size_t(cfg.num_experts) * 4);
+    router_w_buf_ = ctx_.create_buffer(size_t(R) * 4);
+    moe_xh_buf_ = ctx_.create_buffer(size_t(R) * D * 4);
+    gate_out_buf_ = ctx_.create_buffer(size_t(R) * inter * 4);
+    up_out_buf_ = ctx_.create_buffer(size_t(R) * inter * 4);
+    down_out_buf_ = ctx_.create_buffer(size_t(R) * D * 4);
+    moe_out_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
+    sh_g_buf_ = ctx_.create_buffer(size_t(M) * inter * 4);
+    sh_u_buf_ = ctx_.create_buffer(size_t(M) * inter * 4);
+    sh_down_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
+    sh_logit_buf_ = ctx_.create_buffer(size_t(M) * 4);
+
+    ple_emb_buf_ = ctx_.create_buffer(size_t(M) * cfg.ple_embed_dim * 4);
+    ple_key_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    ple_key_n_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    ple_val_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
+    ple_q_n_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    ple_gated_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    ple_nc_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    ple_conv_state_buf_ = ctx_.create_buffer(size_t(8192) * 9 * 4);
+    ngram_ids_buf_ = ctx_.create_buffer(size_t(M) * 16 * 4);
+
+    logits_buf_ = ctx_.create_buffer(size_t(cfg.vocab_size) * 4);
+    draft_logits_buf_ = ctx_.create_buffer(size_t(cfg.vocab_size) * 4);
+    if (const char* dv = std::getenv("STRIXWIN_DRAFT_VOCAB")) {
+        int v = std::atoi(dv);
+        draft_v_cols_ = v > 0 ? uint32_t((v / 128) * 128) : 0u;
+    }
+    draft_tail_start_ = uint32_t((uint32_t(cfg.eos_token_id) / 128u) * 128u);
+    if (draft_tail_start_ < draft_v_cols_) draft_v_cols_ = 0u;
+    {
+        std::vector<float> negf(size_t(cfg.vocab_size), -1e30f);
+        ctx_.upload(*draft_logits_buf_, negf.data(), negf.size() * 4);
+    }
+    argmax_buf_ = ctx_.create_buffer(64);
+    mixer_hidden_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
+    dummy_buf_ = ctx_.create_buffer(1024);
+    uint32_t mt_cap = std::max<uint32_t>(uint32_t(chunk_size_), 64u);
+    verify_logits_buf_ = ctx_.create_buffer(size_t(has_mtp_ ? 16u : 1u) * size_t(cfg.vocab_size) * 4);
+    mtp_th_buf_ = ctx_.create_buffer(size_t(mt_cap) * HD * 4);
+    mtp_normed_h_buf_ = ctx_.create_buffer(size_t(mt_cap) * HD * 4);
+    mtp_h_out_buf_ = ctx_.create_buffer(size_t(mt_cap) * HD * 4);
+    mtp_emb_raw_buf_ = ctx_.create_buffer(size_t(mt_cap) * D * 4);
+    mtp_emb_n_buf_ = ctx_.create_buffer(size_t(mt_cap) * D * 4);
+    mtp_emb_out_buf_ = ctx_.create_buffer(size_t(mt_cap) * D * 4);
+    mtp_stack_keep_buf_ = ctx_.create_buffer(size_t(HD) * 4);
+    codebook_lut_buf_ = ctx_.create_buffer(65536 * 4);
+    {
+        std::vector<float> lut(65536);
+        for (int i = 0; i < 65536; ++i) lut[size_t(i)] = exl3_decode_codebook(1, uint16_t(i));
+        ctx_.upload(*codebook_lut_buf_, lut.data(), 65536 * 4);
+    }
+
+    gdn_states_.clear();
+    size_t num_gdn = 0;
+    for (int s : gdn_slot_of_block_) if (s >= 0) ++num_gdn;
+    gdn_states_.assign(num_gdn, GdnState{});
+    for (size_t i = 0; i < num_gdn; ++i) {
+        gdn_states_[i].conv_state = ctx_.create_buffer(size_t(8192) * (cfg.linear_conv_kernel - 1) * 4);
+        gdn_states_[i].recur_state = ctx_.create_buffer(size_t(cfg.linear_num_value_heads) * cfg.linear_key_head_dim * cfg.linear_value_head_dim * 4);
+    }
+    if (has_mtp_) {
+        snap_gdn_conv_.resize(gdn_states_.size());
+        snap_gdn_recur_.resize(gdn_states_.size());
+        for (size_t i = 0; i < gdn_states_.size(); ++i) {
+            snap_gdn_conv_[i] = ctx_.create_buffer(gdn_states_[i].conv_state->size);
+            snap_gdn_recur_[i] = ctx_.create_buffer(gdn_states_[i].recur_state->size);
+        }
+        if (has_ple_) snap_ple_conv_ = ctx_.create_buffer(ple_conv_state_buf_->size);
+        uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
+        uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
+        gdn_hist_conv_slab_ = ctx_.create_buffer(uint64_t(num_gdn) * 16ull * conv_f * 4ull);
+        gdn_hist_recur_slab_ = ctx_.create_buffer(uint64_t(num_gdn) * 16ull * rec_f * 4ull);
+        ple_hist_slab_ = ctx_.create_buffer(16ull * 8192ull * 9ull * 4ull);
+    }
+
+    size_t num_attn = 0;
+    for (int s : attn_slot_of_block_) if (s >= 0) ++num_attn;
+    attn_states_.assign(num_attn, AttnState{});
+    for (size_t i = 0; i < num_attn; ++i) {
+        attn_states_[i].k_cache = ctx_.create_buffer(size_t(max_ctx_) * cfg.num_kv_heads * cfg.head_dim * 4);
+        attn_states_[i].v_cache = ctx_.create_buffer(size_t(max_ctx_) * cfg.num_kv_heads * cfg.head_dim * 4);
+        attn_states_[i].idx_raw_k = ctx_.create_buffer(size_t(max_ctx_) * cfg.indexer_head_dim * 4);
+        attn_states_[i].pooled_keys = ctx_.create_buffer(size_t(max_blocks) * cfg.indexer_head_dim * 4);
+        attn_states_[i].pooled_done = 0;
+    }
+}
+
+void Model::reset_state() {
+    for (auto& gs : gdn_states_) {
+        ctx_.fill_zero(*gs.conv_state);
+        ctx_.fill_zero(*gs.recur_state);
+    }
+    ctx_.fill_zero(*ple_conv_state_buf_);
+    for (auto& as : attn_states_) as.pooled_done = 0;
+    pos_ = 0;
+    last_chunk_rows_ = 0;
+    hist_tokens_.clear();
+    mtp_kv_synced_pos_ = 0;
+    last_trunk_stacks_.clear();
+    last_trunk_stack_base_ = 0;
+    mtp_stats = MtpStats{};
+    gpu_ms_accum = 0.0;
+    wall_ms_accum = 0.0;
+    last_logits_.assign(size_t(cfg.vocab_size), 0.0f);
+}
+
+void Model::prof_section(const char* label, const std::function<void()>& fn) {
+    if (!prof_active_) { fn(); return; }
+    fn();
+    ctx_.submit_and_wait();
+    prof_ms_[label] += ctx_.last_gpu_submit_ms;
+    ctx_.begin_commands();
+}
+
+void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
+                        GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
+    if (M == 0) return;
+    static const bool ne_trellis = std::getenv("STRIXWIN_EXL3_TRELLIS") != nullptr;
+    if (!ne_trellis && weff_w_buf_[r.weff_buf]) {
+        for (uint32_t mb = 0; mb < M; mb += 4u) {
+            uint32_t ms = std::min(4u, M - mb);
+            P16 p{};
+            p.u[0] = ms; p.u[1] = r.K; p.u[2] = r.N;
+            p.u[3] = in_off + mb * in_stride; p.u[4] = out_off + mb * out_stride;
+            p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
+            ctx_.record_dispatch("weff_gemv_b4", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
+                                 {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}});
+        }
+        return;
+    }
+    static const bool old_gemv = std::getenv("STRIXWIN_OLD_GEMV") != nullptr;
+    static const uint32_t ks_env = []() { const char* s = std::getenv("STRIXWIN_GEMV_KS"); return s ? uint32_t(std::atoi(s)) : 0u; }();
+    uint32_t kt_count = r.K / 16u;
+
+    if (!old_gemv) {
+        uint32_t ks = ks_env ? ks_env : std::max<uint32_t>(4u, std::min<uint32_t>(64u, 32768u / std::max<uint32_t>(64u, r.N)));
+        ks = std::min(ks, std::max(1u, kt_count));
+        for (uint32_t mb = 0; mb < M; mb += 8u) {
+            uint32_t ms = std::min(8u, M - mb);
+            uint32_t ks_local = ks;
+            while (uint64_t(ks_local) * ms * r.N > 10ull * 1024ull * 1024ull && ks_local > 1u) ks_local >>= 1u;
+
+            P16 hi{};
+            hi.u[0] = r.K; hi.u[1] = ms; hi.u[2] = in_off + mb * in_stride; hi.u[3] = r.suh_off; hi.u[4] = 0;
+            hi.u[5] = in_stride; hi.u[6] = r.K;
+            ctx_.record_dispatch("had_in", hi.u, sizeof(hi.u), (r.K + 127u) / 128u, ms, 1,
+                                 {{in_buf, 0}, {exl3_suh_buf_.get(), 0}, {xh_scratch_.get(), 0}});
+
+            P16 rg{};
+            rg.u[0] = ms; rg.u[1] = r.K; rg.u[2] = r.N; rg.u[3] = r.bits; rg.u[4] = ks_local;
+            rg.u[5] = r.tr_u32; rg.u[6] = 0; rg.u[7] = 0;
+            rg.u[9] = r.tr_nt_stride ? r.tr_nt_stride : (r.N / 16u); rg.u[10] = r.K;
+            rg.u[11] = (r.cb == 1u) ? 1u : 0u;
+            ctx_.record_dispatch("exl3_gemv_fast", rg.u, sizeof(rg.u), (r.N + 63u) / 64u, ks_local, 1,
+                                 {{exl3_trellis_buf_.get(), 0}, {xh_scratch_.get(), 0},
+                                  {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+
+            P16 so{};
+            so.u[0] = r.N; so.u[1] = ms; so.u[2] = 0; so.u[3] = r.svh_off;
+            so.u[4] = out_off + mb * out_stride; so.u[5] = out_stride; so.u[6] = ks_local; so.u[7] = r.N;
+            ctx_.record_dispatch("exl3_sum_had_out", so.u, sizeof(so.u), (r.N + 127u) / 128u, ms, 1,
+                                 {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}});
+        }
+        return;
+    }
+
+    uint32_t ks = (r.N <= 1024u) ? std::max(4u, std::min<uint32_t>(128u, 32768u / r.N)) : 32u;
+    ks = std::min(ks, std::max(1u, kt_count));
+    for (uint32_t mb = 0; mb < M; mb += 16u) {
+        uint32_t ms = std::min(16u, M - mb);
+        uint32_t ks_local = ks;
+        while (uint64_t(ks_local) * ms * r.N > 12ull * 1024ull * 1024ull && ks_local > 1u) ks_local >>= 1u;
+
+        P16 hi{};
+        hi.u[0] = r.K; hi.u[1] = ms; hi.u[2] = in_off + mb * in_stride; hi.u[3] = r.suh_off; hi.u[4] = 0;
+        hi.u[5] = in_stride; hi.u[6] = r.K;
+        ctx_.record_dispatch("had_in", hi.u, sizeof(hi.u), (r.K + 127u) / 128u, ms, 1,
+                             {{in_buf, 0}, {exl3_suh_buf_.get(), 0}, {xh_scratch_.get(), 0}});
+
+        P16 rg{};
+        rg.u[0] = ms; rg.u[1] = r.K; rg.u[2] = r.N; rg.u[3] = r.bits; rg.u[4] = ks;
+        rg.u[4] = ks_local; rg.u[5] = r.tr_u32; rg.u[6] = 0; rg.u[7] = 0; rg.u[8] = r.N; rg.u[9] = r.N / 16u;
+        ctx_.record_dispatch("exl3_gemv_reg", rg.u, sizeof(rg.u), (r.N + 63u) / 64u, ks_local, 1,
+                             {{exl3_trellis_buf_.get(), 0}, {xh_scratch_.get(), 0},
+                              {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+
+        P16 so{};
+        so.u[0] = r.N; so.u[1] = ms; so.u[2] = 0; so.u[3] = r.svh_off;
+        so.u[4] = out_off + mb * out_stride; so.u[5] = out_stride; so.u[6] = ks_local; so.u[7] = r.N;
+        ctx_.record_dispatch("exl3_sum_had_out", so.u, sizeof(so.u), (r.N + 127u) / 128u, ms, 1,
+                             {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}});
+    }
+}
+
+void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
+                         GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
+    if (M == 0) return;
+    if (r.N <= 4096u) {
+        uint32_t ks = std::min(uint32_t(r.K), std::min(128u, std::max(8u, 16384u / std::max<uint32_t>(1u, r.N))));
+        ks = std::max(1u, std::min(ks, std::min<uint32_t>(128u, uint32_t(r.K))));
+        for (uint32_t mb = 0; mb < M; mb += 16u) {
+            uint32_t ms = std::min(16u, M - mb);
+            uint32_t ks_local = ks;
+            while (uint64_t(ks_local) * ms * r.N > 8ull * 1024ull * 1024ull && ks_local > 1u) ks_local >>= 1u;
+            P16 dg{};
+            dg.u[0] = ms; dg.u[1] = r.K; dg.u[2] = r.N; dg.u[3] = in_off + mb * in_stride; dg.u[4] = r.w_off;
+            dg.u[5] = ks_local; dg.u[6] = in_stride; dg.u[7] = 0; dg.u[8] = r.N;
+            ctx_.record_dispatch("dense_gemv_reg", dg.u, sizeof(dg.u), (r.N + 63u) / 64u, ks_local, 1,
+                                 {{in_buf, 0}, {dense_w_buf_.get(), 0}, {part_scratch_buf_.get(), 0}});
+            P16 dr{};
+            dr.u[0] = r.N; dr.u[1] = ms; dr.u[2] = 0; dr.u[3] = out_off + mb * out_stride;
+            dr.u[4] = out_stride; dr.u[5] = ks_local;
+            ctx_.record_dispatch("dense_part_reduce", dr.u, sizeof(dr.u), (r.N + 63u) / 64u, ms, 1,
+                                 {{part_scratch_buf_.get(), 0}, {out_buf, 0}});
+        }
+        return;
+    }
+    P16 p{};
+    p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N; p.u[3] = in_off; p.u[4] = r.w_off; p.u[5] = out_off;
+    p.u[6] = in_stride; p.u[7] = out_stride; p.u[8] = r.N;
+    ctx_.record_dispatch("dense_gemm", p.u, sizeof(p.u), (r.N + 63u) / 64u, (M + 15u) / 16u, 1,
+                         {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
+}
+
+void Model::hc_mix(const HCRef& hc, uint32_t M) {
+    prof_section(hc.is_exl3 ? "hc_mix_exl3" : "hc_mix_dense", [&]() {
+    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+    P16 gn{};
+    gn.u[0] = D; gn.u[1] = H; gn.u[2] = M; gn.u[3] = 0; gn.u[4] = hc.norm_w_off; gn.u[5] = 0;
+    gn.u[6] = H * D; gn.u[7] = H * D; gn.u[8] = 1; gn.u[9] = f_to_u(cfg.rms_norm_eps);
+    ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
+                         {{streams_buf_.get(), 0}, {vec_buf_.get(), 0}, {gr_normed_buf_.get(), 0}});
+
+    if (hc.is_exl3)
+        exl3_linear(hc.down_exl3, gr_normed_buf_.get(), 0, H * D, dm_buf_.get(), 0, uint32_t(cfg.hc_rank), M);
+    else
+        dense_linear(hc.down_dense, gr_normed_buf_.get(), 0, H * D, dm_buf_.get(), 0, uint32_t(cfg.hc_rank), M);
+
+    P16 av{};
+    av.u[0] = M * uint32_t(cfg.hc_rank); av.u[1] = 0; av.u[2] = 0; av.u[3] = 0; av.u[4] = 0; av.u[5] = f_to_u(float(H));
+    ctx_.record_dispatch("act_vec", av.u, sizeof(av.u), (av.u[0] + 255u) / 256u, 1, 1,
+                         {{dm_buf_.get(), 0}, {t_buf_.get(), 0}});
+
+    if (hc.is_exl3)
+        exl3_linear(hc.up_exl3, t_buf_.get(), 0, uint32_t(cfg.hc_rank), wpre_buf_.get(), 0, H * D, M);
+    else
+        dense_linear(hc.up_dense, t_buf_.get(), 0, uint32_t(cfg.hc_rank), wpre_buf_.get(), 0, H * D, M);
+
+    P16 tail{};
+    tail.u[0] = M; tail.u[1] = D; tail.u[2] = H; tail.u[3] = 0;
+    tail.u[4] = 0; tail.u[5] = 0; tail.u[6] = 0; tail.u[7] = 0; tail.u[8] = 0;
+    ctx_.record_dispatch("gr_tail", tail.u, sizeof(tail.u), (D + 63u) / 64u, M, 1,
+                         {{gr_normed_buf_.get(), 0}, {wpre_buf_.get(), 0}, {vec_buf_.get(), 0},
+                          {gr_mixed_buf_.get(), 0}, {gr_post_buf_.get(), 0}});
+    if (hc.has_combine != 0u) {
+        P16 tp{};
+        tp.u[0] = M; tp.u[1] = H; tp.u[2] = D; tp.u[3] = 0; tp.u[4] = hc.inject_off; tp.u[5] = 0;
+        ctx_.record_dispatch("gr_post", tp.u, sizeof(tp.u), 1, M, 1,
+                             {{gr_normed_buf_.get(), 0}, {vec_buf_.get(), 0}, {dummy_buf_.get(), 0},
+                              {gr_post_buf_.get(), 0}});
+    }
+    });
+}
+
+void Model::hc_apply(const HCRef& hc, const GpuBuffer* sub_out, uint32_t sub_off, uint32_t M) {
+    P16 p{};
+    p.u[0] = M; p.u[1] = uint32_t(cfg.hidden_size); p.u[2] = uint32_t(cfg.hc_mult);
+    p.u[3] = 0; p.u[4] = sub_off; p.u[5] = 0; p.u[6] = uint32_t(cfg.hidden_size);
+    ctx_.record_dispatch("gr_apply", p.u, sizeof(p.u), M, 1, 1,
+                         {{streams_buf_.get(), 0}, {sub_out, 0}, {gr_post_buf_.get(), 0}});
+}
+
+void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
+    const uint32_t D = uint32_t(cfg.hidden_size);
+    prof_section("gdn_proj_qkv_z_ab", [&]() {
+    exl3_linear(w.gdn_qkv, gr_mixed_buf_.get(), 0, D, qkv_buf_.get(), 0, 8192, M);
+    exl3_linear(w.gdn_z, gr_mixed_buf_.get(), 0, D, z_buf_.get(), 0, 4096, M);
+    dense_linear(w.gdn_b, gr_mixed_buf_.get(), 0, D, b_in_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads), M);
+    dense_linear(w.gdn_a, gr_mixed_buf_.get(), 0, D, a_in_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads), M);
+
+    });
+    prof_section("gdn_ba_conv_recur_norm", [&]() {
+    P16 ba{};
+    uint32_t nv = uint32_t(cfg.linear_num_value_heads);
+    ba.u[0] = M; ba.u[1] = nv; ba.u[2] = 0; ba.u[3] = 0; ba.u[4] = w.dt_bias_off; ba.u[5] = w.a_log_off;
+    ba.u[6] = 0; ba.u[7] = M * nv; ba.u[8] = f_to_u(1.0f);
+    ctx_.record_dispatch("gdn_ba", ba.u, sizeof(ba.u), M, 1, 1,
+                         {{b_in_buf_.get(), 0}, {a_in_buf_.get(), 0}, {vec_buf_.get(), 0},
+                          {vec_buf_.get(), 0}, {ba_out_buf_.get(), 0}});
+
+    P16 cv{};
+    cv.u[0] = 8192; cv.u[1] = M; cv.u[2] = 0; cv.u[3] = w.conv_w_off; cv.u[4] = 0;
+    cv.u[5] = save_hist_states_ ? 1u : 0u;
+    uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
+    uint64_t conv_boff = save_hist_states_ ? uint64_t(gdn_slot) * 16ull * conv_f * 4ull : 0ull;
+    const GpuBuffer* conv_hist_b = (save_hist_states_ && gdn_hist_conv_slab_) ? gdn_hist_conv_slab_.get() : dummy_buf_.get();
+    ctx_.record_dispatch("gdn_conv", cv.u, sizeof(cv.u), (8192 + 63u) / 64u, 1, 1,
+                         {{qkv_buf_.get(), 0}, {vec_buf_.get(), 0}, {gdn_states_[gdn_slot].conv_state.get(), 0},
+                          {conv_hist_b, conv_boff}});
+
+    P16 rr{};
+    rr.u[0] = M; rr.u[1] = uint32_t(cfg.linear_num_key_heads); rr.u[2] = nv;
+    rr.u[3] = uint32_t(cfg.linear_key_head_dim); rr.u[4] = uint32_t(cfg.linear_value_head_dim);
+    rr.u[5] = 0; rr.u[6] = 0; rr.u[7] = M * nv; rr.u[8] = 0; rr.u[9] = 0; rr.u[10] = 8192;
+    rr.u[11] = save_hist_states_ ? 1u : 0u;
+    uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
+    uint64_t rec_boff = save_hist_states_ ? uint64_t(gdn_slot) * 16ull * rec_f * 4ull : 0ull;
+    const GpuBuffer* rec_hist_b = (save_hist_states_ && gdn_hist_recur_slab_) ? gdn_hist_recur_slab_.get() : dummy_buf_.get();
+    ctx_.record_dispatch("gdn_recur", rr.u, sizeof(rr.u), nv, 1, 1,
+                         {{qkv_buf_.get(), 0}, {ba_out_buf_.get(), 0}, {ba_out_buf_.get(), 0},
+                          {gdn_states_[gdn_slot].recur_state.get(), 0}, {gdn_core_buf_.get(), 0},
+                          {rec_hist_b, rec_boff}});
+
+    P16 ng{};
+    ng.u[0] = nv; ng.u[1] = uint32_t(cfg.linear_value_head_dim); ng.u[2] = M;
+    ng.u[3] = 0; ng.u[4] = w.gdn_norm_w_off; ng.u[5] = 0; ng.u[6] = 0; ng.u[7] = f_to_u(cfg.rms_norm_eps);
+    ctx_.record_dispatch("gdn_norm_gate", ng.u, sizeof(ng.u), M, nv, 1,
+                         {{gdn_core_buf_.get(), 0}, {vec_buf_.get(), 0}, {z_buf_.get(), 0}, {gdn_normed_buf_.get(), 0}});
+
+    });
+    prof_section("gdn_out_proj", [&]() {
+    exl3_linear(w.gdn_out, gdn_normed_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads * cfg.linear_value_head_dim),
+                sub_out_buf_.get(), 0, D, M);
+    });
+}
+
+void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) {
+    const uint32_t D = uint32_t(cfg.hidden_size);
+    AttnState& st = attn_states_[attn_slot];
+    uint32_t past_len = chunk_past_len_;
+    uint32_t total_len = past_len + M;
+
+    prof_section("attn_proj", [&]() {
+    exl3_linear(w.q_proj, gr_mixed_buf_.get(), 0, D, qg_buf_.get(), 0, w.q_proj.N, M);
+    exl3_linear(w.k_proj, gr_mixed_buf_.get(), 0, D, k_in_buf_.get(), 0, w.k_proj.N, M);
+    exl3_linear(w.v_proj, gr_mixed_buf_.get(), 0, D, v_in_buf_.get(), 0, w.v_proj.N, M);
+    exl3_linear(w.idx_qk_proj, gr_mixed_buf_.get(), 0, D, idx_qk_buf_.get(), 0, w.idx_qk_proj.N, M);
+
+    });
+    prof_section("attn_prep_qsa", [&]() {
+    P16 qp{};
+    qp.u[0] = uint32_t(cfg.num_q_heads); qp.u[1] = uint32_t(cfg.num_kv_heads); qp.u[2] = uint32_t(cfg.head_dim);
+    qp.u[3] = M; qp.u[4] = past_len;
+    qp.u[5] = 0; qp.u[6] = 0; qp.u[7] = 0; qp.u[8] = w.q_norm_w_off; qp.u[9] = w.k_norm_w_off;
+    qp.u[10] = 0; qp.u[11] = 0; qp.u[12] = 0; qp.u[13] = 0;
+    qp.u[14] = f_to_u(cfg.rms_norm_eps); qp.u[15] = f_to_u(cfg.rope_theta);
+    ctx_.record_dispatch("attn_qk_prep", qp.u, sizeof(qp.u), M, uint32_t(cfg.num_q_heads + cfg.num_kv_heads), 1,
+                         {{qg_buf_.get(), 0}, {k_in_buf_.get(), 0}, {v_in_buf_.get(), 0},
+                          {vec_buf_.get(), 0}, {vec_buf_.get(), 0}, {q_out_buf_.get(), 0},
+                          {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0}, {st.v_cache.get(), 0}});
+
+    P16 ip{};
+    ip.u[0] = M; ip.u[1] = past_len; ip.u[2] = 0; ip.u[3] = w.idx_q_ln_w_off; ip.u[4] = 0;
+    ip.u[5] = 0; ip.u[6] = f_to_u(cfg.rms_norm_eps); ip.u[7] = f_to_u(cfg.rope_theta);
+    ip.u[8] = uint32_t(cfg.indexer_head_dim);
+    ctx_.record_dispatch("qsa_index_prep", ip.u, sizeof(ip.u), M, 5, 1,
+                         {{idx_qk_buf_.get(), 0}, {vec_buf_.get(), 0}, {st.idx_raw_k.get(), 0}, {idx_q_buf_.get(), 0}});
+
+    uint32_t cr = uint32_t(cfg.indexer_compress_ratio);
+    uint32_t nb_complete = total_len / cr;
+    if (nb_complete > st.pooled_done) {
+        uint32_t num_new = nb_complete - st.pooled_done;
+        P16 pl{};
+        pl.u[0] = num_new; pl.u[1] = st.pooled_done; pl.u[2] = 0; pl.u[3] = w.idx_k_ln_w_off; pl.u[4] = 0;
+        pl.u[5] = f_to_u(cfg.rms_norm_eps); pl.u[6] = f_to_u(cfg.rope_theta);
+        ctx_.record_dispatch("qsa_pool", pl.u, sizeof(pl.u), num_new, 1, 1,
+                             {{st.idx_raw_k.get(), 0}, {vec_buf_.get(), 0}, {st.pooled_keys.get(), 0}});
+        st.pooled_done = nb_complete;
+    }
+
+    uint32_t max_blocks = uint32_t(max_ctx_) / cr + 2u;
+    uint32_t mask_words = (max_blocks + 31u) / 32u;
+    uint32_t block_topk = uint32_t(cfg.indexer_budget) / cr;
+    P16 qs{};
+    qs.u[0] = M; qs.u[1] = past_len; qs.u[2] = block_topk; qs.u[3] = mask_words;
+    qs.u[4] = mask_words; qs.u[5] = 0; qs.u[6] = 0; qs.u[7] = max_blocks; qs.u[8] = nb_complete;
+    ctx_.record_dispatch("qsa_select", qs.u, sizeof(qs.u), M, 1, 1,
+                         {{idx_q_buf_.get(), 0}, {st.pooled_keys.get(), 0},
+                          {block_mask_buf_.get(), 0}, {score_scratch_buf_.get(), 0}});
+
+    P16 at{};
+    at.u[0] = M; at.u[1] = uint32_t(cfg.num_q_heads); at.u[2] = uint32_t(cfg.num_kv_heads); at.u[3] = uint32_t(cfg.head_dim);
+    at.u[4] = past_len; at.u[5] = 0; at.u[6] = 0; at.u[7] = 0; at.u[8] = 0; at.u[9] = 0;
+    at.u[10] = 0; at.u[11] = mask_words; at.u[12] = 1;
+    ctx_.record_dispatch("attn_qsa", at.u, sizeof(at.u), M, uint32_t(cfg.num_q_heads), 1,
+                         {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
+                          {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0}});
+
+    });
+    prof_section("attn_o_proj", [&]() {
+    exl3_linear(w.o_proj, attn_o_buf_.get(), 0, w.o_proj.K, sub_out_buf_.get(), 0, D, M);
+    });
+}
+
+void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
+    const uint32_t D = uint32_t(cfg.hidden_size);
+    const uint32_t top_k = uint32_t(cfg.num_experts_per_tok);
+    const uint32_t R = M * top_k;
+    const uint32_t inter = uint32_t(cfg.moe_intermediate_size);
+    const MoELayerTables& mt = moe_tables_[block_idx];
+
+    prof_section("moe_router", [&]() {
+    dense_linear(w.router_gate, gr_mixed_buf_.get(), 0, D, router_logits_buf_.get(), 0, uint32_t(cfg.num_experts), M);
+    P16 rt{};
+    rt.u[0] = M; rt.u[1] = uint32_t(cfg.num_experts); rt.u[2] = top_k;
+    rt.u[3] = 0; rt.u[4] = 0; rt.u[5] = 0;
+    ctx_.record_dispatch("moe_topk", rt.u, sizeof(rt.u), M, 1, 1,
+                         {{router_logits_buf_.get(), 0}, {router_sel_buf_.get(), 0}, {router_w_buf_.get(), 0}});
+    });
+    prof_section("moe_shared", [&]() {
+    // Shared expert
+    exl3_linear(w.sh_gate, gr_mixed_buf_.get(), 0, D, sh_g_buf_.get(), 0, inter, M);
+    exl3_linear(w.sh_up, gr_mixed_buf_.get(), 0, D, sh_u_buf_.get(), 0, inter, M);
+    P16 sm{};
+    sm.u[0] = M * inter; sm.u[1] = 0; sm.u[2] = 0; sm.u[3] = 0;
+    ctx_.record_dispatch("silu_mul", sm.u, sizeof(sm.u), (sm.u[0] + 255u) / 256u, 1, 1,
+                         {{sh_g_buf_.get(), 0}, {sh_u_buf_.get(), 0}, {sh_g_buf_.get(), 0}});
+    exl3_linear(w.sh_down, sh_g_buf_.get(), 0, inter, sh_down_buf_.get(), 0, D, M);
+    dense_linear(w.shared_gate, gr_mixed_buf_.get(), 0, D, sh_logit_buf_.get(), 0, 1, M);
+
+    });
+    prof_section("moe_routed_gu", [&]() {
+    // Gate experts
+    auto moe_had = [&](uint32_t K, const GpuBuffer* in_buf, uint32_t in_stride, uint32_t mode, uint32_t suh_off) {
+        P16 p{};
+        p.u[0] = K; p.u[1] = R; p.u[2] = 0; p.u[3] = suh_off; p.u[4] = 0;
+        p.u[5] = in_stride; p.u[6] = K; p.u[7] = mode; p.u[8] = top_k;
+        ctx_.record_dispatch("moe_had_in", p.u, sizeof(p.u), (K + 127u) / 128u, R, 1,
+                             {{in_buf, 0}, {moe_suh_buf_.get(), 0}, {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0}});
+    };
+    auto moe_gemv = [&](uint32_t K, uint32_t N, uint32_t off_tab, uint32_t bits_tab, uint32_t svh_off,
+                        const GpuBuffer* out_buf, uint32_t out_stride) {
+        static const bool old_gemv = std::getenv("STRIXWIN_OLD_GEMV") != nullptr;
+        static const uint32_t moe_ks_env = []() { const char* s = std::getenv("STRIXWIN_MOE_KS"); return s ? uint32_t(std::atoi(s)) : 0u; }();
+        uint32_t ks = moe_ks_env ? moe_ks_env : ((N <= 1024u) ? 8u : 4u);
+        if (old_gemv) ks = (N <= 1024u) ? 16u : 8u;
+        ks = std::min(ks, std::max(1u, K / 16u));
+        uint64_t max_floats = 20ull * 1024ull * 1024ull;
+        while (uint64_t(ks) * R * N > max_floats && ks > 1u) ks >>= 1u;
+
+        P16 mg{};
+        mg.u[0] = R; mg.u[1] = K; mg.u[2] = N; mg.u[5] = 0; mg.u[7] = ks; mg.u[10] = K;
+        mg.u[11] = mt.cb;
+        ctx_.record_dispatch(old_gemv ? "moe_expert_gemv_reg" : "moe_expert_gemv_fast", mg.u, sizeof(mg.u), (N + 63u) / 64u, R, ks,
+                             {{mt.trellis_slab.get(), 0},
+                              {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
+                              {meta_u32_buf_.get(), uint64_t(bits_tab) * 4ull},
+                              {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
+                              {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+
+        P16 so{};
+        so.u[0] = R; so.u[1] = N; so.u[2] = ks; so.u[3] = svh_off; so.u[4] = N;
+        so.u[5] = 0; so.u[6] = out_stride;
+        ctx_.record_dispatch("moe_sum_had_out", so.u, sizeof(so.u), (N + 127u) / 128u, R, 1,
+                             {{moe_part_buf_.get(), 0}, {router_sel_buf_.get(), 0},
+                              {moe_svh_buf_.get(), 0}, {out_buf, 0}});
+    };
+
+    moe_had(D, gr_mixed_buf_.get(), D, 0, mt.gate_suh_off);
+    moe_gemv(D, inter, mt.gate_off_tab_off, mt.gate_bits_tab_off, mt.gate_svh_off, gate_out_buf_.get(), inter);
+
+    moe_had(D, gr_mixed_buf_.get(), D, 0, mt.up_suh_off);
+    moe_gemv(D, inter, mt.up_off_tab_off, mt.up_bits_tab_off, mt.up_svh_off, up_out_buf_.get(), inter);
+
+    P16 sm2{};
+    sm2.u[0] = R * inter; sm2.u[1] = 0; sm2.u[2] = 0; sm2.u[3] = 0;
+    ctx_.record_dispatch("silu_mul", sm2.u, sizeof(sm2.u), (sm2.u[0] + 255u) / 256u, 1, 1,
+                         {{gate_out_buf_.get(), 0}, {up_out_buf_.get(), 0}, {gate_out_buf_.get(), 0}});
+
+    moe_had(inter, gate_out_buf_.get(), inter, 1, mt.dn_suh_off);
+    moe_gemv(inter, D, mt.dn_off_tab_off, mt.dn_bits_tab_off, mt.dn_svh_off, down_out_buf_.get(), D);
+
+    P16 red{};
+    red.u[0] = M; red.u[1] = D; red.u[2] = top_k; red.u[3] = 0; red.u[4] = 0; red.u[5] = 0;
+    red.u[6] = 0; red.u[7] = 0; red.u[8] = 1;
+    ctx_.record_dispatch("moe_reduce", red.u, sizeof(red.u), M, 1, 1,
+                         {{down_out_buf_.get(), 0}, {router_w_buf_.get(), 0}, {moe_out_buf_.get(), 0},
+                          {sh_down_buf_.get(), 0}, {sh_logit_buf_.get(), 0}});
+    });
+}
+
+void Model::forward_ple(uint32_t M) {
+    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+
+    P16 pg{};
+    pg.u[0] = M; pg.u[1] = ple_chunk_rows_; pg.u[3] = 0; pg.u[4] = ple_max_valid_row_;
+    std::vector<BufferBinding> pb;
+    for (int i = 0; i < 14; ++i) pb.push_back({ple_table_bufs_[size_t(i)].get(), 0});
+    pb.push_back({ngram_ids_buf_.get(), 0});
+    pb.push_back({ple_emb_buf_.get(), 0});
+    ctx_.record_dispatch("ple_gather", pg.u, sizeof(pg.u), M, 16, 1, pb);
+
+    exl3_linear(ple_w_.key_proj, ple_emb_buf_.get(), 0, uint32_t(cfg.ple_embed_dim),
+                ple_key_buf_.get(), 0, H * D, M);
+
+    auto gnorm = [&](const GpuBuffer* xb, uint32_t xoff, const GpuBuffer* ob, uint32_t w_off) {
+        P16 gn{};
+        gn.u[0] = D; gn.u[1] = H; gn.u[2] = M; gn.u[3] = xoff; gn.u[4] = w_off; gn.u[5] = 0;
+        gn.u[6] = H * D; gn.u[7] = H * D; gn.u[8] = 1; gn.u[9] = f_to_u(cfg.rms_norm_eps);
+        ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
+                             {{xb, 0}, {vec_buf_.get(), 0}, {ob, 0}});
+    };
+    gnorm(ple_key_buf_.get(), 0, ple_key_n_buf_.get(), ple_w_.norm_key_w_off);
+    exl3_linear(ple_w_.value_proj, ple_emb_buf_.get(), 0, uint32_t(cfg.ple_embed_dim),
+                ple_val_buf_.get(), 0, D, M);
+    gnorm(streams_buf_.get(), 0, ple_q_n_buf_.get(), ple_w_.norm_query_w_off);
+
+    P16 gt{};
+    gt.u[0] = M; gt.u[1] = H; gt.u[2] = D; gt.u[3] = 0; gt.u[4] = 0; gt.u[5] = 0; gt.u[6] = 0;
+    ctx_.record_dispatch("ple_gated", gt.u, sizeof(gt.u), M, H, 1,
+                         {{ple_q_n_buf_.get(), 0}, {ple_key_n_buf_.get(), 0}, {ple_val_buf_.get(), 0}, {ple_gated_buf_.get(), 0}});
+
+    // norm_conv uses D per group; ple_gated layout is [M][H][D] (same stride H*D)
+    gnorm(ple_gated_buf_.get(), 0, ple_nc_buf_.get(), ple_w_.norm_conv_w_off);
+
+    P16 cv{};
+    cv.u[0] = H * D; cv.u[1] = M; cv.u[2] = 0; cv.u[3] = ple_w_.conv_w_off; cv.u[4] = 0;
+    cv.u[5] = 0; cv.u[6] = 0; cv.u[7] = H * D;
+    cv.u[8] = save_hist_states_ ? 1u : 0u;
+    const GpuBuffer* ple_hist_b = (save_hist_states_ && ple_hist_slab_) ? ple_hist_slab_.get() : dummy_buf_.get();
+    ctx_.record_dispatch("ple_conv", cv.u, sizeof(cv.u), (H * D + 63u) / 64u, 1, 1,
+                         {{ple_nc_buf_.get(), 0}, {vec_buf_.get(), 0}, {ple_conv_state_buf_.get(), 0},
+                          {ple_gated_buf_.get(), 0}, {streams_buf_.get(), 0}, {ple_hist_b, 0}});
+}
+
+void Model::compute_ngram_rows(const std::vector<int64_t>& ids_chunk, uint32_t past_len, uint32_t M,
+                               std::vector<uint32_t>& rows_out) {
+    (void)past_len;
+    uint32_t ctx_len = uint32_t(cfg.ngram_size - 1);
+    int64_t eos = int64_t(cfg.ple_eos_token_id);
+
+    std::vector<int64_t> th_pad(size_t(ctx_len + hist_tokens_.size() + ids_chunk.size()), eos);
+    for (size_t i = 0; i < hist_tokens_.size(); ++i) th_pad[size_t(ctx_len) + i] = hist_tokens_[i];
+    for (size_t i = 0; i < ids_chunk.size(); ++i) th_pad[size_t(ctx_len + hist_tokens_.size()) + i] = ids_chunk[i];
+
+    std::vector<int64_t> strict_prev(th_pad.size(), -1);
+    int64_t last_eos = -1;
+    for (size_t j = 0; j < th_pad.size(); ++j) {
+        strict_prev[j] = last_eos;
+        if (th_pad[j] == eos) last_eos = int64_t(j);
+    }
+
+    rows_out.resize(size_t(M) * 16u, 0u);
+    uint64_t mult0 = uint64_t(ple_w_.multipliers[0]);
+    uint64_t mult1 = uint64_t(ple_w_.multipliers[1]);
+    uint64_t mult2 = uint64_t(ple_w_.multipliers[2]);
+
+    for (uint32_t m = 0; m < M; ++m) {
+        int64_t hpos = int64_t(ctx_len + hist_tokens_.size()) + int64_t(m);
+        int64_t prev_eos = strict_prev[size_t(hpos)];
+        int64_t pos_in_seg = hpos - (prev_eos + 1);
+
+        int64_t shifted[3] = {0, 0, 0};
+        for (int s = 0; s < 3; ++s) {
+            int64_t src_pos = hpos - s;
+            shifted[s] = (pos_in_seg >= s && src_pos >= 0) ? th_pad[size_t(src_pos)] : eos;
+        }
+        uint64_t mix01 = (uint64_t(shifted[0]) * mult0) ^ (uint64_t(shifted[1]) * mult1);
+        uint64_t mix012 = mix01 ^ (uint64_t(shifted[2]) * mult2);
+
+        for (int h = 0; h < 16; ++h) {
+            int64_t mixed = (h < 8) ? int64_t(mix01) : int64_t(mix012);
+            int64_t sz = ple_w_.head_vocab_sizes[size_t(h)];
+            int64_t r = mixed % sz;
+            if (r < 0) r += sz;
+            int64_t row = r + ple_w_.head_offsets[size_t(h)];
+            rows_out[size_t(m) * 16u + size_t(h)] = uint32_t(row);
+        }
+    }
+}
+
+void Model::forward_block(uint32_t block_idx, uint32_t M) {
+    const BlockWeights& w = blocks_[block_idx];
+    hc_mix(w.attn_hc, M);
+    if (!w.is_full_attn)
+        forward_gdn(w, uint32_t(gdn_slot_of_block_[block_idx]), M);
+    else
+        forward_attn(w, uint32_t(attn_slot_of_block_[block_idx]), M);
+    hc_apply(w.attn_hc, sub_out_buf_.get(), 0, M);
+
+    hc_mix(w.mlp_hc, M);
+    forward_moe(w, block_idx, M);
+    hc_apply(w.mlp_hc, moe_out_buf_.get(), 0, M);
+}
+
+void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows) {
+    uint32_t M = uint32_t(ids_chunk.size());
+    if (M == 0) return;
+    if (M > uint32_t(chunk_size_)) throw std::runtime_error("Chunk larger than configured chunk_size");
+    uint32_t past_len = pos_;
+    if (past_len + M > uint32_t(max_ctx_))
+        throw std::runtime_error("Sequence length exceeds max_ctx (" + std::to_string(max_ctx_) + ")");
+    chunk_past_len_ = past_len;
+
+    if (has_ple_) {
+        std::vector<uint32_t> rows;
+        compute_ngram_rows(ids_chunk, past_len, M, rows);
+        ctx_.upload(*ngram_ids_buf_, rows.data(), rows.size() * 4);
+    }
+    std::vector<uint32_t> tids(M);
+    for (uint32_t i = 0; i < M; ++i) tids[i] = uint32_t(ids_chunk[i]);
+    auto tc0 = std::chrono::steady_clock::now();
+    ctx_.upload(*tok_ids_buf_, tids.data(), M * 4);
+    auto tc1 = std::chrono::steady_clock::now();
+
+    ctx_.begin_commands();
+    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+    P16 em{};
+    em.u[0] = D; em.u[1] = M; em.u[2] = H; em.u[3] = 0; em.u[4] = 0; em.u[5] = 0; em.u[6] = 0;
+    ctx_.record_dispatch("embed_expand", em.u, sizeof(em.u), M, 1, 1,
+                         {{embed_bf16_buf_.get(), 0}, {tok_ids_buf_.get(), 0}, {streams_buf_.get(), 0}, {dummy_buf_.get(), 0}});
+
+    uint32_t max_blk = (debug_stop_after_block >= 0) ? uint32_t(debug_stop_after_block + 1) : uint32_t(cfg.num_hidden_layers);
+    if (debug_stop_after_ple && has_ple_) max_blk = ple_layer_before_block_ + 1u;
+    debug_collected_streams.clear();
+    for (uint32_t blk = 0; blk < max_blk; ++blk) {
+        if (has_ple_ && blk == ple_layer_before_block_) { forward_ple(M); if (debug_stop_after_ple) break; }
+        forward_block(blk, M);
+        if (debug_collect_streams) {
+            ctx_.submit_and_wait();
+            ctx_.begin_commands();
+            auto rows = all_streams_rows(M);
+            debug_collected_streams.insert(debug_collected_streams.end(), rows.begin(), rows.end());
+        }
+    }
+
+    if (compute_logits) {
+        hc_mix(final_mixer_, M);
+        uint32_t last_off = all_logits_rows ? 0u : (M - 1u) * D;
+        GpuBuffer* lbuf = all_logits_rows ? verify_logits_buf_.get() : logits_buf_.get();
+        prof_section("final_mixer_and_lm_head", [&]() {
+        exl3_linear(lm_head_, gr_mixed_buf_.get(), last_off, D, lbuf, 0, uint32_t(cfg.vocab_size), all_logits_rows ? M : 1u);
+        });
+    }
+    auto tr0 = std::chrono::steady_clock::now();
+    ctx_.submit_and_wait();
+    auto ts1 = std::chrono::steady_clock::now();
+
+    pos_ += M;
+    last_chunk_rows_ = M;
+    hist_tokens_.insert(hist_tokens_.end(), ids_chunk.begin(), ids_chunk.end());
+
+    if (compute_logits) {
+        last_logits_.resize(size_t(cfg.vocab_size));
+        if (all_logits_rows) {
+            last_chunk_all_logits_.resize(size_t(M) * size_t(cfg.vocab_size));
+            ctx_.download(*verify_logits_buf_, last_chunk_all_logits_.data(), last_chunk_all_logits_.size() * 4);
+            std::memcpy(last_logits_.data(),
+                        last_chunk_all_logits_.data() + size_t(M - 1u) * size_t(cfg.vocab_size),
+                        size_t(cfg.vocab_size) * 4);
+        } else {
+            ctx_.download(*logits_buf_, last_logits_.data(), size_t(cfg.vocab_size) * 4);
+        }
+    }
+    auto td1 = std::chrono::steady_clock::now();
+    if (prof_active_) {
+        std::vector<std::pair<std::string, double>> rows(prof_ms_.begin(), prof_ms_.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b){ return a.second > b.second; });
+        double total = 0;
+        for (const auto& r : rows) total += r.second;
+        std::cout << "[profile] summed section time = " << total << " ms\n";
+        for (const auto& r : rows) std::cout << "  " << r.first << " : " << r.second << " ms\n" << std::flush;
+        prof_active_ = false;
+        prof_ms_.clear();
+    }
+    last_upload_s = std::chrono::duration<double>(tc1 - tc0).count();
+    last_record_s = std::chrono::duration<double>(tr0 - tc1).count();
+    last_submit_s = std::chrono::duration<double>(ts1 - tr0).count();
+    gpu_ms_accum += ctx_.last_gpu_submit_ms;
+    wall_ms_accum += std::chrono::duration<double, std::milli>(td1 - tc1).count();
+    last_download_s = std::chrono::duration<double>(td1 - ts1).count();
+}
+
+void Model::forward_chunk(const std::vector<int64_t>& ids, bool compute_logits) {
+    size_t done = 0;
+    while (done < ids.size()) {
+        size_t n = std::min(size_t(chunk_size_), ids.size() - done);
+        std::vector<int64_t> sub(ids.begin() + std::ptrdiff_t(done), ids.begin() + std::ptrdiff_t(done + n));
+        bool last = (done + n == ids.size());
+        run_one_chunk(sub, compute_logits && last);
+        done += n;
+    }
+}
+
+int64_t Model::forward_argmax_next(const std::vector<int64_t>& ids) {
+    if (profile_next_token) { profile_next_token = false; prof_active_ = true; prof_ms_.clear(); }
+    forward_chunk(ids, true);
+    const auto& lg = last_logits_;
+    size_t best = 0;
+    float bv = lg[0];
+    for (size_t i = 1; i < lg.size(); ++i)
+        if (lg[i] > bv) { bv = lg[i]; best = i; }
+    return int64_t(best);
+}
+
+std::vector<float> Model::last_row_streams() const {
+    std::vector<float> all(size_t(last_chunk_rows_) * cfg.hidden_size * cfg.hc_mult, 0.0f);
+    // Const method needs non-const VkContext -> const_cast for download wrapper
+    Model* self = const_cast<Model*>(this);
+    self->ctx_.download(*streams_buf_, all.data(), all.size() * 4);
+    uint32_t H = uint32_t(cfg.hc_mult), D = uint32_t(cfg.hidden_size);
+    std::vector<float> row(H * D);
+    size_t base = size_t(last_chunk_rows_ - 1u) * H * D;
+    std::copy(all.begin() + std::ptrdiff_t(base), all.begin() + std::ptrdiff_t(base + H * D), row.begin());
+    return row;
+}
+
+std::vector<float> Model::all_streams_rows(uint32_t rows) const {
+    Model* self = const_cast<Model*>(this);
+    size_t n = size_t(rows) * cfg.hc_mult * cfg.hidden_size;
+    std::vector<float> out(n, 0.0f);
+    self->ctx_.download(*streams_buf_, out.data(), n * 4);
+    return out;
+}
+
+void Model::forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk) {
+    if (ids_chunk.size() > 16u)
+        throw std::runtime_error("forward_chunk_all_logits supports up to 16 rows per chunk");
+    save_hist_states_ = true;
+    try { run_one_chunk(ids_chunk, true, true); }
+    catch (...) { save_hist_states_ = false; throw; }
+    save_hist_states_ = false;
+}
+
+void Model::restore_prefix_state(uint32_t i_accepted_rows) {
+    if (i_accepted_rows == 0) { restore_trunk_state(); return; }
+    const uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
+    const uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
+    ctx_.begin_commands();
+    auto cp_off = [&](const GpuBuffer* src, uint32_t sw, const GpuBuffer* dst, uint32_t n) {
+        P16 p{}; p.u[0] = n; p.u[1] = sw; p.u[2] = 0;
+        ctx_.record_dispatch("gpu_copy", p.u, sizeof(p.u), (n + 255u) / 256u, 1, 1, {{src, 0}, {dst, 0}});
+    };
+    for (size_t g = 0; g < gdn_states_.size(); ++g) {
+        cp_off(gdn_hist_conv_slab_.get(), uint32_t(g) * 16u * conv_f + (i_accepted_rows - 1u) * conv_f,
+               gdn_states_[g].conv_state.get(), conv_f);
+        cp_off(gdn_hist_recur_slab_.get(), uint32_t(g) * 16u * rec_f + (i_accepted_rows - 1u) * rec_f,
+               gdn_states_[g].recur_state.get(), rec_f);
+    }
+    if (has_ple_ && ple_hist_slab_)
+        cp_off(ple_hist_slab_.get(), (i_accepted_rows - 1u) * 8192u * 9u, ple_conv_state_buf_.get(), 8192u * 9u);
+    ctx_.submit_and_wait();
+
+    pos_ = snap_pos_ + i_accepted_rows;
+    for (size_t j = 0; j < snap_pooled_done_.size() && j < attn_states_.size(); ++j)
+        attn_states_[j].pooled_done = snap_pooled_done_[j];
+}
+
+static int64_t g_probe_token = 13;
+
+
+void Model::snapshot_trunk_state() {
+    const uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
+    const uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
+    ctx_.begin_commands();
+    auto cp = [&](const GpuBuffer* src, const GpuBuffer* dst, uint32_t words) {
+        P16 p{}; p.u[0] = words; p.u[1] = 0; p.u[2] = 0;
+        ctx_.record_dispatch("gpu_copy", p.u, sizeof(p.u), (words + 255u) / 256u, 1, 1, {{src, 0}, {dst, 0}});
+    };
+    for (size_t i = 0; i < gdn_states_.size(); ++i) {
+        cp(gdn_states_[i].conv_state.get(), snap_gdn_conv_[i].get(), conv_f);
+        cp(gdn_states_[i].recur_state.get(), snap_gdn_recur_[i].get(), rec_f);
+    }
+    if (has_ple_ && snap_ple_conv_)
+        cp(ple_conv_state_buf_.get(), snap_ple_conv_.get(), 8192u * 9u);
+    ctx_.submit_and_wait();
+
+    snap_pos_ = pos_;
+    snap_hist_tokens_ = hist_tokens_;
+    snap_pooled_done_.clear();
+    size_t ntrunk_attn = has_mtp_ ? size_t(attn_slot_of_block_[size_t(cfg.num_hidden_layers)]) : attn_states_.size();
+    for (size_t i = 0; i < ntrunk_attn; ++i) snap_pooled_done_.push_back(attn_states_[i].pooled_done);
+}
+
+void Model::restore_trunk_state() {
+    const uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
+    const uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
+    ctx_.begin_commands();
+    auto cp = [&](const GpuBuffer* src, const GpuBuffer* dst, uint32_t words) {
+        P16 p{}; p.u[0] = words; p.u[1] = 0; p.u[2] = 0;
+        ctx_.record_dispatch("gpu_copy", p.u, sizeof(p.u), (words + 255u) / 256u, 1, 1, {{src, 0}, {dst, 0}});
+    };
+    for (size_t i = 0; i < gdn_states_.size(); ++i) {
+        cp(snap_gdn_conv_[i].get(), gdn_states_[i].conv_state.get(), conv_f);
+        cp(snap_gdn_recur_[i].get(), gdn_states_[i].recur_state.get(), rec_f);
+    }
+    if (has_ple_ && snap_ple_conv_)
+        cp(snap_ple_conv_.get(), ple_conv_state_buf_.get(), 8192u * 9u);
+    ctx_.submit_and_wait();
+
+    pos_ = snap_pos_;
+    hist_tokens_ = snap_hist_tokens_;
+    for (size_t i = 0; i < snap_pooled_done_.size() && i < attn_states_.size(); ++i)
+        attn_states_[i].pooled_done = snap_pooled_done_[i];
+}
+
+int64_t Model::mtp_run(const std::vector<int64_t>& tok_ids, const std::vector<float>& th_stack_flat,
+                       uint32_t mtp_past_len, bool compute_draft, std::vector<float>* out_last_stack) {
+    const uint32_t M = uint32_t(tok_ids.size());
+    if (M == 0 || !has_mtp_) return -1;
+    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+    if (M > chunk_size_) throw std::runtime_error("mtp_run M exceeds chunk_size");
+    std::vector<uint32_t> tids(M);
+    for (uint32_t i = 0; i < M; ++i) tids[i] = uint32_t(tok_ids[i]);
+    ctx_.upload(*tok_ids_buf_, tids.data(), M * 4);
+    ctx_.upload(*mtp_th_buf_, th_stack_flat.data(), size_t(M) * H * D * 4);
+
+    ctx_.begin_commands();
+
+    P16 em{};
+    em.u[0] = D; em.u[1] = M; em.u[2] = H; em.u[3] = 0; em.u[4] = 0; em.u[5] = 1; em.u[6] = 0;
+    ctx_.record_dispatch("embed_expand", em.u, sizeof(em.u), M, 1, 1,
+                         {{embed_bf16_buf_.get(), 0}, {tok_ids_buf_.get(), 0}, {streams_buf_.get(), 0}, {mtp_emb_raw_buf_.get(), 0}});
+
+    P16 gn{};
+    gn.u[0] = D; gn.u[1] = H; gn.u[2] = M; gn.u[3] = 0; gn.u[4] = mtp_norm_hid_w_off_; gn.u[5] = 0;
+    gn.u[6] = H * D; gn.u[7] = H * D; gn.u[8] = 1; gn.u[9] = f_to_u(cfg.rms_norm_eps);
+    ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
+                         {{mtp_th_buf_.get(), 0}, {vec_buf_.get(), 0}, {mtp_normed_h_buf_.get(), 0}});
+
+    dense_linear(mtp_fc_hid_, mtp_normed_h_buf_.get(), 0, D, mtp_h_out_buf_.get(), 0, D, M * H);
+
+    P16 ge{};
+    ge.u[0] = D; ge.u[1] = 1; ge.u[2] = M; ge.u[3] = 0; ge.u[4] = mtp_norm_emb_w_off_; ge.u[5] = 0;
+    ge.u[6] = D; ge.u[7] = D; ge.u[8] = 1; ge.u[9] = f_to_u(cfg.rms_norm_eps);
+    ctx_.record_dispatch("gr_norm", ge.u, sizeof(ge.u), M, 1, 1,
+                         {{mtp_emb_raw_buf_.get(), 0}, {vec_buf_.get(), 0}, {mtp_emb_n_buf_.get(), 0}});
+
+    dense_linear(mtp_fc_emb_, mtp_emb_n_buf_.get(), 0, D, mtp_emb_out_buf_.get(), 0, D, M);
+
+    P16 mc{};
+    mc.u[0] = M; mc.u[1] = D; mc.u[2] = H;
+    ctx_.record_dispatch("mtp_combine", mc.u, sizeof(mc.u), M, 1, 1,
+                         {{mtp_h_out_buf_.get(), 0}, {mtp_emb_out_buf_.get(), 0}, {streams_buf_.get(), 0}});
+
+    uint32_t saved_past = chunk_past_len_;
+    chunk_past_len_ = mtp_past_len;
+    uint32_t mblock = uint32_t(cfg.num_hidden_layers);
+    uint32_t mslot = uint32_t(attn_slot_of_block_[size_t(mblock)]);
+    AttnState& st = attn_states_[mslot];
+    uint32_t cr = uint32_t(cfg.indexer_compress_ratio);
+    uint32_t exp_pool = mtp_past_len / cr;
+    if (st.pooled_done > exp_pool) st.pooled_done = exp_pool;
+
+    forward_block(mblock, M);
+    chunk_past_len_ = saved_past;
+
+    if (compute_draft) {
+        hc_mix(mtp_mixer_, M);
+        uint32_t V = uint32_t(cfg.vocab_size);
+        uint32_t last_off = (M - 1u) * D;
+        if (draft_v_cols_ > 0u) {
+            Exl3Ref head = lm_head_;
+            head.N = draft_v_cols_;
+            head.tr_nt_stride = lm_head_.N / 16u;
+            exl3_linear(head, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), 0, V, 1u);
+
+            Exl3Ref tail = lm_head_;
+            uint32_t tw = V - draft_tail_start_;
+            tail.N = tw;
+            tail.tr_nt_stride = lm_head_.N / 16u;
+            tail.tr_u32 += (draft_tail_start_ / 16u) * (8u * lm_head_.bits);
+            tail.svh_off += draft_tail_start_;
+            exl3_linear(tail, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), draft_tail_start_, V, 1u);
+        } else {
+            exl3_linear(lm_head_, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), 0, V, 1u);
+        }
+        P16 am{};
+        am.u[0] = V; am.u[1] = 0; am.u[2] = 0;
+        ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                             {{draft_logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+    }
+
+    ctx_.submit_and_wait();
+
+    if (out_last_stack) {
+        out_last_stack->resize(size_t(H) * D);
+        ctx_.download(*streams_buf_, out_last_stack->data(), size_t(H) * D * 4, uint64_t(M - 1u) * H * D * 4ull);
+    }
+    if (compute_draft) {
+        uint32_t out_id = 0;
+        ctx_.download(*argmax_buf_, &out_id, 4);
+        return int64_t(out_id);
+    }
+    return -1;
+}
+
+int64_t Model::mtp_begin_greedy() {
+    const size_t V = size_t(cfg.vocab_size);
+    size_t best = 0; float bv = last_logits_[0];
+    for (size_t i = 1; i < V; ++i) if (last_logits_[i] > bv) { bv = last_logits_[i]; best = i; }
+    mtp_pending_tok_ = int64_t(best);
+    return mtp_pending_tok_;
+}
+
+std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) {
+    (void)eos_token;
+    const int D = std::max(1, std::min(num_draft, 8));
+    const uint32_t H = uint32_t(cfg.hc_mult), Dm = uint32_t(cfg.hidden_size), HD = H * Dm;
+    const size_t V = size_t(cfg.vocab_size);
+    if (pos_ < 1u || !has_mtp_) return {};
+    const uint32_t N = pos_;  // mtp_pending_tok_ sits at index N, already emitted to user, not yet fed to trunk
+
+    static const bool mtp_prof = std::getenv("STRIXWIN_MTP_PROF") != nullptr;
+    auto now_s = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    double tp0 = now_s();
+
+    std::vector<float> th0;
+    if (!last_trunk_stacks_.empty()) {
+        size_t rows = last_trunk_stacks_.size() / HD;
+        th0.assign(last_trunk_stacks_.begin() + std::ptrdiff_t((rows - 1) * HD), last_trunk_stacks_.end());
+    } else {
+        auto allr = all_streams_rows(last_chunk_rows_);
+        th0.assign(allr.end() - std::ptrdiff_t(HD), allr.end());
+    }
+
+    snapshot_trunk_state();
+
+    // Sync MTP KV cache for committed positions [mtp_kv_synced_pos_, N) (all positions < pos_ processed by trunk).
+    if (mtp_kv_synced_pos_ < N) {
+        uint32_t s0 = mtp_kv_synced_pos_;
+        uint32_t cnt = N - s0;
+        if (cnt <= uint32_t(chunk_size_)) {
+            std::vector<int64_t> toks(cnt);
+            std::vector<float> ths(size_t(cnt) * HD);
+            size_t rows = last_trunk_stacks_.size() / HD;
+            for (uint32_t i = 0; i < cnt; ++i) {
+                uint32_t q = s0 + i;
+                toks[i] = hist_tokens_[q];
+                size_t ri = (q >= last_trunk_stack_base_ && (q - last_trunk_stack_base_) < rows)
+                    ? size_t(q - last_trunk_stack_base_) : (rows - 1u);
+                std::memcpy(ths.data() + size_t(i) * HD, last_trunk_stacks_.data() + ri * HD, size_t(HD) * 4);
+            }
+            mtp_run(toks, ths, s0, false, nullptr);
+        }
+        mtp_kv_synced_pos_ = N;
+    }
+
+    // Draft D tokens for positions N+1 .. N+D given pending token at position N.
+    std::vector<int64_t> drafts;
+    drafts.reserve(size_t(D));
+    std::vector<float> th = th0, next_th;
+    for (int s = 0; s < D; ++s) {
+        uint32_t mtp_past = N + uint32_t(s);
+        int64_t tok_in = (s == 0) ? mtp_pending_tok_ : drafts.back();
+        int64_t dtok = mtp_run({tok_in}, th, mtp_past, true, (s + 1 < D) ? &next_th : nullptr);
+        drafts.push_back(dtok);
+        if (s + 1 < D) th.swap(next_th);
+    }
+    double tp1 = now_s();
+
+    // Target verify chunk inputs: [pending_old, drafts[0..D-2]] (D tokens at positions N .. N+D-1).
+    std::vector<int64_t> verify_inputs;
+    verify_inputs.reserve(size_t(D));
+    verify_inputs.push_back(mtp_pending_tok_);
+    for (int k = 0; k < D - 1; ++k) verify_inputs.push_back(drafts[size_t(k)]);
+
+    forward_chunk_all_logits(verify_inputs);
+    std::vector<float> verify_stacks = all_streams_rows(uint32_t(D));
+    std::vector<float> vlogits = last_chunk_all_logits_;
+    double tp2 = now_s();
+
+    auto argmax_row = [&](size_t r) -> int64_t {
+        const float* p = vlogits.data() + r * V;
+        size_t b = 0; float bv = p[0];
+        for (size_t i = 1; i < V; ++i) if (p[i] > bv) { bv = p[i]; b = i; }
+        return int64_t(b);
+    };
+
+    std::vector<int64_t> emitted_new;
+    size_t first_bad = size_t(D);
+    for (int k = 0; k < D; ++k) {
+        int64_t t_pred = argmax_row(size_t(k));
+        if (drafts[size_t(k)] != t_pred) {
+            first_bad = size_t(k);
+            emitted_new.insert(emitted_new.end(), drafts.begin(), drafts.begin() + std::ptrdiff_t(k));
+            emitted_new.push_back(t_pred);
+            break;
+        }
+    }
+
+    if (first_bad == size_t(D)) {
+        emitted_new = drafts;
+        mtp_pending_tok_ = drafts.back();
+        last_trunk_stacks_ = verify_stacks;
+        last_trunk_stack_base_ = N;
+        last_logits_.assign(vlogits.end() - std::ptrdiff_t(V), vlogits.end());
+    } else {
+        uint32_t k = uint32_t(first_bad);
+        uint32_t committed_rows = k + 1u;  // pending_old + k accepted drafts processed by trunk
+        restore_prefix_state(committed_rows);
+        hist_tokens_.resize(size_t(N));
+        hist_tokens_.push_back(mtp_pending_tok_);
+        for (uint32_t j = 0; j < k; ++j) hist_tokens_.push_back(drafts[j]);
+        std::memcpy(last_logits_.data(), vlogits.data() + size_t(k) * V, V * 4);
+        mtp_pending_tok_ = emitted_new.back();
+        verify_stacks.resize(size_t(committed_rows) * HD);
+        last_trunk_stacks_.swap(verify_stacks);
+        last_trunk_stack_base_ = N;
+        mtp_kv_synced_pos_ = std::min(mtp_kv_synced_pos_, N);
+    }
+
+    if (mtp_prof) {
+        double tp3 = now_s();
+        std::printf("[mtp-round] first_bad=%zu new_tok=%zu snap=%.1f chain=%.1f verify+rest=%.1f total=%.1f ms\n",
+                    first_bad, emitted_new.size(), tp1 - tp0, tp2 - tp1, tp3 - tp2, tp3 - tp0);
+        std::fflush(stdout);
+    }
+    mtp_stats.rounds++;
+    mtp_stats.draft_proposed += D;
+    mtp_stats.draft_accepted += (first_bad == size_t(D) ? D : long long(first_bad));
+    mtp_stats.tokens_emitted += long long(emitted_new.size());
+    return emitted_new;
+}
+
+void Model::prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
+    auto tp0 = std::chrono::steady_clock::now();
+    reset_state();
+    if (prompt_ids.empty()) return;
+    size_t done = 0;
+    while (done < prompt_ids.size()) {
+        size_t n = std::min(size_t(chunk_size_), prompt_ids.size() - done);
+        std::vector<int64_t> sub(prompt_ids.begin() + std::ptrdiff_t(done), prompt_ids.begin() + std::ptrdiff_t(done + n));
+        bool last = (done + n == prompt_ids.size());
+        run_one_chunk(sub, last, false);
+        std::vector<float> st = all_streams_rows(uint32_t(n));
+        uint32_t base_pos = pos_ - uint32_t(n);
+        if (st.size() >= size_t(n) * cfg.hc_mult * cfg.hidden_size)
+            mtp_run(sub, st, base_pos, false, nullptr);
+        last_trunk_stacks_ = st;
+        last_trunk_stack_base_ = base_pos;
+        mtp_kv_synced_pos_ = pos_;
+        done += n;
+    }
+    prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    gpu_ms_accum = 0.0;
+    wall_ms_accum = 0.0;
+}
+
+std::vector<int64_t> Model::generate_greedy(const std::vector<int64_t>& prompt_ids, int max_new_tokens,
+                                            int num_draft_tokens, int eos_token) {
+    reset_state();
+    std::vector<int64_t> out;
+    if (prompt_ids.empty() || max_new_tokens <= 0) return out;
+    auto is_eos = [&](int64_t t) {
+        return t == 248046 || t == 248044 || t == int64_t(tok_->eos_token_id()) || (eos_token >= 0 && t == eos_token);
+    };
+    auto argmax_vec = [&](const std::vector<float>& lg) -> int64_t {
+        size_t best = 0; float bv = lg[0];
+        for (size_t i = 1; i < lg.size(); ++i) if (lg[i] > bv) { bv = lg[i]; best = i; }
+        return int64_t(best);
+    };
+
+    bool use_mtp = (num_draft_tokens > 0 && has_mtp_);
+    bool stop = false;
+    if (use_mtp) {
+        prepare_mtp_prefill(prompt_ids);
+        int64_t t0 = mtp_begin_greedy();
+        if (!is_eos(t0)) out.push_back(t0); else stop = true;
+    } else {
+        auto tp0 = std::chrono::steady_clock::now();
+        forward_chunk(prompt_ids, true);
+        prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        gpu_ms_accum = 0.0; wall_ms_accum = 0.0;
+    }
+    if (use_mtp) { gpu_ms_accum = 0.0; wall_ms_accum = 0.0; }
+    while (int(out.size()) < max_new_tokens && !stop) {
+        if (use_mtp) {
+            auto batch = mtp_speculative_round(num_draft_tokens, eos_token);
+            for (int64_t t : batch) {
+                if (is_eos(t)) { stop = true; break; }
+                out.push_back(t);
+                if (int(out.size()) >= max_new_tokens) break;
+            }
+        } else {
+            int64_t t = argmax_vec(last_logits_);
+            if (is_eos(t)) break;
+            out.push_back(t);
+            if (int(out.size()) < max_new_tokens) forward_chunk({t}, true);
+        }
+    }
+    return out;
+}
+
+std::vector<uint32_t> Model::debug_ngram_rows(const std::vector<int64_t>& ids_chunk) const {
+    Model* self = const_cast<Model*>(this);
+    std::vector<uint32_t> rows;
+    self->compute_ngram_rows(ids_chunk, pos_, uint32_t(ids_chunk.size()), rows);
+    return rows;
+}
+std::vector<float> Model::debug_read_vec(int which, uint32_t count) const {
+    Model* self = const_cast<Model*>(this);
+    std::vector<float> out(count, 0.0f);
+    GpuBuffer* buf = dummy_buf_.get();
+    switch (which) {
+        case 0: buf = ple_emb_buf_.get(); break;
+        case 1: buf = ple_key_n_buf_.get(); break;
+        case 2: buf = ple_val_buf_.get(); break;
+        case 3: buf = ple_q_n_buf_.get(); break;
+        case 4: buf = ple_gated_buf_.get(); break;
+        case 5: buf = ple_nc_buf_.get(); break;
+        default: buf = streams_buf_.get(); break;
+    }
+    self->ctx_.download(*buf, out.data(), size_t(count) * 4);
+    return out;
+}
+
+std::vector<uint32_t> Model::debug_read_ple_u32(int chunk, uint64_t word_off, uint32_t count) const {
+    Model* self = const_cast<Model*>(this);
+    std::vector<uint32_t> out(count, 0);
+    self->ctx_.download(*ple_table_bufs_[size_t(chunk)], out.data(), uint64_t(count) * 4ull, word_off * 4ull);
+    return out;
+}
+} // namespace strixwin

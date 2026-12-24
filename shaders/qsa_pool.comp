@@ -1,0 +1,55 @@
+#version 460
+#include "common.glsl"
+
+// Pool QSA indexer raw keys into 4-token block keys -> mean fp32 -> k_layernorm(1+w) -> RoPE at block start pos.
+// Push: u0 = num_blocks_to_compute, u1 = start_block, u2 = raw_k_cache_off, u3 = k_ln_w_off,
+//       u4 = pooled_keys_out_off (indexed by global block idx), u5 = eps bits, u6 = rope_theta bits
+DECL_RW_BUF(0, b0); // raw_k_cache [total_ctx][128]
+DECL_RW_BUF(1, b1); // k_layernorm weight
+DECL_RW_BUF(2, b2); // pooled_keys [max_blocks][128]
+
+layout(local_size_x = 128) in;
+shared float sh_val[128];
+shared float sh_red[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x;
+    if (i >= p.u0 || d >= 128u) { sh_val[d] = 0.0f; sh_red[d] = 0.0f; }
+    else {
+        uint b = p.u1 + i;
+        float mean_v = 0.0f;
+        for (uint j = 0; j < 4u; ++j)
+            mean_v += uintBitsToFloat(b0.data[p.u2 + (b * 4u + j) * 128u + d]);
+        mean_v *= 0.25f;
+        sh_val[d] = mean_v;
+        sh_red[d] = mean_v * mean_v;
+    }
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (d < off) sh_red[d] += sh_red[d + off];
+        barrier();
+    }
+    if (i >= p.u0 || d >= 128u) return;
+
+    float inv = inversesqrt(sh_red[0] / 128.0f + uintBitsToFloat(p.u5));
+    float w = uintBitsToFloat(b1.data[p.u3 + d]);
+    sh_val[d] = sh_val[d] * inv * (w + 1.0f);
+    barrier();
+
+    uint b = p.u1 + i;
+    float out_v;
+    if (d < 64u) {
+        uint idx = (d < 32u) ? d : (d - 32u);
+        float v1 = sh_val[idx];
+        float v2 = sh_val[idx + 32u];
+        float theta = uintBitsToFloat(p.u6);
+        float pos = float(b * 4u);
+        float ang = exp(log(theta) * (-2.0f * float(idx) / 64.0f)) * pos;
+        float sn = sin(ang), cs = cos(ang);
+        out_v = (d < 32u) ? (v1 * cs - v2 * sn) : (v2 * cs + v1 * sn);
+    } else {
+        out_v = sh_val[d];
+    }
+    b2.data[p.u4 + b * 128u + d] = floatBitsToUint(out_v);
+}

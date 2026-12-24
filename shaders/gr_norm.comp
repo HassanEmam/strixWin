@@ -1,0 +1,42 @@
+#version 460
+#include "common.glsl"
+
+// Grouped RMSNorm over D channels per group, G groups per row (row layout [M][G][D]).
+// y = x * rsqrt(mean(x^2, D) + eps) * (w + constant_bias)
+// Push: u0 = D, u1 = G, u2 = M, u3 = x_off, u4 = w_off, u5 = out_off,
+//       u6 = x_row_stride (floats), u7 = out_row_stride, u8 = constant_bias (0 or 1), u9 = eps bits
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 256) in;
+shared float sh[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint g = gl_WorkGroupID.y;
+    uint D = p.u0;
+    uint base_in = p.u3 + m * p.u6 + g * D;
+
+    float s = 0.0f;
+    for (uint i = tid; i < D; i += 256u) {
+        float v = uintBitsToFloat(b0.data[base_in + i]);
+        s += v * v;
+    }
+    sh[tid] = s;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        barrier();
+    }
+    float inv = inversesqrt(sh[0] / float(D) + uintBitsToFloat(p.u9));
+    barrier();
+
+    uint base_out = p.u5 + m * p.u7 + g * D;
+    for (uint i = tid; i < D; i += 256u) {
+        float v = uintBitsToFloat(b0.data[base_in + i]) * inv;
+        float w = uintBitsToFloat(b1.data[p.u4 + g * D + i]) + float(p.u8);
+        b2.data[base_out + i] = floatBitsToUint(v * w);
+    }
+}

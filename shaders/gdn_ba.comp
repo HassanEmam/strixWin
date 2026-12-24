@@ -1,0 +1,33 @@
+#version 460
+#include "common.glsl"
+
+// Compute beta and g for GDN from in_proj_b and in_proj_a outputs:
+//   beta[m, h] = sigmoid(b[m, h]) * beta_scale
+//   g[m, h]    = -softplus(a[m, h] + dt_bias[h]) * exp(A_log[h])
+// Push: u0 = M, u1 = num_v_heads (32), u2 = b_off, u3 = a_off, u4 = dt_bias_off, u5 = a_log_off,
+//       u6 = beta_out_off, u7 = g_out_off, u8 = beta_scale bits
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+
+layout(local_size_x = 32) in;
+
+void main() {
+    uint h = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint H = p.u1;
+    if (m >= p.u0 || h >= H) return;
+    float b = uintBitsToFloat(b0.data[p.u2 + m * H + h]);
+    float a = uintBitsToFloat(b1.data[p.u3 + m * H + h]);
+    float dtb = uintBitsToFloat(b2.data[p.u4 + h]);
+    float alog = uintBitsToFloat(b3.data[p.u5 + h]);
+    float sp_arg = a + dtb;
+    float sp = sp_arg > 20.0f ? sp_arg : log(1.0f + exp(sp_arg));
+    float beta = sigmoid_f(b) * uintBitsToFloat(p.u8);
+    float g = -sp * exp(alog);
+    b4.data[p.u6 + m * H + h] = floatBitsToUint(beta);
+    // store exp(g) directly for recurrence efficiency in g_out? Store raw g AND exp via second slot? Use exp(g) in g_out and adjust shader name accordingly.
+    b4.data[p.u7 + m * H + h] = floatBitsToUint(exp(g));
+}

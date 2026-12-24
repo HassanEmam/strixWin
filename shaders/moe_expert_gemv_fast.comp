@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// LDS-staged K-split MoE expert partial GEMV.
+// Workgroup = 64 threads covering 64 consecutive N columns (4 adjacent 16x16 trellis tiles).
+// Tile words for those 4 tiles are contiguous in memory and loaded once per kt into LDS coalesced.
+// Grid: gx = ceil(N/64), gy = R, gz = KSPLIT.
+// Push: u0=R, u1=K, u2=N, u5=part_out_off, u7=KSPLIT, u10=xh_stride, u11=cb (1 = mcg ALU, else LUT)
+
+DECL_RW_BUF(0, b0); // trellis slab
+DECL_RW_BUF(1, b1); // expert trellis u32 offset table
+DECL_RW_BUF(2, b2); // expert bits table
+DECL_RW_BUF(3, b3); // xh float array [R][xh_stride]
+DECL_RW_BUF(4, b4); // expert_for_row uint array
+DECL_RW_BUF(5, b5); // svh slab (unused)
+DECL_RW_BUF(6, b6); // partials output float [ks][R][N]
+DECL_RW_BUF(7, b_lut);
+
+layout(local_size_x = 64) in;
+shared uint sh_w[256];
+shared float sh_x[16];
+
+float mcg_fast(uint w) {
+    uint y = ((w * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+    f16vec2 hv = f16vec2(unpackHalf2x16(y));
+    float16_t s = hv.x + hv.y;
+    return float(s);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u + tid;
+    uint r = gl_WorkGroupID.y;
+    uint ks = gl_WorkGroupID.z;
+    uint R = p.u0, N = p.u2;
+    uint KSPLIT = max(1u, p.u7);
+    uint K = p.u1;
+    uint cb = p.u11;
+    uint xh_stride = p.u10 != 0u ? p.u10 : K;
+
+    uint expert = (r < R) ? b4.data[r] : 0u;
+    uint W = 8u * b2.data[expert];
+    uint expert_wbase = b1.data[expert];
+    uint nt_count = N / 16u;
+    uint wg_nt0 = gl_WorkGroupID.x * 4u;
+    uint my_nt_off = (tid >> 4u) * W;
+    uint c = tid & 15u;
+    uint ch2 = c >> 1u;
+    uint base_e = 64u * (ch2 & 3u) + 32u * (c & 1u) + ((ch2 >= 4u) ? 4u : 0u);
+    uint bits_off = b2.data[expert];  // bits
+    uint b_add = 256u * bits_off + bits_off - 16u;
+    uint load_words = 4u * W;
+
+    uint kt_count = K / 16u;
+    uint kt_per_split = (kt_count + KSPLIT - 1u) / KSPLIT;
+    uint kt_start = ks * kt_per_split;
+    uint kt_end = min(kt_count, kt_start + kt_per_split);
+
+    uint pk[16];
+    #pragma unroll
+    for (uint rr = 0u; rr < 16u; ++rr) {
+        uint e = base_e + 8u * ((rr & 7u) >> 1u) + ((rr >= 8u) ? 2u : 0u) + (rr & 1u);
+        uint b0w = e * bits_off + b_add;
+        uint i0 = b0w >> 5u;
+        uint i1 = (b0w + 15u) >> 5u;
+        if (i0 >= W) i0 -= W;
+        if (i1 >= W) i1 -= W;
+        uint s0 = 31u - ((b0w + 15u) & 31u);
+        pk[rr] = i0 | (i1 << 7u) | (s0 << 14u);
+    }
+
+    float acc = 0.0f;
+    for (uint kt = kt_start; kt < kt_end; ++kt) {
+        uint tile_base = expert_wbase + (kt * nt_count + wg_nt0) * W;
+        for (uint i = tid; i < load_words; i += 64u) {
+            sh_w[i] = b0.data[tile_base + i];
+        }
+        if (tid < 16u) {
+            sh_x[tid] = uintBitsToFloat(b3.data[r * xh_stride + kt * 16u + tid]);
+        }
+        barrier();
+
+        #pragma unroll
+        for (uint rr = 0u; rr < 16u; ++rr) {
+            uint pkr = pk[rr];
+            uint i0 = pkr & 127u;
+            uint i1 = (pkr >> 7u) & 127u;
+            uint s0 = pkr >> 14u;
+            uint wa = sh_w[my_nt_off + i0];
+            uint wb = sh_w[my_nt_off + i1];
+            uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+            uint code = w & 0xffffu;
+            float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+            acc += sh_x[rr] * wv;
+        }
+        barrier();
+    }
+
+    if (col < N && r < R) {
+        b6.data[p.u5 + ((ks * R + r) * N) + col] = floatBitsToUint(acc);
+    }
+}

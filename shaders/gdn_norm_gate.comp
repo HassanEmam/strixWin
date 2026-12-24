@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+
+// Per-head GDN norm + sigmoid gate:
+//   y = (x * rsqrt(mean(x^2) + eps)) * w * sigmoid(z)
+// Push: u0 = num_v_heads (32), u1 = head_dim (128), u2 = M, u3 = x_off, u4 = w_off, u5 = z_off,
+//       u6 = out_off, u7 = eps bits
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 128) in;
+shared float sh[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.y;
+    uint m = gl_WorkGroupID.x;
+    uint hd = p.u1, nv = p.u0;
+    if (m >= p.u2 || d >= hd) { if (d < 128u) sh[d] = 0.0f; }
+    else {
+        uint idx = m * nv * hd + h * hd + d;
+        float x = uintBitsToFloat(b0.data[idx]);
+        sh[d] = x * x;
+    }
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (d < off) sh[d] += sh[d + off];
+        barrier();
+    }
+    if (m < p.u2 && d < hd) {
+        uint idx = m * nv * hd + h * hd + d;
+        float x = uintBitsToFloat(b0.data[idx]);
+        float inv = inversesqrt(sh[0] / float(hd) + uintBitsToFloat(p.u7));
+        float w = uintBitsToFloat(b1.data[p.u4 + d]);
+        float z = uintBitsToFloat(b2.data[p.u5 + idx]);
+        b3.data[p.u6 + idx] = floatBitsToUint(x * inv * w * sigmoid_f(z));
+    }
+}

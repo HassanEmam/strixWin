@@ -1,0 +1,127 @@
+"""End-to-end functional test of strixWin OpenAI HTTP server on localhost."""
+import json, sys, time, urllib.request, urllib.error
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18081
+BASE = f"http://127.0.0.1:{PORT}"
+
+def req(method, path, payload=None, timeout=180):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    r = urllib.request.Request(BASE + path, data=data, method=method,
+                               headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=timeout) as resp:
+        return resp.status, resp.read().decode("utf-8"), resp.headers
+
+# Wait for health
+t0 = time.time()
+while True:
+    try:
+        st, body, _ = req("GET", "/health", timeout=5)
+        if st == 200:
+            print("HEALTH OK after", round(time.time() - t0, 1), "s:", body)
+            break
+    except Exception:
+        pass
+    if time.time() - t0 > 240:
+        raise SystemExit("Server did not become healthy in 240s")
+    time.sleep(2.0)
+
+st, body, _ = req("GET", "/v1/models")
+j = json.loads(body)
+assert st == 200 and j["object"] == "list" and j["data"][0]["id"], body
+print("MODELS OK:", j["data"][0]["id"])
+
+# 1. Chat non-stream, plain string content, greedy
+chat_payload = {
+    "model": "cyber-frost",
+    "messages": [{"role": "user", "content": "What is the capital of France? Answer in one short sentence."}],
+    "temperature": 0, "max_tokens": 48, "seed": 123,
+}
+st, body, _ = req("POST", "/v1/chat/completions", chat_payload)
+j = json.loads(body)
+assert st == 200, body
+ch = j["choices"][0]
+msg = ch["message"]
+print("CHAT non-stream:", json.dumps({"content": msg.get("content"), "reasoning_len": len(msg.get("reasoning_content") or ""), "finish": ch["finish_reason"], "usage": j["usage"]}, ensure_ascii=False))
+
+# 2. Chat non-stream with content-parts array + enable_thinking false
+p2 = dict(chat_payload)
+p2["messages"] = [{"role": "user", "content": [{"type": "text", "text": "What is 2+3? Reply with just the number."}]}]
+p2["enable_thinking"] = False
+p2["max_tokens"] = 24
+st, body, _ = req("POST", "/v1/chat/completions", p2)
+j2 = json.loads(body)
+assert st == 200 and j2["choices"][0]["message"]["content"], body
+print("CHAT content-parts + enable_thinking=false:", repr(j2["choices"][0]["message"]["content"]))
+
+# 3. Determinism with seed on temperature=1
+ps = dict(chat_payload)
+ps["temperature"] = 0.8
+ps["max_tokens"] = 16
+_, b1, _ = req("POST", "/v1/chat/completions", ps)
+_, b2, _ = req("POST", "/v1/chat/completions", ps)
+s1 = json.loads(b1)["choices"][0]["message"]
+s2 = json.loads(b2)["choices"][0]["message"]
+assert s1 == s2, f"seed determinism failed: {s1} != {s2}"
+print("SEED determinism OK:", repr(s1.get("content") or s1.get("reasoning_content")))
+
+# 4. SSE chat stream
+p3 = dict(chat_payload)
+p3["stream"] = True
+p3["max_tokens"] = 32
+t0 = time.time()
+st, body, hdrs = req("POST", "/v1/chat/completions", p3)
+elapsed = time.time() - t0
+assert st == 200 and "text/event-stream" in hdrs.get("Content-Type", "")
+lines = [l for l in body.split("\n\n") if l.strip()]
+assert lines[-1].strip() == "data: [DONE]", lines[-1]
+chunks = [json.loads(l[5:].strip()) for l in lines[:-1] if l.startswith("data:")]
+assert len(chunks) >= 2, f"too few SSE chunks: {len(chunks)}"
+deltas = [c["choices"][0]["delta"] for c in chunks]
+full_c = "".join(d.get("content", "") for d in deltas)
+full_r = "".join(d.get("reasoning_content", "") for d in deltas)
+assert chunks[-1]["choices"][0]["finish_reason"] in ("stop", "length")
+print(f"SSE CHAT OK: {len(chunks)} chunks in {elapsed:.2f}s content={full_c!r} reasoning_len={len(full_r)}")
+
+# 5. /v1/completions greedy + stop string
+pc = {"model": "cyber-frost", "prompt": "The capital of France is", "temperature": 0, "max_tokens": 32}
+st, body, _ = req("POST", "/v1/completions", pc)
+jc = json.loads(body)
+txt = jc["choices"][0]["text"]
+assert "Paris" in txt, txt
+print("COMPLETIONS greedy:", repr(txt), jc["choices"][0]["finish_reason"])
+
+pstop = dict(pc)
+pstop["prompt"] = "The capital of France is Paris. The capital of Spain is Madrid. The capital of"
+pstop["stop"] = ["Madrid"]
+st, body, _ = req("POST", "/v1/completions", pstop)
+js = json.loads(body)
+t2 = js["choices"][0]["text"]
+assert "Madrid" not in t2, t2
+print("STOP trim OK:", repr(t2), js["choices"][0]["finish_reason"])
+
+# 6. /v1/completions SSE stream
+p4 = dict(pc)
+p4["stream"] = True
+p4["max_tokens"] = 16
+st, body, _ = req("POST", "/v1/completions", p4)
+lines = [l for l in body.split("\n\n") if l.strip()]
+assert lines[-1].strip() == "data: [DONE]"
+ct = "".join(json.loads(l[5:].strip())["choices"][0]["text"] for l in lines[:-1] if l.startswith("data:"))
+print("SSE COMPLETIONS OK:", repr(ct))
+
+# 7. Two concurrent client requests (server mutex must serialize cleanly)
+import threading
+errs = []
+def worker(idx):
+    try:
+        st, b, _ = req("POST", "/v1/chat/completions", chat_payload)
+        j = json.loads(b)
+        assert st == 200 and "choices" in j
+    except Exception as e:
+        errs.append(e)
+ths = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+for t in ths: t.start()
+for t in ths: t.join()
+assert not errs, errs
+print("CONCURRENT 2-client requests OK")
+print("ALL HTTP TESTS PASSED")

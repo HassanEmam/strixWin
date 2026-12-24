@@ -1,0 +1,24 @@
+#version 460
+#include "common.glsl"
+
+// Vector elementwise op.
+// mode (u4): 0 = silu(x / div), 1 = sigmoid(x), 2 = silu(x), 3 = x * scale, 4 = x (copy), 5 = exp(x)
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+
+layout(local_size_x = 256) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.u0) return;
+    float x = uintBitsToFloat(b0.data[p.u1 + idx]);
+    float r = x;
+    uint mode = p.u4;
+    float param = uintBitsToFloat(p.u5);
+    if (mode == 0u) r = silu_f(x / param);
+    else if (mode == 1u) r = sigmoid_f(x);
+    else if (mode == 2u) r = silu_f(x);
+    else if (mode == 3u) r = x * param;
+    else if (mode == 5u) r = exp(x);
+    b1.data[p.u2 + idx] = floatBitsToUint(r);
+}

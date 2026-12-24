@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+
+// Dense FP32 linear with weight stored TRANSPOSED as [K][N] row-major.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint n = gl_WorkGroupID.x * 64u + tid;
+    uint m_base = gl_WorkGroupID.y * 16u;
+    if (n >= p.u2 || m_base >= p.u0) return;
+
+    uint K = p.u1, N = p.u2;
+    uint w_stride = p.u8 != 0u ? p.u8 : N;
+    uint m_valid = min(16u, p.u0 - m_base);
+
+    float acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+
+    for (uint k = 0; k < K; ++k) {
+        float wv = uintBitsToFloat(b1.data[p.u4 + k * w_stride + n]);
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < int(m_valid)) {
+                float xv = uintBitsToFloat(b0.data[p.u3 + (m_base + uint(m)) * p.u6 + k]);
+                acc[m] += xv * wv;
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < int(m_valid))
+            b2.data[p.u5 + (m_base + uint(m)) * p.u7 + n] = floatBitsToUint(acc[m]);
+    }
+}

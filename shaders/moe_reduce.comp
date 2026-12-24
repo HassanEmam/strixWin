@@ -1,0 +1,36 @@
+#version 460
+#include "common.glsl"
+
+// out[m, d] = sum_{k=0}^{top_k-1} weights[m,k] * down_rows[(m*top_k+k), d]
+//             + shared_out[m, d] * sigmoid(shared_gate_logit[m])
+// Push: u0 = M, u1 = D (hidden), u2 = top_k, u3 = down_off, u4 = w_off, u5 = out_off,
+//       u6 = shared_out_off, u7 = sh_logit_off, u8 = add_shared (1 or 0)
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+
+layout(local_size_x = 128) in;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint D = p.u1, top_k = p.u2;
+    if (m >= p.u0) return;
+    for (uint d = tid; d < D; d += 128u) {
+        float acc = 0.0f;
+        for (uint k = 0; k < top_k; ++k) {
+            uint row = m * top_k + k;
+            float w = uintBitsToFloat(b1.data[p.u4 + row]);
+            float v = uintBitsToFloat(b0.data[p.u3 + row * D + d]);
+            acc += w * v;
+        }
+        if (p.u8 != 0u) {
+            float so = uintBitsToFloat(b3.data[p.u6 + m * D + d]);
+            float lg = uintBitsToFloat(b4.data[p.u7 + m]);
+            acc += so * sigmoid_f(lg);
+        }
+        b2.data[p.u5 + m * D + d] = floatBitsToUint(acc);
+    }
+}

@@ -1,0 +1,108 @@
+#version 460
+#include "common.glsl"
+
+// Online-softmax GQA attention (causal + optional QSA block mask) * sigmoid gate (pre-applied in gate buffer).
+// Workgroup = 128 threads handles one (query m, q head h), 2 output dims per thread (head_dim=256).
+// Push: u0 = M (chunk query rows), u1 = num_q_heads (16), u2 = num_kv_heads (2), u3 = head_dim (256),
+//       u4 = past_len, u5 = q_off, u6 = gate_off, u7 = k_cache_off, u8 = v_cache_off, u9 = out_off,
+//       u10 = block_mask_word_off, u11 = mask_words_per_row, u12 = use_sparse (0/1)
+DECL_RW_BUF(0, b0); // q [M][nq][hd]
+DECL_RW_BUF(1, b1); // gate (sigmoid applied) [M][nq][hd]
+DECL_RW_BUF(2, b2); // k_cache [total][nk][hd]
+DECL_RW_BUF(3, b3); // v_cache [total][nk][hd]
+DECL_RW_BUF(4, b4); // out [M][nq*hd]
+DECL_RW_BUF(5, b5); // block_mask uint words
+
+layout(local_size_x = 128) in;
+shared float sh_q[256];
+shared float sh_s[128];
+shared float sh_red[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint nq = p.u1, nk = p.u2, hd = p.u3;
+    if (m >= p.u0 || h >= nq) return;
+
+    uint group = nq / nk;
+    uint kvh = h / group;
+    uint abs_pos = p.u4 + m;
+    uint mask_words = p.u11;
+
+    sh_q[tid] = uintBitsToFloat(b0.data[p.u5 + (m * nq + h) * hd + tid]);
+    sh_q[tid + 128u] = uintBitsToFloat(b0.data[p.u5 + (m * nq + h) * hd + tid + 128u]);
+    barrier();
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    uint d0 = tid * 2u, d1 = tid * 2u + 1u;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    float sm_scale = inversesqrt(float(hd));
+
+    uint nb_q = (abs_pos + 1u) / 4u;
+
+    for (uint tile_start = 0u; tile_start <= abs_pos; tile_start += 128u) {
+        uint t = tile_start + tid;
+        float score = -1e30f;
+        bool allow = (t <= abs_pos);
+        if (allow && p.u12 != 0u) {
+            uint blk = t / 4u;
+            if (blk < nb_q) {
+                uint word = b5.data[p.u10 + m * mask_words + blk / 32u];
+                bool sel = ((word >> (blk & 31u)) & 1u) != 0u;
+                if (!sel) allow = false;
+            }
+        }
+        if (allow) {
+            uint kbase = p.u7 + (t * nk + kvh) * hd;
+            float s = 0.0f;
+            for (uint d = 0; d < hd; ++d)
+                s += sh_q[d] * uintBitsToFloat(b2.data[kbase + d]);
+            score = s * sm_scale;
+        }
+        sh_s[tid] = score;
+        sh_red[tid] = score;
+        barrier();
+        for (uint off = 64u; off > 0u; off >>= 1u) {
+            if (tid < off) sh_red[tid] = max(sh_red[tid], sh_red[tid + off]);
+            barrier();
+        }
+        float m_new = max(m_run, sh_red[0]);
+        barrier();  // all threads read sh_red[0] before overwriting it below
+        float alpha = exp(m_run - m_new);
+        float p_own = allow ? exp(score - m_new) : 0.0f;
+        sh_s[tid] = p_own;
+        sh_red[tid] = p_own;
+        barrier();
+        for (uint off = 64u; off > 0u; off >>= 1u) {
+            if (tid < off) sh_red[tid] += sh_red[tid + off];
+            barrier();
+        }
+        float tile_sum = sh_red[0];
+        l_run = l_run * alpha + tile_sum;
+        acc0 *= alpha;
+        acc1 *= alpha;
+        barrier();  // everyone done reading sh_red before next phase overwrites? (sh_s used next)
+
+        for (uint j = 0; j < 128u; ++j) {
+            uint tj = tile_start + j;
+            if (tj <= abs_pos) {
+                float wj = sh_s[j];
+                uint vb = p.u8 + (tj * nk + kvh) * hd;
+                acc0 += wj * uintBitsToFloat(b3.data[vb + d0]);
+                acc1 += wj * uintBitsToFloat(b3.data[vb + d1]);
+            }
+        }
+        m_run = m_new;
+        barrier();
+    }
+
+    uint out_base = p.u9 + m * nq * hd + h * hd;
+    uint g_base = p.u6 + m * nq * hd + h * hd;
+    float g0 = uintBitsToFloat(b1.data[g_base + d0]);
+    float g1 = uintBitsToFloat(b1.data[g_base + d1]);
+    float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
+    b4.data[out_base + d0] = floatBitsToUint(acc0 * inv_l * g0);
+    b4.data[out_base + d1] = floatBitsToUint(acc1 * inv_l * g1);
+}

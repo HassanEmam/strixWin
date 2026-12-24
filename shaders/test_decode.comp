@@ -1,0 +1,12 @@
+#version 460
+#include "common.glsl"
+
+DECL_RW_BUF(0, b0);
+layout(local_size_x = 256) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= 65536u) return;
+    float v = decode_cb(idx, int(p.u0));
+    b0.data[idx] = floatBitsToUint(v);
+}

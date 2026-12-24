@@ -1,0 +1,49 @@
+#version 460
+#include "common.glsl"
+
+// Top-k + softmax over precomputed router logits [M][E] -> selected ids [M][top_k] (uint), weights [M][top_k] (float).
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 64) in;
+shared float sh_logits[256];
+shared float sh_selv[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint E = p.u1, top_k = min(p.u2, 32u);
+    if (m >= p.u0) return;
+
+    for (uint i = tid; i < 256u; i += 64u) {
+        float v = (i < E) ? uintBitsToFloat(b0.data[p.u3 + m * E + i]) : -1e30f;
+        sh_logits[i] = v;
+        sh_selv[i] = v;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float maxv = -1e30f;
+        for (uint k = 0u; k < top_k; ++k) {
+            float bv = -1e30f;
+            uint be = 0u;
+            for (uint e = 0u; e < E; ++e) {
+                float v = sh_selv[e];
+                if (v > bv) { bv = v; be = e; }
+            }
+            sh_selv[be] = -1e30f;
+            b1.data[p.u4 + m * top_k + k] = be;
+            sh_logits[k] = bv;  // store top logits in first top_k slots of shared array
+            if (bv > maxv) maxv = bv;
+        }
+        float esum = 0.0f;
+        for (uint k = 0u; k < top_k; ++k) {
+            float e = exp(sh_logits[k] - maxv);
+            sh_logits[k] = e;
+        }
+        for (uint k = 0u; k < top_k; ++k) esum += sh_logits[k];
+        for (uint k = 0u; k < top_k; ++k)
+            b2.data[p.u5 + m * top_k + k] = floatBitsToUint(sh_logits[k] / esum);
+    }
+}

@@ -1,0 +1,21 @@
+#version 460
+#include "common.glsl"
+
+// Reduce KSPLIT dense partials [KSPLIT][M][N] -> out[M][out_stride].
+// Push: u0 = N, u1 = M, u2 = part_off, u3 = out_off, u4 = out_stride, u5 = KSPLIT
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u + tid;
+    uint m = gl_WorkGroupID.y;
+    uint N = p.u0, M = p.u1, KSPLIT = p.u5;
+    if (col >= N || m >= M) return;
+    float sum = 0.0f;
+    for (uint s = 0; s < KSPLIT; ++s)
+        sum += uintBitsToFloat(b0.data[p.u2 + (s * M + m) * N + col]);
+    b1.data[p.u3 + m * p.u4 + col] = floatBitsToUint(sum);
+}

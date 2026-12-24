@@ -1,0 +1,36 @@
+#version 460
+#include "common.glsl"
+
+// Pure DRAM read sweep. b0 = uint32 buffer. p.u0 = total uvec4 count (or uint count mode).
+// mode u1: 0 = uvec4 via uint array stride loop, 1 = uvec4 typed load grid-stride, 2 = uvec4 4x unrolled grid-stride
+layout(set = 0, binding = 0) buffer W4_t { uvec4 data[]; } b0;
+layout(set = 0, binding = 1) buffer W32_t { uint data[]; } b32;
+DECL_RW_BUF(2, b2);
+layout(local_size_x = 64) in;
+void main() {
+    uint nvec = p.u0 / 8u;  // p.u0 = uint32 count -> uvec4 count = count/8? pass uvec4 count directly in p.u2 if needed
+    uint count = p.u2 != 0u ? p.u2 : nvec;
+    uint gid = gl_GlobalInvocationID.x;
+    uint nthreads = gl_NumWorkGroups.x * 64u;
+    uint sum = 0u;
+    if (p.u1 == 0u) {
+        for (uint i = gid; i < count; i += nthreads) {
+            uint a = b32.data[i*4u], b = b32.data[i*4u+1u], c = b32.data[i*4u+2u], d = b32.data[i*4u+3u];
+            sum += a + b + c + d;
+        }
+    } else if (p.u1 == 1u) {
+        for (uint i = gid; i < count; i += nthreads) {
+            uvec4 v = b0.data[i];
+            sum += v.x + v.y + v.z + v.w;
+        }
+    } else {
+        uint chunk = nthreads * 4u;
+        uint nchunks = count / chunk;
+        for (uint c = gid / (nthreads) ; c < nchunks; c += 1u) {}
+        for (uint base = gid * 4u; base + 3u < count; base += nthreads * 4u) {
+            uvec4 a = b0.data[base], b = b0.data[base+1u], c = b0.data[base+2u], d = b0.data[base+3u];
+            sum += (a.x+a.y+a.z+a.w) + (b.x+b.y+b.z+b.w) + (c.x+c.y+c.z+c.w) + (d.x+d.y+d.z+d.w);
+        }
+    }
+    if (sum == 0xdeadbeefu) b2.data[0] = sum;
+}

@@ -1,0 +1,60 @@
+#version 460
+#include "common.glsl"
+
+// Indexer projections prep: slots 0..3 = 4 query heads (128 dims each: norm (1+w), RoPE 64 dims),
+// slot 4 = raw_k (128 dims, unnormed/unroped) stored to raw_k_cache.
+// Push: u0 = M (chunk rows), u1 = past_len, u2 = idx_qk_off, u3 = q_ln_w_off, u4 = raw_k_cache_off,
+//       u5 = idx_q_out_off, u6 = eps bits, u7 = rope_theta bits, u8 = head_dim (128)
+DECL_RW_BUF(0, b0); // index_qk_proj output [M][640]
+DECL_RW_BUF(1, b1); // q_layernorm weight (128)
+DECL_RW_BUF(2, b2); // raw_k_cache [total_ctx][128]
+DECL_RW_BUF(3, b3); // idx_q out [M][4][128]
+
+layout(local_size_x = 128) in;
+shared float sh_val[128];
+shared float sh_red[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint m = gl_WorkGroupID.x;
+    if (m >= p.u0 || slot >= 5u || d >= 128u) {
+        sh_val[d] = 0.0f; sh_red[d] = 0.0f;
+    } else {
+        uint pos = p.u1 + m;
+        if (slot < 4u) {
+            float qv = uintBitsToFloat(b0.data[p.u2 + m * 640u + slot * 128u + d]);
+            sh_val[d] = qv; sh_red[d] = qv * qv;
+        } else {
+            float rk = uintBitsToFloat(b0.data[p.u2 + m * 640u + 512u + d]);
+            b2.data[p.u4 + pos * 128u + d] = floatBitsToUint(rk);
+            sh_val[d] = 0.0f; sh_red[d] = 0.0f;
+        }
+    }
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (d < off) sh_red[d] += sh_red[d + off];
+        barrier();
+    }
+    if (slot >= 4u || m >= p.u0) return;
+
+    float inv = inversesqrt(sh_red[0] / 128.0f + uintBitsToFloat(p.u6));
+    float w = uintBitsToFloat(b1.data[p.u3 + d]);
+    sh_val[d] = sh_val[d] * inv * (w + 1.0f);
+    barrier();
+
+    float out_v;
+    if (d < 64u) {
+        uint i = (d < 32u) ? d : (d - 32u);
+        float v1 = sh_val[i];
+        float v2 = sh_val[i + 32u];
+        float theta = uintBitsToFloat(p.u7);
+        float pos = float(p.u1 + m);
+        float ang = exp(log(theta) * (-2.0f * float(i) / 64.0f)) * pos;
+        float sn = sin(ang), cs = cos(ang);
+        out_v = (d < 32u) ? (v1 * cs - v2 * sn) : (v2 * cs + v1 * sn);
+    } else {
+        out_v = sh_val[d];
+    }
+    b3.data[p.u5 + m * 4u * 128u + slot * 128u + d] = floatBitsToUint(out_v);
+}

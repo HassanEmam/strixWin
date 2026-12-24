@@ -1,0 +1,56 @@
+#version 460
+#include "common.glsl"
+
+// Gather 16 n-gram embedding rows (each 128 BF16 = 64 uint words) per token from 14 PLE shard buffers.
+// Grid: gx = M tokens, gy = 16 heads; workgroup 64 threads -> one uniform shard branch per workgroup.
+// Push: u0 = M, u1 = chunk_rows (rows per PLE buffer), u2 = row_offset? unused, u3 = emb_out_off (floats),
+//       u4 = max_valid_row (rows beyond this yield zero)
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b5);
+DECL_RW_BUF(6, b6);
+DECL_RW_BUF(7, b7);
+DECL_RW_BUF(8, b8);
+DECL_RW_BUF(9, b9);
+DECL_RW_BUF(10, b10);
+DECL_RW_BUF(11, b11);
+DECL_RW_BUF(12, b12);
+DECL_RW_BUF(13, b13);
+DECL_RW_BUF(14, b_ids);
+DECL_RW_BUF(15, b_out);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;  // 0..63 word index within 128-bf16 row
+    uint m = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint w = 0u;
+    if (m < p.u0 && h < 16u) {
+        uint row = b_ids.data[m * 16u + h];
+        if (row < p.u4) {
+            uint shard = row / p.u1;
+            uint local = (row % p.u1) * 64u + tid;
+            if (shard == 0u) w = b0.data[local];
+            else if (shard == 1u) w = b1.data[local];
+            else if (shard == 2u) w = b2.data[local];
+            else if (shard == 3u) w = b3.data[local];
+            else if (shard == 4u) w = b4.data[local];
+            else if (shard == 5u) w = b5.data[local];
+            else if (shard == 6u) w = b6.data[local];
+            else if (shard == 7u) w = b7.data[local];
+            else if (shard == 8u) w = b8.data[local];
+            else if (shard == 9u) w = b9.data[local];
+            else if (shard == 10u) w = b10.data[local];
+            else if (shard == 11u) w = b11.data[local];
+            else if (shard == 12u) w = b12.data[local];
+            else w = b13.data[local];
+        }
+        uint out_base = p.u3 + (m * 16u + h) * 128u + tid * 2u;
+        b_out.data[out_base] = floatBitsToUint(bf16_bits_to_f(w & 0xffffu));
+        b_out.data[out_base + 1u] = floatBitsToUint(bf16_bits_to_f(w >> 16));
+    }
+}

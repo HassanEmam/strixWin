@@ -1,0 +1,92 @@
+#version 460
+#include "common.glsl"
+
+// FP16 effective-weight GEMV on W_t [N][K] (row-major halfs, 8 per uvec4). Weights read ONCE per dispatch for all M<=4 rows.
+// Workgroup = 256 threads = 4 groups of 64 threads; group wid handles output row n = wg_x*4 + wid.
+// Push: u0 = M (<=4), u1 = K (mult of 32), u2 = N, u3 = x_base_float_off (mult of 4), u4 = out_base_float_off,
+//       u5 = out_row_stride (floats), u6 = w_u32_off (mult of 4), u7 = x_row_stride (floats, mult of 4, 0 -> K)
+// Grid: gx = ceil(N/4), gy = 1, gz = 1.
+
+layout(set = 0, binding = 0) buffer W4_t { uvec4 data[]; } b0;
+layout(set = 0, binding = 1) buffer X4_t { vec4 data[]; } b1;
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 256) in;
+shared float sh_red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    uint M = min(p.u0, 4u);
+    uint K = p.u1, N = p.u2;
+    uint x_stride = p.u7 != 0u ? p.u7 : K;
+    uint K4 = K >> 3u;
+    uint n = gl_WorkGroupID.x * 4u + wid;
+    uint w_vbase = (p.u6 >> 2u) + n * K4;
+    uint out_stride = p.u5 != 0u ? p.u5 : N;
+
+    if (M == 1u) {
+        float acc = 0.0f;
+        if (n < N) {
+            for (uint k0 = lid * 32u; k0 < K; k0 += 2048u) {
+                uint u4i = w_vbase + (k0 >> 3u);
+                uvec4 a = b0.data[u4i + 0u]; uvec4 b = b0.data[u4i + 1u];
+                uvec4 c = b0.data[u4i + 2u]; uvec4 d = b0.data[u4i + 3u];
+                uint xv = (p.u3 >> 2u) + (k0 >> 2u);
+                vec4 x0 = b1.data[xv+0u], x1 = b1.data[xv+1u], x2 = b1.data[xv+2u], x3 = b1.data[xv+3u];
+                vec4 x4 = b1.data[xv+4u], x5 = b1.data[xv+5u], x6 = b1.data[xv+6u], x7 = b1.data[xv+7u];
+                vec2 w01, w23;
+                w01=unpackHalf2x16(a.x); w23=unpackHalf2x16(a.y); acc += x0.x*w01.x + x0.y*w01.y + x0.z*w23.x + x0.w*w23.y;
+                w01=unpackHalf2x16(a.z); w23=unpackHalf2x16(a.w); acc += x1.x*w01.x + x1.y*w01.y + x1.z*w23.x + x1.w*w23.y;
+                w01=unpackHalf2x16(b.x); w23=unpackHalf2x16(b.y); acc += x2.x*w01.x + x2.y*w01.y + x2.z*w23.x + x2.w*w23.y;
+                w01=unpackHalf2x16(b.z); w23=unpackHalf2x16(b.w); acc += x3.x*w01.x + x3.y*w01.y + x3.z*w23.x + x3.w*w23.y;
+                w01=unpackHalf2x16(c.x); w23=unpackHalf2x16(c.y); acc += x4.x*w01.x + x4.y*w01.y + x4.z*w23.x + x4.w*w23.y;
+                w01=unpackHalf2x16(c.z); w23=unpackHalf2x16(c.w); acc += x5.x*w01.x + x5.y*w01.y + x5.z*w23.x + x5.w*w23.y;
+                w01=unpackHalf2x16(d.x); w23=unpackHalf2x16(d.y); acc += x6.x*w01.x + x6.y*w01.y + x6.z*w23.x + x6.w*w23.y;
+                w01=unpackHalf2x16(d.z); w23=unpackHalf2x16(d.w); acc += x7.x*w01.x + x7.y*w01.y + x7.z*w23.x + x7.w*w23.y;
+            }
+        }
+        sh_red[tid] = acc;
+        barrier();
+        for (uint off = 32u; off > 0u; off >>= 1u) { if (lid < off) sh_red[tid] += sh_red[tid + off]; barrier(); }
+        if (lid == 0u && n < N) b2.data[p.u4 + n] = floatBitsToUint(sh_red[tid]);
+        return;
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (n < N) {
+        for (uint k0 = lid * 32u; k0 < K; k0 += 2048u) {
+            uint u4i = w_vbase + (k0 >> 3u);
+            uvec4 wv[4] = { b0.data[u4i + 0u], b0.data[u4i + 1u], b0.data[u4i + 2u], b0.data[u4i + 3u] };
+            uint xoff = (p.u3 >> 2u) + (k0 >> 2u);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (uint(m) < M) {
+                    uint xv = xoff + uint(m) * (x_stride >> 2u);
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        uvec4 a = wv[q];
+                        vec4 xa = b1.data[xv + uint(q)*2u];
+                        vec4 xb = b1.data[xv + uint(q)*2u + 1u];
+                        vec2 w01 = unpackHalf2x16(a.x), w23 = unpackHalf2x16(a.y);
+                        s += xa.x*w01.x + xa.y*w01.y + xa.z*w23.x + xa.w*w23.y;
+                        w01 = unpackHalf2x16(a.z); w23 = unpackHalf2x16(a.w);
+                        s += xb.x*w01.x + xb.y*w01.y + xb.z*w23.x + xb.w*w23.y;
+                    }
+                    acc[m] += s;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        sh_red[tid] = (m < M) ? acc[m] : 0.0f;
+        barrier();
+        for (uint off = 32u; off > 0u; off >>= 1u) { if (lid < off) sh_red[tid] += sh_red[tid + off]; barrier(); }
+        if (m < M && lid == 0u && n < N) b2.data[p.u4 + m * out_stride + n] = floatBitsToUint(sh_red[tid]);
+        barrier();
+    }
+}

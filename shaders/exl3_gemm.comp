@@ -1,0 +1,101 @@
+#version 460
+#include "common.glsl"
+#include "exl3_tables.glsl"
+
+// Computes zh[m, n] = sum_k xh[m, k] * W_code[k, n] (before output Hadamard/svh).
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b_lut);
+
+layout(local_size_x = 128) in;
+
+shared uint sh_raw[16][64];
+shared float sh_w[32][128];
+shared float sh_x[16][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    int bits = int(p.u3);
+    int K = int(p.u1);
+    int N = int(p.u2);
+    int size_m = int(p.u0);
+    uint words_per_tile = uint(8 * bits);
+
+    uint m_base = gl_WorkGroupID.y * 16u;
+    uint m_valid = uint(min(size_m - int(m_base), 16));
+    uint n_base = gl_WorkGroupID.x * 128u;
+    if (n_base >= p.u2 || m_base >= p.u0) return;
+
+    uint nt_count = p.u9 != 0u ? p.u9 : (p.u2 / 16u);
+    int num_kc = (K + 31) / 32;
+
+    float acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+
+    uint slot = tid >> 3;
+    uint lane8 = tid & 7u;
+
+    for (int kc = 0; kc < num_kc; ++kc) {
+        uint kt_base = uint(kc) * 2u;
+        uint nt_base = n_base / 16u;
+
+        uint kt_loc = slot >> 3;
+        uint nt_loc = slot & 7u;
+        uint kt = kt_base + kt_loc;
+        uint nt = nt_base + nt_loc;
+        for (uint w = lane8; w < 64u; w += 8u) {
+            uint val = 0u;
+            if (w < words_per_tile && kt * 16u < uint(K) && nt < nt_count)
+                val = b0.data[p.u5 + (kt * nt_count + nt) * words_per_tile + w];
+            sh_raw[slot][w] = val;
+        }
+        if (tid < 32u) {
+            uint kg = uint(kc) * 32u + tid;
+            #pragma unroll
+            for (int mm = 0; mm < 16; ++mm) {
+                sh_x[mm][tid] = (mm < int(m_valid) && kg < uint(K)) ? uintBitsToFloat(b1.data[p.u6 + (m_base + uint(mm)) * uint(K) + kg]) : 0.0f;
+            }
+        }
+        barrier();
+
+        for (int pos = int(lane8); pos < 256; pos += 8) {
+            int r = pos >> 4;
+            int c = pos & 15;
+            int r_in_chunk = int(kt_loc) * 16 + r;
+            int c_in_n = int(nt_loc) * 16 + c;
+
+            uint pk = EXL3_POS_PACKED[bits - 1][pos];
+            uint a = sh_raw[slot][pk & 63u];
+            uint b = sh_raw[slot][(pk >> 6) & 63u];
+            uint s0 = pk >> 12;
+            uint w = (s0 == 0u) ? b : ((b >> s0) | (a << (32u - s0)));
+            float val = uintBitsToFloat(b_lut.data[w & 0xffffu]);
+
+            int kg = kc * 32 + r_in_chunk;
+            if (kg >= K || int(n_base) + c_in_n >= N) val = 0.0f;
+            sh_w[r_in_chunk][c_in_n] = val;
+        }
+        barrier();
+
+        #pragma unroll
+        for (int kl = 0; kl < 32; ++kl) {
+            float wv = sh_w[kl][tid];
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (m < int(m_valid)) acc[m] += sh_x[m][kl] * wv;
+            }
+        }
+        barrier();
+    }
+
+    uint col = n_base + tid;
+    if (col < p.u2) {
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < int(m_valid))
+                b2.data[p.u7 + (m_base + uint(m)) * p.u8 + col] = floatBitsToUint(acc[m]);
+        }
+    }
+}

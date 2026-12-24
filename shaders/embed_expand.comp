@@ -1,0 +1,30 @@
+#version 460
+#include "common.glsl"
+
+// Token embedding gather from BF16 packed 2-per-uint32 table -> broadcast to H FP32 streams,
+// plus optional single-stream FP32 copy.
+// Push: u0 = D (2048), u1 = M (tokens), u2 = H (streams, 4), u3 = embed_table_word_offset,
+//       u4 = streams_out_off, u5 = write_emb_single (1 or 0), u6 = emb_single_off
+DECL_RW_BUF(0, b0); // token embed table (packed bf16 as uint)
+DECL_RW_BUF(1, b1); // token ids (uint)
+DECL_RW_BUF(2, b2); // streams out
+DECL_RW_BUF(3, b3); // emb single out
+
+layout(local_size_x = 256) in;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint D = p.u0, H = p.u2;
+    if (m >= p.u1) return;
+    uint tok = b1.data[m];
+    for (uint i = tid; i < D; i += 256u) {
+        uint elem = p.u3 * 2u + tok * D + i;
+        uint w = b0.data[elem >> 1u];
+        uint b16 = (elem & 1u) != 0u ? (w >> 16) : (w & 0xffffu);
+        float val = bf16_bits_to_f(b16);
+        for (uint h = 0; h < H; ++h)
+            b2.data[p.u4 + m * H * D + h * D + i] = floatBitsToUint(val);
+        if (p.u5 != 0u) b3.data[p.u6 + m * D + i] = floatBitsToUint(val);
+    }
+}

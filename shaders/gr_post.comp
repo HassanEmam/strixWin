@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+
+// post[m, h] = 2 * sigmoid(dot(normed_flat[m], inject[h]) / H), vectorized vec4 loads.
+// Push: u0 = M, u1 = H, u2 = D, u3 = normed_off (floats, mult 4), u4 = inject_off (floats, mult 4), u5 = post_out_off
+// Grid: gx = 1, gy = M. Workgroup = 256 threads = 4 groups of 64 lanes (group wid handles h = wid).
+layout(set = 0, binding = 0) buffer N4 { vec4 data[]; } bn;
+layout(set = 0, binding = 1) buffer W4 { vec4 data[]; } bw;
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 256) in;
+shared float sh_red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    uint m = gl_WorkGroupID.y;
+    uint D = p.u2, H = p.u1;
+    uint h = wid;
+    float acc = 0.0f;
+    uint nbase = p.u3 / 4u + m * ((H * D) >> 2u);
+    uint wbase = p.u4 / 4u + h * ((H * D) >> 2u);
+    if (h < H) {
+        for (uint d4 = lid; d4 < ((H * D) >> 2u); d4 += 64u) {
+            vec4 a = bn.data[nbase + d4];
+            vec4 b = bw.data[wbase + d4];
+            acc += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+        }
+    }
+    sh_red[tid] = acc;
+    barrier();
+    for (uint off = 32u; off > 0u; off >>= 1u) {
+        if (lid < off) sh_red[tid] += sh_red[tid + off];
+        barrier();
+    }
+    uint out_off = p.u5 + m * H + h;
+    if (lid == 0u && h < H) b3.data[out_off] = floatBitsToUint(2.0f * sigmoid_f(sh_red[tid] / float(H)));
+}

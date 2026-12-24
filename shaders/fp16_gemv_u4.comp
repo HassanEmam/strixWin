@@ -1,0 +1,64 @@
+#version 460
+#include "common.glsl"
+
+// Barrier-free packed-FP16 GEMV, 4 columns per thread (2 adjacent uint32 words -> 512B coalesced per wave64).
+// Partials layout: [ks][M][N] floats (stride N). M <= 4.
+// Push: u0=M, u1=K, u2=N, u4=KSPLIT, u5=w_u32_off, u6=x_float_off, u7=part_out_float_off
+// Grid: gx = ceil(N/256), gy = KSPLIT. Workgroup = 64 threads.
+
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint quad = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint ks = gl_WorkGroupID.y;
+    uint M = p.u0, K = p.u1, N = p.u2, KSPLIT = max(1u, p.u4);
+    uint quad_count = N / 4u;
+    if (quad >= quad_count) return;
+    uint w_row_u32 = N / 2u;
+    uint k_per_split = (K + KSPLIT - 1u) / KSPLIT;
+    uint k_start = ks * k_per_split;
+    uint k_end = min(K, k_start + k_per_split);
+    uint x_base = p.u6;
+
+    float acc[4][4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m)
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc[m][c] = 0.0f;
+
+    uint wbase = p.u5 + k_start * w_row_u32 + quad * 2u;
+    for (uint k = k_start; k < k_end; k += 8u) {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            if (k + u < k_end) {
+                uint wa = b0.data[wbase + u * w_row_u32];
+                uint wb = b0.data[wbase + u * w_row_u32 + 1u];
+                vec2 w01 = unpackHalf2x16(wa);
+                vec2 w23 = unpackHalf2x16(wb);
+                float wv[4] = {w01.x, w01.y, w23.x, w23.y};
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (uint(m) < M) {
+                        float xv = uintBitsToFloat(b1.data[x_base + uint(m) * K + k + u]);
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) acc[m][c] += xv * wv[c];
+                    }
+                }
+            }
+        }
+        wbase += 8u * w_row_u32;
+    }
+
+    uint col0 = quad * 4u;
+    for (uint m = 0u; m < M && m < 4u; ++m) {
+        uint o = p.u7 + (ks * M + m) * N + col0;
+        b2.data[o] = floatBitsToUint(acc[m][0]);
+        b2.data[o + 1u] = floatBitsToUint(acc[m][1]);
+        b2.data[o + 2u] = floatBitsToUint(acc[m][2]);
+        b2.data[o + 3u] = floatBitsToUint(acc[m][3]);
+    }
+}

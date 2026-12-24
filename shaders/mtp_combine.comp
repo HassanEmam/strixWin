@@ -1,0 +1,26 @@
+#version 460
+#include "common.glsl"
+
+// MTP input combine: streams[m, h, d] = half(h_out[m, h, d]) + half(emb_out[m, d]) (fp32 result).
+// Push: u0 = M, u1 = D (2048), u2 = H (4)
+DECL_RW_BUF(0, b0); // h_out [M][H*D]
+DECL_RW_BUF(1, b1); // emb_out [M][D]
+DECL_RW_BUF(2, b2); // streams out [M][H*D]
+
+layout(local_size_x = 256) in;
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint D = p.u1, H = p.u2;
+    if (m >= p.u0) return;
+    for (uint d = tid; d < D; d += 256u) {
+        uint ev = f32_to_h16_bits(uintBitsToFloat(b1.data[m * D + d]));
+        float e = half_bits_f(ev);
+        for (uint h = 0u; h < H; ++h) {
+            uint hv = f32_to_h16_bits(uintBitsToFloat(b0.data[(m * H + h) * D + d]));
+            float hf = half_bits_f(hv);
+            b2.data[(m * H + h) * D + d] = floatBitsToUint(hf + e);
+        }
+    }
+}

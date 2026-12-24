@@ -1,0 +1,86 @@
+#version 460
+#include "common.glsl"
+
+// GDN recurrent delta rule over a chunk of tokens. State layout per v-head: S[k][v] (128 x 128 floats).
+// Each workgroup handles one v-head (32 workgroups), 128 threads (one per v column).
+// Push: u0 = seq (tokens in chunk), u1 = num_k_heads (16), u2 = num_v_heads (32), u3 = k_head_dim (128),
+//       u4 = v_head_dim (128), u5 = qkv_off, u6 = beta_off, u7 = expg_off, u8 = state_off,
+//       u9 = out_off, u10 = qkv_row_stride (8192)
+DECL_RW_BUF(0, b0); // mixed_qkv after conv (float, row-major seq x 8192)
+DECL_RW_BUF(1, b1); // beta (float, seq x num_v_heads)
+DECL_RW_BUF(2, b2); // exp(g) (float, seq x num_v_heads)
+DECL_RW_BUF(3, b3); // recurrent state (float, [num_v_heads][128][128])
+DECL_RW_BUF(4, b4); // core_attn_out (float, [seq][num_v_heads][128])
+DECL_RW_BUF(5, b_hist); // optional per-row recurrent state snapshots
+
+layout(local_size_x = 128) in;
+shared float sh_k[128];
+shared float sh_q[128];
+shared float sh_red_q[128];
+shared float sh_red_k[128];
+
+void main() {
+    uint v = gl_LocalInvocationID.x;      // v index 0..127
+    uint head = gl_WorkGroupID.x;         // v-head index 0..31
+    uint nk = p.u1, nv = p.u2, dk = p.u3, dv = p.u4;
+    uint group = nv / nk;
+    uint kh = head / group;
+
+    uint sbase = p.u8 + head * dk * dv;
+    uint seq = p.u0;
+    uint qkv_off = p.u5, beta_off = p.u6, expg_off = p.u7, out_off = p.u9;
+    uint qkv_stride = p.u10;
+
+    for (uint t = 0; t < seq; ++t) {
+        uint row_base = qkv_off + t * qkv_stride;
+        float qv = uintBitsToFloat(b0.data[row_base + kh * dk + v]);
+        float kv = uintBitsToFloat(b0.data[row_base + (nk + kh) * dk + v]);
+        sh_q[v] = qv;
+        sh_k[v] = kv;
+        sh_red_q[v] = qv * qv;
+        sh_red_k[v] = kv * kv;
+        barrier();
+        for (uint off = 64u; off > 0u; off >>= 1u) {
+            if (v < off) {
+                sh_red_q[v] += sh_red_q[v + off];
+                sh_red_k[v] += sh_red_k[v + off];
+            }
+            barrier();
+        }
+        float iq = inversesqrt(sh_red_q[0] + 1e-6f);
+        float ik = inversesqrt(sh_red_k[0] + 1e-6f);
+        float qn = qv * iq;
+        float kn = kv * ik;
+        barrier();
+
+        float beta = uintBitsToFloat(b1.data[beta_off + t * nv + head]);
+        float eg = uintBitsToFloat(b2.data[expg_off + t * nv + head]);
+        float vv = uintBitsToFloat(b0.data[row_base + (2u * nk * dk) + head * dv + v]);
+
+        sh_k[v] = kn;
+        sh_q[v] = qn;
+        barrier();
+
+        float kv_mem = 0.0f;
+        for (uint k = 0; k < dk; ++k) {
+            kv_mem += uintBitsToFloat(b3.data[sbase + k * dv + v]) * sh_k[k];
+        }
+        float v_new = vv - kv_mem * eg;
+
+        float out_v = 0.0f;
+        for (uint k = 0; k < dk; ++k) {
+            uint sidx = sbase + k * dv + v;
+            float s_old = uintBitsToFloat(b3.data[sidx]);
+            float s_new = s_old * eg + beta * sh_k[k] * v_new;
+            b3.data[sidx] = floatBitsToUint(s_new);
+            if (p.u11 != 0u) {
+                uint hb = t * (nv * dk * dv) + head * dk * dv + k * dv + v;
+                b_hist.data[hb] = floatBitsToUint(s_new);
+            }
+            out_v += s_new * sh_q[k];
+        }
+        float scale = inversesqrt(float(dk));
+        b4.data[out_off + t * (nv * dv) + head * dv + v] = floatBitsToUint(out_v * scale);
+        barrier();
+    }
+}

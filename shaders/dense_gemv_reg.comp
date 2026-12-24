@@ -1,0 +1,48 @@
+#version 460
+#include "common.glsl"
+
+// K-split FP32 dense partial GEMV (transposed weight [K][N] coalesced by col across threads).
+// Grid: gx = ceil(N/64), gy = KSPLIT. Workgroup 64 threads. Partials [ks][M][N].
+DECL_RW_BUF(0, b0); // x float
+DECL_RW_BUF(1, b1); // w float [K][N]
+DECL_RW_BUF(2, b2); // partials float
+
+layout(local_size_x = 64) in;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u + tid;
+    uint ks = gl_WorkGroupID.y;
+    uint KSPLIT = p.u5;
+    uint K = p.u1, N = p.u2, M = p.u0;
+    if (col >= N) return;
+
+    uint k_per_split = (K + KSPLIT - 1u) / KSPLIT;
+    uint k_start = ks * k_per_split;
+    uint k_end = min(K, k_start + k_per_split);
+    uint x_stride = p.u6 != 0u ? p.u6 : K;
+
+    float acc[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) acc[m] = 0.0f;
+
+    for (uint k = k_start; k < k_end; k += 16u) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            uint kk = k + uint(u);
+            if (kk < k_end) {
+                float wv = uintBitsToFloat(b1.data[p.u4 + kk * N + col]);
+                #pragma unroll
+                for (int m = 0; m < 16; ++m) {
+                    if (m < int(M)) {
+                        float xv = uintBitsToFloat(b0.data[p.u3 + uint(m) * x_stride + kk]);
+                        acc[m] += xv * wv;
+                    }
+                }
+            }
+        }
+    }
+    for (uint m = 0; m < M && m < 16u; ++m) {
+        b2.data[p.u7 + (ks * M + m) * N + col] = floatBitsToUint(acc[m]);
+    }
+}

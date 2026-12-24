@@ -1,0 +1,130 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// LDS-staged K-split EXL3 non-expert GEMV (W_code trellis, before output Hadamard/svh).
+// Workgroup = 64 threads covering 64 consecutive N columns (4 adjacent 16x16 trellis tiles).
+// Push: u0=M (<=8 per dispatch), u1=K, u2=N, u3=bits (fallback if u9 not table? no, u3=bits unused per-matrix single),
+//       u4=KSPLIT, u5=tr_u32_off, u6=x_float_off, u7=part_float_off, u8=out_stride(unused), u9=nt_count, u10=x_row_stride,
+//       u11=cb (1 = mcg ALU)
+// Grid: gx = ceil(N/64), gy = KSPLIT. Workgroup = 64 threads.
+
+DECL_RW_BUF(0, b0); // trellis uint32
+DECL_RW_BUF(1, b1); // xh float [M][x_row_stride]
+DECL_RW_BUF(2, b2); // partials float [ks][M][N]
+DECL_RW_BUF(3, b_lut);
+
+layout(local_size_x = 64) in;
+shared uint sh_w[256];
+shared float sh_x[8][16];
+shared float sh_x1[16];
+
+float mcg_fast(uint w) {
+    uint y = ((w * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+    f16vec2 hv = f16vec2(unpackHalf2x16(y));
+    float16_t s = hv.x + hv.y;
+    return float(s);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u + tid;
+    uint ks = gl_WorkGroupID.y;
+    uint M = min(p.u0, 8u);
+    uint K = p.u1, N = p.u2;
+    uint bits = p.u3;
+    uint W = 8u * bits;
+    uint KSPLIT = max(1u, p.u4);
+    uint cb = p.u11;
+    uint x_stride = p.u10 != 0u ? p.u10 : K;
+    uint x_off = p.u6;
+    uint nt_count = p.u9 != 0u ? p.u9 : (N / 16u);
+    uint wg_nt0 = gl_WorkGroupID.x * 4u;
+    uint my_nt_off = (tid >> 4u) * W;
+    uint c = tid & 15u;
+    uint ch2 = c >> 1u;
+    uint base_e = 64u * (ch2 & 3u) + 32u * (c & 1u) + ((ch2 >= 4u) ? 4u : 0u);
+    uint b_add = 256u * bits + bits - 16u;
+    uint load_words = 4u * W;
+
+    uint kt_count = K / 16u;
+    uint kt_per_split = (kt_count + KSPLIT - 1u) / KSPLIT;
+    uint kt_start = ks * kt_per_split;
+    uint kt_end = min(kt_count, kt_start + kt_per_split);
+
+    uint pk[16];
+    #pragma unroll
+    for (uint rr = 0u; rr < 16u; ++rr) {
+        uint e = base_e + 8u * ((rr & 7u) >> 1u) + ((rr >= 8u) ? 2u : 0u) + (rr & 1u);
+        uint b0w = e * bits + b_add;
+        uint i0 = b0w >> 5u;
+        uint i1 = (b0w + 15u) >> 5u;
+        if (i0 >= W) i0 -= W;
+        if (i1 >= W) i1 -= W;
+        uint s0 = 31u - ((b0w + 15u) & 31u);
+        pk[rr] = i0 | (i1 << 7u) | (s0 << 14u);
+    }
+
+    if (M == 1u) {
+        float acc = 0.0f;
+        for (uint kt = kt_start; kt < kt_end; ++kt) {
+            uint tile_base = p.u5 + (kt * nt_count + wg_nt0) * W;
+            for (uint i = tid; i < load_words; i += 64u) sh_w[i] = b0.data[tile_base + i];
+            if (tid < 16u) sh_x1[tid] = uintBitsToFloat(b1.data[x_off + kt * 16u + tid]);
+            barrier();
+            #pragma unroll
+            for (uint rr = 0u; rr < 16u; ++rr) {
+                uint pkr = pk[rr];
+                uint i0 = pkr & 127u;
+                uint i1 = (pkr >> 7u) & 127u;
+                uint s0 = pkr >> 14u;
+                uint wa = sh_w[my_nt_off + i0];
+                uint wb = sh_w[my_nt_off + i1];
+                uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+                uint code = w & 0xffffu;
+                float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+                acc += sh_x1[rr] * wv;
+            }
+            barrier();
+        }
+        if (col < N) b2.data[p.u7 + ks * N + col] = floatBitsToUint(acc);
+        return;
+    }
+
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    for (uint kt = kt_start; kt < kt_end; ++kt) {
+        uint tile_base = p.u5 + (kt * nt_count + wg_nt0) * W;
+        for (uint i = tid; i < load_words; i += 64u) sh_w[i] = b0.data[tile_base + i];
+        for (uint idx = tid; idx < M * 16u; idx += 64u) {
+            uint m = idx >> 4u;
+            sh_x[m][idx & 15u] = uintBitsToFloat(b1.data[x_off + m * x_stride + kt * 16u + (idx & 15u)]);
+        }
+        barrier();
+
+        #pragma unroll
+        for (uint rr = 0u; rr < 16u; ++rr) {
+            uint pkr = pk[rr];
+            uint i0 = pkr & 127u;
+            uint i1 = (pkr >> 7u) & 127u;
+            uint s0 = pkr >> 14u;
+            uint wa = sh_w[my_nt_off + i0];
+            uint wb = sh_w[my_nt_off + i1];
+            uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+            uint code = w & 0xffffu;
+            float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (uint(m) < M) acc[m] += sh_x[m][rr] * wv;
+            }
+        }
+        barrier();
+    }
+
+    if (col < N) {
+        for (uint m = 0u; m < M; ++m)
+            b2.data[p.u7 + (ks * M + m) * N + col] = floatBitsToUint(acc[m]);
+    }
+}

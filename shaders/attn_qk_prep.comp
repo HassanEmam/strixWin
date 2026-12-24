@@ -1,0 +1,89 @@
+#version 460
+#include "common.glsl"
+
+// Q/K RMSNorm (1+w) + partial NEOX RoPE on first 64 dims + interleaved gate extraction + KV cache store.
+// Slots: 0..num_q_heads-1 = q heads; num_q_heads .. num_q_heads+num_kv_heads-1 = kv heads (K and V).
+// Push: u0 = num_q_heads, u1 = num_kv_heads, u2 = head_dim, u3 = M (chunk rows), u4 = past_len,
+//       u5 = qg_off, u6 = k_in_off, u7 = v_in_off, u8 = q_norm_w_off, u9 = k_norm_w_off,
+//       u10 = q_out_off, u11 = gate_out_off, u12 = k_cache_off, u13 = v_cache_off,
+//       u14 = eps bits, u15 = rope_theta float bits
+DECL_RW_BUF(0, b0); // qg input [M][2*nq*hd]
+DECL_RW_BUF(1, b1); // k input [M][nk*hd]
+DECL_RW_BUF(2, b2); // v input [M][nk*hd]
+DECL_RW_BUF(3, b3); // q_norm weight
+DECL_RW_BUF(4, b4); // k_norm weight
+DECL_RW_BUF(5, b5); // q_out [M][nq][hd]
+DECL_RW_BUF(6, b6); // gate_out (sigmoid pre-applied) [M][nq][hd]
+DECL_RW_BUF(7, b7); // k_cache [total_ctx][nk][hd]
+DECL_RW_BUF(8, b8); // v_cache [total_ctx][nk][hd]
+
+layout(local_size_x = 256) in;
+shared float sh_val[256];
+shared float sh_red[256];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint m = gl_WorkGroupID.x;
+    uint nq = p.u0, nk = p.u1, hd = p.u2;
+    bool valid = (m < p.u3 && d < hd);
+    uint pos = p.u4 + m;
+    float eps = uintBitsToFloat(p.u14);
+    float theta = uintBitsToFloat(p.u15);
+
+    if (!valid) {
+        sh_val[d] = 0.0f;
+        sh_red[d] = 0.0f;
+    } else if (slot < nq) {
+        uint qg_stride = 2u * nq * hd;
+        uint base = p.u5 + m * qg_stride + slot * 2u * hd;
+        float qv = uintBitsToFloat(b0.data[base + d]);
+        float gv = uintBitsToFloat(b0.data[base + hd + d]);
+        sh_val[d] = qv;
+        sh_red[d] = qv * qv;
+        b6.data[p.u11 + m * nq * hd + slot * hd + d] = floatBitsToUint(sigmoid_f(gv));
+    } else {
+        uint h = slot - nq;
+        uint kv_stride = nk * hd;
+        float kv = uintBitsToFloat(b1.data[p.u6 + m * kv_stride + h * hd + d]);
+        float vv = uintBitsToFloat(b2.data[p.u7 + m * kv_stride + h * hd + d]);
+        sh_val[d] = kv;
+        sh_red[d] = kv * kv;
+        b8.data[p.u13 + (pos * nk + h) * hd + d] = floatBitsToUint(vv);
+    }
+    barrier();
+
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (d < off) sh_red[d] += sh_red[d + off];
+        barrier();
+    }
+    float inv = inversesqrt(sh_red[0] / float(hd) + eps);
+    barrier();
+
+    if (valid) {
+        float w = (slot < nq) ? uintBitsToFloat(b3.data[p.u8 + d]) : uintBitsToFloat(b4.data[p.u9 + d]);
+        sh_val[d] = sh_val[d] * inv * (w + 1.0f);
+    }
+    barrier();
+
+    if (valid) {
+        float out_v;
+        if (d < 64u) {
+            uint i = (d < 32u) ? d : (d - 32u);
+            float v1 = sh_val[i];
+            float v2 = sh_val[i + 32u];
+            float freq = exp(log(theta) * (-2.0f * float(i) / 64.0f));
+            float ang = freq * float(pos);
+            float sn = sin(ang), cs = cos(ang);
+            out_v = (d < 32u) ? (v1 * cs - v2 * sn) : (v2 * cs + v1 * sn);
+        } else {
+            out_v = sh_val[d];
+        }
+        if (slot < nq) {
+            b5.data[p.u10 + m * nq * hd + slot * hd + d] = floatBitsToUint(out_v);
+        } else {
+            uint h = slot - nq;
+            b7.data[p.u12 + (pos * nk + h) * hd + d] = floatBitsToUint(out_v);
+        }
+    }
+}

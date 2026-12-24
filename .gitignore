@@ -1,0 +1,10 @@
+/build/
+/out/
+/pack_cache/
+*.pack
+*.log
+*.user
+__pycache__/
+*.pyc
+.cache/
+*.tmp

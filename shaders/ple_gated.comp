@@ -1,0 +1,45 @@
+#version 460
+#include "common.glsl"
+
+// PLE gate: per-stream dot(query[h], key[h]) -> signed_sqrt -> sigmoid * value broadcast over streams.
+// Push: u0 = M, u1 = H (4), u2 = D (2048), u3 = query_off, u4 = key_off, u5 = value_off, u6 = out_off
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 128) in;
+shared float sh[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint h = gl_WorkGroupID.y;
+    uint D = p.u2;
+    if (m >= p.u0 || h >= p.u1) return;
+
+    float partial = 0.0f;
+    uint qb = p.u3 + (m * p.u1 + h) * D;
+    uint kb = p.u4 + (m * p.u1 + h) * D;
+    for (uint d = tid; d < D; d += 128u)
+        partial += uintBitsToFloat(b0.data[qb + d]) * uintBitsToFloat(b1.data[kb + d]);
+
+    sh[tid] = partial;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        barrier();
+    }
+    float gate_val = sh[0];
+    barrier();
+
+    float scaled = gate_val / sqrt(float(D));
+    float sg_sqrt = sign(scaled) * sqrt(max(abs(scaled), 1e-6f));
+    float g = sigmoid_f(sg_sqrt);
+    uint out_b = p.u6 + (m * p.u1 + h) * D;
+    uint v_b = p.u5 + m * D;
+    for (uint d = tid; d < D; d += 128u) {
+        float vv = uintBitsToFloat(b2.data[v_b + d]);
+        b3.data[out_b + d] = floatBitsToUint(g * vv);
+    }
+}
