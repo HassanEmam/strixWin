@@ -74,6 +74,8 @@ struct HCRef {
     DenseRef up_dense;
     bool is_exl3 = true;
     uint32_t has_combine = 1;
+    uint32_t fn_q8_uv_off = 0, fn_scale_off = 0, up_q8_uv_off = 0, up_scale_off = 0;
+    bool q8_ready = false;
 };
 
 struct MoELayerTables {
@@ -193,6 +195,7 @@ private:
 
     void build_or_load_weights(const std::string& pack_cache_dir);
     void allocate_runtime_buffers();
+    void build_hc_q8_weights();
 
     void exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
                      GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M);
@@ -286,6 +289,7 @@ private:
     // Workspaces (sized for chunk_size_)
     std::shared_ptr<GpuBuffer> streams_buf_, gr_normed_buf_, gr_mixed_buf_, gr_post_buf_;
     std::shared_ptr<GpuBuffer> dm_buf_, t_buf_, wpre_buf_;
+    std::shared_ptr<GpuBuffer> hc_fn_q8_buf_, hc_fn_scale_buf_, hc_up_q8_buf_, hc_up_scale_buf_;
     std::shared_ptr<GpuBuffer> xh_scratch_, zh_scratch_;
     std::shared_ptr<GpuBuffer> part_scratch_buf_, moe_part_buf_;
     std::shared_ptr<GpuBuffer> tok_ids_buf_;

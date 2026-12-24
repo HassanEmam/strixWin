@@ -107,3 +107,32 @@ The repositories and articles below were studied for design choices, pitfalls, a
 13. **Benchmark integrity on this machine**: background processes (`chrome`, Tern `omp` daemons, desktop UI) and `HP Optimized (Modern Standby)` power
     management cause large intermittent swings (5–28 tok/s under contention, 24.0 tok/s steady on quiet intervals). Always run benchmarks with
     `tools/bench_wrap.ps1` to report concurrent background CPU load, and check `Get-Process strixwin` before/after so only one model instance is resident.
+
+14. **Sibling `exllamav3-amd` techniques ported (2026-12-24)** (read-only inspection of `serve_model.py`, `README.strix-halo.md`,
+    `exllamav3_ext/gdn.cu`, `hc_mix.cu` — sibling repo left untouched and its `.pyd` never loaded):
+    - **Per-row int8 HC mix (`gr_mix_q8`)**: sibling measured ~22% of decode weight bytes in HC mixers and +4 tok/s on Qwen3.8.
+      strixWin did NOT copy sibling's `w_h` folding or `inv_h` rescale; it quantizes `W_eff` down rows (256×8192) and raw `inject` rows
+      (4×8192) for `gr_fn_q8` and `W_eff` up rows (8192×256) for `gr_up_q8_gate` (symmetric `absmax/127`, scale once per dot). Preserves
+      strixWin's `silu(dm/4)`, `2*sigmoid(dot/H)` post, and half-rounded `gr_tail` output. Only 3 dispatches (`gr_norm` + 2 kernels)
+      instead of 5. Enabled for `M <= 4` only — above `M=4` `gy = M` would re-read q8 weights per row (worse than FP16 `W_eff` GEMV).
+      Measured `-31.4%` (`M=1`) and `-31.8%` (`M=3`) on batched GPU timings. Fixed-prompt logits cosine vs old paths = **0.9973**, top-1
+      and top-5 unchanged.
+    - **Register-resident GDN state (`gdn.cu`)**: 512 threads per v-head (`v = tid & 127`, `bt = tid >> 7`, 32 rows each), named scalar
+      `st0..st31` (never an array — glslc ignores `#pragma unroll`). Global `S` read once before token loop and written once after.
+      Gotcha: `sh_rq[512]`/`sh_rk[512]` holds **4 identical copies** of the 128-vector sum, so `sh_rq[0]` must be scaled by `0.25f` before
+      `inversesqrt(... + 1e-6f)` (missing this halved `iq`/`ik` and caused relL2 ~0.5 in unit test). After fix: `relL2 ~2.3e-7` vs
+      `gdn_recur` for `M=1..64` with/without hist; GPU time `-46.2%` at `M=1` and `-75.3%` at `M=4` (state traffic eliminated across chunk).
+    - **Process priority**: sibling `serve_model.py` calls `SetPriorityClass(GetCurrentProcess(), 0x8000)` (`ABOVE_NORMAL_PRIORITY_CLASS`)
+      noting ~12% MTP decode loss at normal priority. Adopted in `Model::load` (`STRIXWIN_PRIORITY_NORMAL=1` opt-out).
+15. **Sibling `EXL3_MTP_DRAFT_VOCAB=65536` did NOT transfer to Cyber-Frost**: tested default `draft_v_cols_ = 65536` with new kernels;
+    Cyber-Frost's frequent draft tokens extend above row 65536 (special/control tail from `draft_tail_start_` was still included), and
+    D=2 draft acceptance fell (~0.59 vs ~0.64 avg on the 6 prompts), offsetting the smaller draft-head GEMV. Default kept at `98304`
+    (`STRIXWIN_DRAFT_VOCAB=65536` available as opt-in). Sibling `serve_model.py` also defaults `num_draft_tokens=3, dynamic_draft=True`;
+    strixWin `D=2` remains better than `D=3` on Cyber-Frost.
+16. **Sibling measured nulls intentionally NOT ported**: `gr_mix_rows` (sibling default off, 42.0 vs 44.0 tok/s), CPU expert offload,
+    CUDA/HIP block graphs, 2.05 bpw pack (PPL loss).
+17. **GPU-side clock/contention drift during sustained runs**: `STRIXWIN_MTP_PROF` buckets showed identical MTP draft GPU work rising from
+    ~6.5 ms to ~12.8 ms late in a ~100 s run while host `rest_ms` stayed ~1 ms (and throughput recovered to 36 tok/s in other processes).
+    Host RAM for Windows is ~31.8 GB (GPU carveout ~103 GB); 67 GB `MappedFile` pack reads cause working-set trims and 60–110 s load times.
+    For trustworthy A/Bs, prefer (a) batched kernel microbenchmarks with interleaved A/B reps (`bench_ported_kernels`), (b) cooled runs
+    checked with `bench_wrap.ps1` `avg_bg_cores`, and discard runs where Chrome/Taskmgr/AMDRSServ consume >1 core of background CPU/GPU.

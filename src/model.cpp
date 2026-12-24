@@ -15,6 +15,10 @@
 #include "half.hpp"
 #include "json.hpp"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace strixwin {
 
 namespace {
@@ -111,12 +115,20 @@ void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
     chunk_size_ = chunk_size;
     cfg = ModelConfig::from_dir(model_dir);
 
+#ifdef _WIN32
+    // Sibling serve_model.py default: ABOVE_NORMAL avoids ~12% MTP decode loss to host scheduler contention.
+    if (!std::getenv("STRIXWIN_PRIORITY_NORMAL")) {
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+#endif
+
     ctx_.init(std::getenv("STRIXWIN_VALIDATION") != nullptr, device_index);
     ctx_.gpu_timestamps_enabled = true;
     ctx_.skip_redundant_binds = true;
     tok_ = std::make_unique<Tokenizer>(tokenizer_dir);
     build_or_load_weights(pack_cache_dir);
     allocate_runtime_buffers();
+    build_hc_q8_weights();
     reset_state();
 }
 
@@ -950,6 +962,99 @@ void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in
                          {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
 }
 
+void Model::build_hc_q8_weights() {
+    static const bool disabled = std::getenv("STRIXWIN_OLD_HC_MIX") != nullptr;
+    if (disabled) return;
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<HCRef*> sites;
+    for (auto& b : blocks_) {
+        if (b.attn_hc.is_exl3 && b.attn_hc.has_combine != 0u) sites.push_back(&b.attn_hc);
+        if (b.mlp_hc.is_exl3 && b.mlp_hc.has_combine != 0u) sites.push_back(&b.mlp_hc);
+    }
+    for (HCRef* hm : {&final_mixer_, &mtp_mixer_}) {
+        if (hm->is_exl3 && hm->has_combine != 0u) sites.push_back(hm);
+    }
+    if (sites.empty()) return;
+
+    const uint32_t H = uint32_t(cfg.hc_mult), D = uint32_t(cfg.hidden_size);
+    const uint32_t rank = uint32_t(cfg.hc_rank);
+    uint32_t cur_fn_uv = 0, cur_fn_sc = 0, cur_up_uv = 0, cur_up_sc = 0;
+    for (HCRef* hc : sites) {
+        if (hc->down_exl3.K != H * D || hc->down_exl3.N != rank ||
+            hc->up_exl3.K != rank || hc->up_exl3.N != H * D) return;
+        hc->fn_q8_uv_off = cur_fn_uv;
+        hc->fn_scale_off = cur_fn_sc;
+        hc->up_q8_uv_off = cur_up_uv;
+        hc->up_scale_off = cur_up_sc;
+        cur_fn_uv += (rank + H) * ((H * D) / 16u);
+        cur_fn_sc += rank + H;
+        cur_up_uv += (H * D) * (rank / 16u);
+        cur_up_sc += H * D;
+    }
+
+    std::vector<uint8_t> fn_bytes(size_t(cur_fn_uv) * 16u, 0);
+    std::vector<uint8_t> up_bytes(size_t(cur_up_uv) * 16u, 0);
+    std::vector<float> fn_sc(cur_fn_sc, 1.0f), up_sc(cur_up_sc, 1.0f);
+
+    auto quant_row = [](const float* src, uint32_t k, uint8_t* dst) -> float {
+        float amax = 1e-12f;
+        for (uint32_t i = 0; i < k; ++i) amax = std::max(amax, std::abs(src[i]));
+        float scale = amax / 127.0f;
+        for (uint32_t i = 0; i < k; ++i) {
+            int q = int(std::lrint(src[i] / scale));
+            q = std::max(-127, std::min(127, q));
+            dst[i] = uint8_t(int8_t(q));
+        }
+        return scale;
+    };
+
+    std::vector<uint16_t> wdown(size_t(H) * D * rank);
+    std::vector<uint16_t> wup(size_t(H) * D * rank);
+    std::vector<float> inj(size_t(H) * H * D);
+    std::vector<float> row(H * D);
+
+    for (HCRef* hc : sites) {
+        const uint64_t dn_off = uint64_t(hc->down_exl3.weff_u32_off) * 4ull;
+        const uint64_t up_off = uint64_t(hc->up_exl3.weff_u32_off) * 4ull;
+        ctx_.download(*weff_w_buf_[hc->down_exl3.weff_buf], wdown.data(), wdown.size() * 2ull, dn_off);
+        ctx_.download(*weff_w_buf_[hc->up_exl3.weff_buf], wup.data(), wup.size() * 2ull, up_off);
+        ctx_.download(*vec_buf_, inj.data(), inj.size() * 4ull, uint64_t(hc->inject_off) * 4ull);
+
+        for (uint32_t r = 0; r < rank + H; ++r) {
+            if (r < rank) {
+                const uint16_t* src16 = wdown.data() + size_t(r) * H * D;
+                for (uint32_t k = 0; k < H * D; ++k) row[k] = half_to_float(src16[k]);
+            } else {
+                const float* srcf = inj.data() + size_t(r - rank) * H * D;
+                for (uint32_t k = 0; k < H * D; ++k) row[k] = srcf[k];
+            }
+            uint8_t* dst = fn_bytes.data() + (size_t(hc->fn_q8_uv_off) * 16u) + size_t(r) * H * D;
+            fn_sc[hc->fn_scale_off + r] = quant_row(row.data(), H * D, dst);
+        }
+        for (uint32_t col = 0; col < H * D; ++col) {
+            const uint16_t* src16 = wup.data() + size_t(col) * rank;
+            for (uint32_t k = 0; k < rank; ++k) row[k] = half_to_float(src16[k]);
+            uint8_t* dst = up_bytes.data() + (size_t(hc->up_q8_uv_off) * 16u) + size_t(col) * rank;
+            up_sc[hc->up_scale_off + col] = quant_row(row.data(), rank, dst);
+        }
+        hc->q8_ready = true;
+    }
+
+    hc_fn_q8_buf_ = ctx_.create_buffer(fn_bytes.size());
+    hc_fn_scale_buf_ = ctx_.create_buffer(fn_sc.size() * 4ull);
+    hc_up_q8_buf_ = ctx_.create_buffer(up_bytes.size());
+    hc_up_scale_buf_ = ctx_.create_buffer(up_sc.size() * 4ull);
+    ctx_.upload(*hc_fn_q8_buf_, fn_bytes.data(), fn_bytes.size());
+    ctx_.upload(*hc_fn_scale_buf_, fn_sc.data(), fn_sc.size() * 4ull);
+    ctx_.upload(*hc_up_q8_buf_, up_bytes.data(), up_bytes.size());
+    ctx_.upload(*hc_up_scale_buf_, up_sc.data(), up_sc.size() * 4ull);
+
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "[strixwin] Built per-row int8 HC mix weights for " << sites.size() << " sites in "
+              << sec << " s\n" << std::flush;
+}
+
 void Model::hc_mix(const HCRef& hc, uint32_t M) {
     prof_section(hc.is_exl3 ? "hc_mix_exl3" : "hc_mix_dense", [&]() {
     const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
@@ -958,6 +1063,23 @@ void Model::hc_mix(const HCRef& hc, uint32_t M) {
     gn.u[6] = H * D; gn.u[7] = H * D; gn.u[8] = 1; gn.u[9] = f_to_u(cfg.rms_norm_eps);
     ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
                          {{streams_buf_.get(), 0}, {vec_buf_.get(), 0}, {gr_normed_buf_.get(), 0}});
+
+    static const bool old_hc_mix = std::getenv("STRIXWIN_OLD_HC_MIX") != nullptr;
+    if (hc.q8_ready && !old_hc_mix && M <= 4u) {
+        P16 fn{};
+        fn.u[0] = H * D; fn.u[1] = uint32_t(cfg.hc_rank); fn.u[2] = H;
+        fn.u[3] = hc.fn_q8_uv_off; fn.u[4] = hc.fn_scale_off;
+        ctx_.record_dispatch("gr_fn_q8", fn.u, sizeof(fn.u), (uint32_t(cfg.hc_rank) + H + 3u) / 4u, M, 1,
+                             {{gr_normed_buf_.get(), 0}, {hc_fn_q8_buf_.get(), 0}, {hc_fn_scale_buf_.get(), 0},
+                              {dm_buf_.get(), 0}, {gr_post_buf_.get(), 0}});
+        P16 up{};
+        up.u[0] = D; up.u[1] = H; up.u[2] = uint32_t(cfg.hc_rank);
+        up.u[3] = hc.up_q8_uv_off; up.u[4] = hc.up_scale_off;
+        ctx_.record_dispatch("gr_up_q8_gate", up.u, sizeof(up.u), (D + 3u) / 4u, M, 1,
+                             {{dm_buf_.get(), 0}, {hc_up_q8_buf_.get(), 0}, {hc_up_scale_buf_.get(), 0},
+                              {gr_normed_buf_.get(), 0}, {gr_mixed_buf_.get(), 0}});
+        return;
+    }
 
     if (hc.is_exl3)
         exl3_linear(hc.down_exl3, gr_normed_buf_.get(), 0, H * D, dm_buf_.get(), 0, uint32_t(cfg.hc_rank), M);
@@ -1037,7 +1159,8 @@ void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
     uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
     uint64_t rec_boff = save_hist_states_ ? uint64_t(gdn_slot) * 16ull * rec_f * 4ull : 0ull;
     const GpuBuffer* rec_hist_b = (save_hist_states_ && gdn_hist_recur_slab_) ? gdn_hist_recur_slab_.get() : dummy_buf_.get();
-    ctx_.record_dispatch("gdn_recur", rr.u, sizeof(rr.u), nv, 1, 1,
+    static const bool old_gdn = std::getenv("STRIXWIN_OLD_GDN") != nullptr;
+    ctx_.record_dispatch(old_gdn ? "gdn_recur" : "gdn_recur_reg", rr.u, sizeof(rr.u), nv, 1, 1,
                          {{qkv_buf_.get(), 0}, {ba_out_buf_.get(), 0}, {ba_out_buf_.get(), 0},
                           {gdn_states_[gdn_slot].recur_state.get(), 0}, {gdn_core_buf_.get(), 0},
                           {rec_hist_b, rec_boff}});

@@ -79,13 +79,20 @@ Manifest tag: `strixwin-v3-weff-<layers>-<vocab>-<ple_chunk_rows>` (currently `s
        `q·k` gate with `sigmoid(sign(s)*sqrt(max(|s|,1e-6)))`, `norm_conv`, and dilated causal depthwise conv (taps `t-9, t-6, t-3, t`,
        state length 9) + SiLU added into streams.
    - `attn_hyper_connection` mix (`hc_mix`):
-     - `gr_norm` computes per-stream RMSNorm with `(w + 1)` weights.
-     - Down (`W_eff` GEMV to rank 256) -> `act_vec` (`silu(dm/4)`) -> Up (`W_eff` GEMV to 8192).
-     - `gr_tail` computes parallel `mixed` columns; `gr_post` computes vectorized `post[h] = 2*sigmoid(dot(normed_flat, inject[h])/4)`.
+     - `gr_norm` computes per-stream RMSNorm with `(w + 1)` weights into `gr_normed`.
+     - Default for `M <= 4` on the 82 EXL3 combine sites (per-row int8 HC port from sibling `gr_mix_q8`):
+       at load `build_hc_q8_weights` quantizes down `W_eff` rows (256×8192) plus raw `inject` rows (4×8192) and up `W_eff` rows
+       (8192×256) to symmetric per-row int8 (`scale = absmax/127`, scale applied once per result). `gr_fn_q8` computes `dm` (256) and
+       `post = 2*sigmoid(dm_inject/4)`; `gr_up_q8_gate` computes `silu(dm/4)` in LDS, dots `up` int8 rows, and writes half-rounded
+       `mean_h(sigmoid(g_h)*gr_normed[h,d])`. Weights are not folded with `w_h`; `w_h` stays inside `gr_norm` (`w + 1`).
+     - Fallback (`M > 4`, non-EXL3, or `STRIXWIN_OLD_HC_MIX=1`):
+       Down (`W_eff` GEMV to rank 256) -> `act_vec` (`silu(dm/4)`) -> Up (`W_eff` GEMV to 8192) -> `gr_tail_post` / `gr_tail`.
    - Sublayer attention:
      - **GDN** on 30 layers (`layer_types` linear attention): `in_proj_qkv` (`W_eff` GEMV) and `in_proj_z` (`W_eff` GEMV), `in_proj_a/b`
        (`dense_linear`), `gdn_ba` (`beta = sigmoid(b)`, `decay = exp(-softplus(a+dt)*exp(A_log))`), causal conv4 + SiLU (`gdn_conv`),
-       gated delta rule recurrent update (`gdn_recur`, state `S[k][v]` per v-head, group `h/2` for K heads), per-head norm and
+       gated delta rule recurrent update (`gdn_recur_reg` by default: 512 threads = 4 k-slices × 128 v-columns per v-head, 32 state rows
+       per thread held in named scalar registers across the chunk so global state is read once and written once; opt-out `STRIXWIN_OLD_GDN=1`
+       runs legacy `gdn_recur`, state `S[k][v]` per v-head, group `h/2` for K heads), per-head norm and
        sigmoid gate `z` (`gdn_norm_gate`), `out_proj` (`W_eff` GEMV).
      - **Full attention** on layers `3,7,...,39` (10 layers): `q_proj` (`[q|gate]` per head), `k_proj`, `v_proj`, `index_qk_proj`
        via `W_eff` GEMV; `attn_qk_prep` (Q/K `(1+w)` RMSNorm, NEOX RoPE first 64 dims with `rope_theta = 10^7`, KV cache write,

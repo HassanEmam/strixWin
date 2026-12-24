@@ -1,0 +1,78 @@
+#version 460
+#include "common.glsl"
+
+// Per-row int8 fused HC down + inject projection (exllamav3 gr_mix_q8 style).
+// b1 rows: [0..rank) = down W_eff rows (K = H*D int8), [rank..rank+H) = inject rows.
+// One workgroup per token row m (gy = M), 4 groups of 64 lanes, group wid handles row r = wg_x*4 + wid.
+// Push: u0 = K (mult of 1024), u1 = rank (256), u2 = H (4), u3 = site fn q8 uvec4 offset, u4 = site scale float offset.
+// Grid: gx = (rank + H + 3)/4, gy = M, gz = 1.
+
+layout(set = 0, binding = 0) readonly buffer X4_t { vec4 data[]; } b_x;
+layout(set = 0, binding = 1) readonly buffer Wq_t { uvec4 data[]; } b_wq;
+layout(set = 0, binding = 2) readonly buffer Sc_t { float data[]; } b_sc;
+DECL_RW_BUF(3, b_dm);
+DECL_RW_BUF(4, b_post);
+
+layout(local_size_x = 256) in;
+shared float sh_red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    uint m = gl_WorkGroupID.y;
+    uint K = p.u0, rank = p.u1, H = p.u2;
+    uint r = gl_WorkGroupID.x * 4u + wid;
+    uint kuv = K >> 4u;
+
+    uint wbase = p.u3 + r * kuv;
+    uint xbase = m * (K >> 2u);
+
+    float acc = 0.0f;
+    for (uint ku = lid; ku < kuv; ku += 64u) {
+        uvec4 w = b_wq.data[wbase + ku];
+        uint x4i = xbase + ku * 4u;
+        vec4 x0 = b_x.data[x4i];
+        vec4 x1 = b_x.data[x4i + 1u];
+        vec4 x2 = b_x.data[x4i + 2u];
+        vec4 x3 = b_x.data[x4i + 3u];
+
+        int q0 = int(w.x << 24) >> 24;
+        int q1 = int(w.x << 16) >> 24;
+        int q2 = int(w.x << 8) >> 24;
+        int q3 = int(w.x) >> 24;
+        acc += x0.x * float(q0) + x0.y * float(q1) + x0.z * float(q2) + x0.w * float(q3);
+        int q4 = int(w.y << 24) >> 24;
+        int q5 = int(w.y << 16) >> 24;
+        int q6 = int(w.y << 8) >> 24;
+        int q7 = int(w.y) >> 24;
+        acc += x1.x * float(q4) + x1.y * float(q5) + x1.z * float(q6) + x1.w * float(q7);
+        int q8 = int(w.z << 24) >> 24;
+        int q9 = int(w.z << 16) >> 24;
+        int q10 = int(w.z << 8) >> 24;
+        int q11 = int(w.z) >> 24;
+        acc += x2.x * float(q8) + x2.y * float(q9) + x2.z * float(q10) + x2.w * float(q11);
+        int q12 = int(w.w << 24) >> 24;
+        int q13 = int(w.w << 16) >> 24;
+        int q14 = int(w.w << 8) >> 24;
+        int q15 = int(w.w) >> 24;
+        acc += x3.x * float(q12) + x3.y * float(q13) + x3.z * float(q14) + x3.w * float(q15);
+    }
+
+    sh_red[tid] = acc;
+    barrier();
+    for (uint off = 32u; off > 0u; off >>= 1u) {
+        if (lid < off) sh_red[wid * 64u + lid] += sh_red[wid * 64u + lid + off];
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float val = sh_red[wid * 64u] * b_sc.data[p.u4 + r];
+        if (r < rank) {
+            b_dm.data[m * rank + r] = floatBitsToUint(val);
+        } else if (r - rank < H) {
+            uint h = r - rank;
+            b_post.data[m * H + h] = floatBitsToUint(2.0f * sigmoid_f(val / float(H)));
+        }
+    }
+}

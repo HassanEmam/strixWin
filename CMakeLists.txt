@@ -119,3 +119,9 @@ target_link_libraries(test_grouped PRIVATE strixwin_core)
 
 add_executable(test_decode_kernels tests/test_decode_kernels.cpp)
 target_link_libraries(test_decode_kernels PRIVATE strixwin_core)
+
+add_executable(test_ported_kernels tests/test_ported_kernels.cpp)
+target_link_libraries(test_ported_kernels PRIVATE strixwin_core)
+
+add_executable(bench_ported_kernels tests/bench_ported_kernels.cpp)
+target_link_libraries(bench_ported_kernels PRIVATE strixwin_core)

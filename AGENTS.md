@@ -35,6 +35,11 @@ Layout & pack cache:
   linears back to trellis GEMV. Grouped MoE tile prefill (`moe_group_gemm16`) is default on for `M >= 16` (`STRIXWIN_MOE_GROUPED=0` A/B off);
   it is bit-exact vs ungrouped MoE (`max_abs_diff = 0`). Do NOT re-enable per-load `(cond) ? load : 0` patterns inside GEMV staging loops
   or `coopmat` arrays — see `docs/research_notes.md` items 6-12 for measured driver traps.
+- Defaults ported from sibling `exllamav3-amd`: register-resident GDN (`gdn_recur_reg`, opt out `STRIXWIN_OLD_GDN=1`), per-row int8 HC mix
+  (`gr_fn_q8` + `gr_up_q8_gate` for `M <= 4` on the 82 EXL3 combine sites, opt out `STRIXWIN_OLD_HC_MIX=1` which also skips the ~5.4 s int8
+  weight build at load), and `ABOVE_NORMAL_PRIORITY_CLASS` (`STRIXWIN_PRIORITY_NORMAL=1` opt-out). Draft vocab stays `98304` (sibling `65536`
+  reduced Cyber-Frost draft acceptance). Do NOT use `float st[32]` arrays or unrolled array accumulators in GLSL — named scalars only.
+  Host CPU-visible RAM is ~31.8 GB (rest is GPU carveout); cold pack loads can take 60–110 s and working-set trims.
 - `--tokenizer_dir` defaults to `model_dir` if `tokenizer.json` exists there, else `.cyber-frost-stage` (HF snapshot of
   Cyber-Frost-EXL3 omits tokenizer files).
 
@@ -42,7 +47,8 @@ Verification gates after changes:
 1. `test_core.exe` (JSON, half roundtrip, EXL3 trellis/codebook/Hadamard, `W_eff` half2, tokenizer 17/17, chat 6/6).
 2. `test_gpu.exe` (codebooks cb 0/1/2 bit-exact, EXL3 GEMM/GEMV & MoE fast kernel vs CPU).
 3. `test_decode_kernels.exe` (`weff_gemv_b4` K=256..2048 vs CPU, `gr_tail_post` bit-exact vs `gr_tail`+`gr_post`).
-4. `test_grouped.exe` (grouped MoE prefill bit-exact vs ungrouped + prefill throughput at L=512/1024).
+4. `test_grouped.exe` (grouped MoE prefill bit-exact vs ungrouped + prefill throughput at L=512/1024) and `test_ported_kernels.exe`
+   (`gdn_recur_reg` vs `gdn_recur` at M=1..64 ± hist, int8 HC kernels vs CPU quantized-weight reference).
 5. `test_mtp.exe 96` via `tools/bench_wrap.ps1` (plain vs MTP greedy equivalence & throughput on 6 prompts + background CPU report; small-margin ties can flip by summation order).
 6. `tools/test_http.py <port>` against a running `strixwin.exe serve` instance (always stop server afterwards and verify no `strixwin.exe` process remains).
 7. Check System event log for no new IDs 41/1001 or 4101 after tests.
