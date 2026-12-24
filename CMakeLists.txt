@@ -128,3 +128,20 @@ target_link_libraries(bench_ported_kernels PRIVATE strixwin_core)
 
 add_executable(test_gemm_t64 tests/test_gemm_t64.cpp)
 target_link_libraries(test_gemm_t64 PRIVATE strixwin_core)
+
+
+
+add_executable(test_fast_decode tests/test_fast_decode.cpp)
+target_link_libraries(test_fast_decode PRIVATE strixwin_core)
+
+
+add_executable(test_pair_fusion tests/test_pair_fusion.cpp)
+target_link_libraries(test_pair_fusion PRIVATE strixwin_core)
+
+
+
+add_executable(ab_decode tests/ab_decode.cpp)
+target_link_libraries(ab_decode PRIVATE strixwin_core)
+
+add_executable(test_ple_stream tests/test_ple_stream.cpp)
+target_link_libraries(test_ple_stream PRIVATE strixwin_core)

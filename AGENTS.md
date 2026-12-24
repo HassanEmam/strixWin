@@ -24,8 +24,11 @@ Benchmarks & weights discipline:
   never read past buffer sizes or repeat only 3 small copies (cache artifacts give fake >500 GB/s numbers).
 - Benchmark only on a **quiet machine**: this is an APU with shared LPDDR5X bandwidth, so 16-thread CPU BLAS jobs starve
   the GPU and create 2-3x variance. Quote multi-prompt means, not one prompt.
-- Storage buffer binding ranges must stay `< 4 GiB` (`maxStorageBufferRange` = 4,294,967,295 B). Keep `W_eff` in its two
-  `<4GB` buffers and PLE in its 14 chunk buffers.
+- Storage buffer binding ranges must stay `< 4 GiB` (`maxStorageBufferRange` = 4,294,967,295 B). Keep `W_eff` in its two `<4GB` buffers.
+- **Never load PLE n-gram tables into VRAM by default**: PLE streams from SSD via `MappedFile` read-only mmap of `weights.pack` +
+  CPU gather into `ple_emb_buf_->mapped` (verified bit-exact vs GPU `ple_gather`). Only load PLE to VRAM when `STRIXWIN_PLE_VRAM=1`
+  is explicitly set for A/B. `weights.pack` keeps PLE on SSD for that mmap (pack tag `strixwin-v3-weff-...` unchanged — do NOT strip
+  PLE blobs from the existing pack file or mmap offsets in `manifest.json` break).
 - `Model` member lifetime: `VkContext ctx_` must be declared FIRST in `Model`'s private section so it is destroyed last.
 
 Layout & pack cache:
@@ -45,7 +48,30 @@ Layout & pack cache:
   (`gr_fn_q8` + `gr_up_q8_gate` for `M <= 4` on the 82 EXL3 combine sites, opt out `STRIXWIN_OLD_HC_MIX=1` which also skips the ~5.4 s int8
   weight build at load), and `ABOVE_NORMAL_PRIORITY_CLASS` (`STRIXWIN_PRIORITY_NORMAL=1` opt-out). Draft vocab stays `98304` (sibling `65536`
   reduced Cyber-Frost draft acceptance). Do NOT use `float st[32]` arrays or unrolled array accumulators in GLSL — named scalars only.
-  Host CPU-visible RAM is ~31.8 GB (rest is GPU carveout); cold pack loads can take 60–110 s and working-set trims.
+  Host CPU-visible RAM is ~31.8 GB (rest is GPU carveout); with SSD PLE streaming cached loads take **~25–34 s** and peak GPU
+  dedicated memory is **~25.5 GB** (vs ~67.7 GB and ~69 s with VRAM PLE).
+- Latest decode defaults (all bit-exact or within ~1 ULP of previous path, tested):
+  - Wave GEMVs (`exl3_gemv_wave`, `moe_expert_gemv_wave`) are now LDS-`xh`-staged (32-tile chunks, uniform workgroup barriers) with
+    specialized `exl3_gemv_wave_b3/b4/b6` and `moe_expert_gemv_wave_b3/b4/b6` used when bits/uniformity match (`MoELayerTables::*_bits_u`
+    is 0 for mixed per-expert bits -> generic runtime-bits kernel). Row-major tile order is kept — column-block-major CBM repack was
+    measured SLOWER (105–159 GB/s vs 178–226 GB/s `row_l`), do not reintroduce CBM without new evidence. Wave `ks`: non-expert `N<=1024`
+    -> `min(16, max(4, kt/8))`, `N>=8192` -> 4, else 8; MoE wave `ks` (stored in `ks_out` for `moe_sum_had_out`) = 2 for `K<=512` else 8.
+  - Gate+up+silu pair fusion (`STRIXWIN_OLD_PAIR=1` opt out): shared `had_in_pair` + `exl3_gemv_wave_pair_b{3,4,6}` +
+    `sum_had_pair_silu` for `M<=4`; routed `moe_had_in_gu` + `moe_expert_gemv_wave_gu_b{3,4,6}` + `moe_sum_had_gu_silu` for `M<16` uniform
+    gate/up bits. `moe_xh_buf_` is sized `2*R*D` floats (double) and `xh_pair_buf_` is allocated; `moe_expert_gemv_wave_gu` binds gate
+    `off_tab` at binding 1 and up `off_tab` at binding 8.
+  - QSA (`STRIXWIN_OLD_QSA=1` opt out): `qsa_select_fast` (`cr==4, n_heads==4, idx_hd==128, nb_complete<=8192`) and `attn_qsa_fast` +
+    `attn_qsa_merge` (`head_dim==256, M<=8, nq<=32`, using `qsa_part_buf_`, push `u13=272, u14=4`, grid `(M, nq, 4)` for partials).
+    Legacy `attn_qsa` still used for prefill (`M>8`).
+  - Dense (`STRIXWIN_OLD_DENSE=1` opt out): `dense_wg` for `M<=16, N<=64` (3.6 us at N=32 — use ONLY small N at small M); `dense_small`
+    ONLY for `M>16, N<=2048` (prefill router 0.25 ms); old `dense_gemv_reg`+reduce for `M<=16` N in `(64, 2048]` (router 24–28 us beats
+    `dense_small` 44 us). Never use `dense_small` for N<=64 at small M (43 us null).
+  - `moe_reduce` grid `(16, M, 1)` and `gr_apply` grid `((H*D+127)/128, M, 1)` — both shaders read row `m` from `gl_WorkGroupID.y`
+    (do not pass `(M,1,1)` to them).
+- Rule for running GPU tests on this machine: run ONE GPU process at a time (never parallel GPU test calls, never two model loads).
+  Avoid chaining 6+ short-lived Vulkan test exes back-to-back with no pauses — rapid device create/destroy churn triggered recoverable
+  WDDM `0x141` TDR resets (`amdkmdag.sys`, no reboots). Long-lived single processes (`serve`, `test_mtp`, `test_grouped`, `ab_decode`)
+  complete cleanly. Space short unit exes with sleeps and re-run any `-4` failure solo before diagnosing it as a kernel bug.
 - `--tokenizer_dir` defaults to `model_dir` if `tokenizer.json` exists there, else `.cyber-frost-stage` (HF snapshot of
   Cyber-Frost-EXL3 omits tokenizer files).
 
@@ -56,6 +82,11 @@ Verification gates after changes:
 4. `test_grouped.exe` (grouped MoE prefill bit-exact vs ungrouped + prefill throughput at L=512/1024), `test_ported_kernels.exe`
    (`gdn_recur_reg` vs `gdn_recur` at M=1..64 ± hist, int8 HC kernels vs CPU quantized-weight reference, `lmhead_q8_gemv`, `exl3_gemv_wave`
    `bits=1..8`), and `test_gemm_t64.exe` (`weff_gemm_t64` vs `weff_gemv_b4` accuracy and speed).
-5. `test_mtp.exe 96` via `tools/bench_wrap.ps1` (plain vs MTP greedy equivalence & throughput on 6 prompts + background CPU report; small-margin ties can flip by summation order).
+   Also `test_fast_decode.exe` (wave LDS/generic/specialized partials, MoE wave incl mixed bits, `dense_small`/`dense_wg`,
+   `attn_qsa_fast` accuracy & bit-exact row consistency, `qsa_select_fast` exact mask match, `moe_reduce`/`gr_apply`) and
+   `test_pair_fusion.exe` (pair partials bit-exact, final silu relL2 < 1e-5). `test_ple_stream.exe` A/B (`STRIXWIN_PLE_VRAM=1` vs default)
+   verifies PLE SSD vs VRAM bit-exact `ple_emb` and logits.
+5. `test_mtp.exe 96` or `ab_decode.exe 64 2000` via `tools/bench_wrap.ps1` (plain vs MTP greedy equivalence & throughput on 6 prompts
+   + background CPU report; `ab_decode` interleaves P/D2/D3 per prompt to avoid thermal-order bias).
 6. `tools/test_http.py <port>` against a running `strixwin.exe serve` instance (always stop server afterwards and verify no `strixwin.exe` process remains).
 7. Check System event log for no new IDs 41/1001 or 4101 after tests.

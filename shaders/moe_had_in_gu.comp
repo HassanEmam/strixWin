@@ -1,0 +1,39 @@
+#version 460
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// Fused MoE gate+up input Hadamard: rows 0..R-1 gate (suh at u3), rows R..2R-1 up (suh at u9).
+// Bit-identical output to two moe_had_in calls (mode=0) writing into adjacent row blocks.
+// Push: u0=K, u1=R, u2=in_off, u3=gate_suh_off, u4=out_off, u5=in_stride, u6=K, u8=top_k, u9=up_suh_off
+// Grid: gx=K/128, gy=2R. WG=128.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 128) in;
+shared float sh[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r_pair = gl_WorkGroupID.y;
+    uint k = gl_WorkGroupID.x * 128u + tid;
+    uint K = p.u0, R = p.u1;
+    bool is_up = (r_pair >= R);
+    uint r = is_up ? (r_pair - R) : r_pair;
+    bool valid = (r_pair < 2u * R && k < K);
+
+    float v = 0.0f;
+    if (valid) {
+        uint expert = b3.data[r];
+        uint in_row = r / p.u8;
+        float xval = uintBitsToFloat(b0.data[p.u2 + in_row * p.u5 + k]);
+        uint soff = is_up ? p.u9 : p.u3;
+        float sval = uintBitsToFloat(b1.data[soff + expert * p.u6 + k]);
+        v = xval * sval;
+    }
+    HAD128_SHUF(tid, v, sh);
+    if (valid) {
+        b2.data[p.u4 + r_pair * K + k] = floatBitsToUint(v * 0.08838834764831845);
+    }
+}

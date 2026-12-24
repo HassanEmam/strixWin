@@ -1,0 +1,38 @@
+#version 460
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// Fused pair sum_had_out + silu: partials layout [2][KSPLIT][M][N] (z=0 gate, z=1 up).
+// Push: u0=N, u1=M, u3=gate_svh_off, u4=out_off, u5=out_stride, u6=KSPLIT, u7=pstride (unused, N used), u8=up_svh_off
+// Grid: gx=ceil(N/128), gy=M. WG=128. Bit-identical to two exl3_sum_had_out + silu_mul.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 128) in;
+shared float sh_a[128];
+shared float sh_b[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint n = gl_WorkGroupID.x * 128u + tid;
+    uint N = p.u0, MS = p.u1, KSPLIT = p.u6;
+
+    float vg = 0.0f, vu = 0.0f;
+    if (m < MS && n < N) {
+        for (uint s = 0; s < KSPLIT; ++s) {
+            vg += uintBitsToFloat(b0.data[((s * MS + m) * N) + n]);
+            vu += uintBitsToFloat(b0.data[(((KSPLIT + s) * MS + m) * N) + n]);
+        }
+    }
+    HAD128_SHUF(tid, vg, sh_a);
+    HAD128_SHUF(tid, vu, sh_b);
+    if (m < MS && n < N) {
+        float svg = uintBitsToFloat(b1.data[p.u3 + n]);
+        float svu = uintBitsToFloat(b1.data[p.u8 + n]);
+        float g = vg * (0.08838834764831845 * svg);
+        float u = vu * (0.08838834764831845 * svu);
+        b2.data[p.u4 + m * p.u5 + n] = floatBitsToUint(silu_f(g) * u);
+    }
+}

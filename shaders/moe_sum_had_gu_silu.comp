@@ -1,0 +1,41 @@
+#version 460
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// Fused MoE gate+up sum of KSPLIT partials ([KSPLIT][2R][N]) + per-expert svh Hadamard + silu(g)*u.
+// Bit-identical math per element to two moe_sum_had_out calls followed by silu_mul.
+// Push: u0=R, u1=N, u2=KSPLIT, u3=gate_svh_off, u4=N (svh expert stride), u5=out_off, u6=out_stride, u8=up_svh_off
+// Grid: gx=ceil(N/128), gy=R. WG=128.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 128) in;
+shared float sh_a[128];
+shared float sh_b[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.y;
+    uint col = gl_WorkGroupID.x * 128u + tid;
+    uint N = p.u1, KSPLIT = p.u2, R = p.u0;
+
+    float vg = 0.0f, vu = 0.0f;
+    if (r < R && col < N) {
+        for (uint s = 0; s < KSPLIT; ++s) {
+            vg += uintBitsToFloat(b0.data[((s * 2u * R + r) * N) + col]);
+            vu += uintBitsToFloat(b0.data[((s * 2u * R + R + r) * N) + col]);
+        }
+    }
+    HAD128_SHUF(tid, vg, sh_a);
+    HAD128_SHUF(tid, vu, sh_b);
+    if (r < R && col < N) {
+        uint expert = b1.data[r];
+        float svg = uintBitsToFloat(b2.data[p.u3 + expert * p.u4 + col]);
+        float svu = uintBitsToFloat(b2.data[p.u8 + expert * p.u4 + col]);
+        float g = vg * (0.08838834764831845 * svg);
+        float u = vu * (0.08838834764831845 * svu);
+        b3.data[p.u5 + r * p.u6 + col] = floatBitsToUint(silu_f(g) * u);
+    }
+}

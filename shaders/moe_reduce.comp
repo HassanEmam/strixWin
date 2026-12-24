@@ -5,6 +5,7 @@
 //             + shared_out[m, d] * sigmoid(shared_gate_logit[m])
 // Push: u0 = M, u1 = D (hidden), u2 = top_k, u3 = down_off, u4 = w_off, u5 = out_off,
 //       u6 = shared_out_off, u7 = sh_logit_off, u8 = add_shared (1 or 0)
+// Grid: gx = column blocks (e.g. 16), gy = M. WG = 128. Bit-identical math per output element.
 DECL_RW_BUF(0, b0);
 DECL_RW_BUF(1, b1);
 DECL_RW_BUF(2, b2);
@@ -12,24 +13,29 @@ DECL_RW_BUF(3, b3);
 DECL_RW_BUF(4, b4);
 
 layout(local_size_x = 128) in;
+shared float sh_w[32];
+shared float sh_sg[1];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint m = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
     uint D = p.u1, top_k = p.u2;
     if (m >= p.u0) return;
-    for (uint d = tid; d < D; d += 128u) {
+    if (tid < top_k) sh_w[tid] = uintBitsToFloat(b1.data[p.u4 + m * top_k + tid]);
+    if (tid == 0u) sh_sg[0] = (p.u8 != 0u) ? sigmoid_f(uintBitsToFloat(b4.data[p.u7 + m])) : 0.0f;
+    barrier();
+
+    for (uint d = gl_WorkGroupID.x * 128u + tid; d < D; d += gl_NumWorkGroups.x * 128u) {
         float acc = 0.0f;
         for (uint k = 0; k < top_k; ++k) {
             uint row = m * top_k + k;
-            float w = uintBitsToFloat(b1.data[p.u4 + row]);
+            float w = sh_w[k];
             float v = uintBitsToFloat(b0.data[p.u3 + row * D + d]);
             acc += w * v;
         }
         if (p.u8 != 0u) {
             float so = uintBitsToFloat(b3.data[p.u6 + m * D + d]);
-            float lg = uintBitsToFloat(b4.data[p.u7 + m]);
-            acc += so * sigmoid_f(lg);
+            acc += so * sh_sg[0];
         }
         b2.data[p.u5 + m * D + d] = floatBitsToUint(acc);
     }

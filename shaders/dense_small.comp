@@ -1,0 +1,45 @@
+#version 460
+#include "common.glsl"
+
+// Single-kernel FP32 dense GEMV/rows for small/medium N (no partials, no second kernel).
+// Weight layout [K][N] row-major: coalesced w[k][col] across threads, x staged in LDS chunks of 512.
+// Push: u0=M, u1=K, u2=N, u3=in_off, u4=w_off, u5=out_off, u6=in_stride, u7=out_stride, u8=w_stride (0->N).
+// Grid: gx=ceil(N/128), gy=M. WG = 128.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 128) in;
+shared float sh_x[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint K = p.u1, N = p.u2;
+    uint w_stride = p.u8 != 0u ? p.u8 : N;
+    if (m >= p.u0) return;
+    uint col = gl_WorkGroupID.x * 128u + tid;
+    float acc = 0.0f;
+
+    for (uint k0 = 0; k0 < K; k0 += 512u) {
+        uint span = min(512u, K - k0);
+        for (uint i = tid; i < 512u; i += 128u) {
+            uint ridx = (i < span) ? i : (span - 1u);
+            sh_x[i] = uintBitsToFloat(b0.data[p.u3 + m * p.u6 + k0 + ridx]);
+        }
+        barrier();
+        if (col < N) {
+            uint wbase = p.u4 + k0 * w_stride + col;
+            if (span == 512u) {
+                for (uint k = 0; k < 512u; ++k)
+                    acc += sh_x[k] * uintBitsToFloat(b1.data[wbase + k * w_stride]);
+            } else {
+                for (uint k = 0; k < span; ++k)
+                    acc += sh_x[k] * uintBitsToFloat(b1.data[wbase + k * w_stride]);
+            }
+        }
+        barrier();
+    }
+
+    if (col < N) b2.data[p.u5 + m * p.u7 + col] = floatBitsToUint(acc);
+}

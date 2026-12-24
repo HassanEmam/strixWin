@@ -227,3 +227,52 @@ The repositories and articles below were studied for design choices, pitfalls, a
       varied **35.6 ms (cool)** to **82.7 ms (hot/contended)** — a 2.3× difference on GPU timestamps alone. Only reference-GEMV calibration or
       tight interleaved microbenchmarks are trustworthy until the machine is cool and idle (or power plan set to performance/unconstrained
       by user choice — never modify TDR registry).
+
+22. **Decode kernel fusion, fast QSA, and SSD-streamed PLE (2026-12-24, applied to Vulkan `strixWin`)**:
+    - **Column-block-major trellis repack (`(b*kt+t)*W`, Crucible CBM order) tested and rejected**: bit-identical partials (`relL2 = 0`),
+      but **slower** than row-major tiles on this AMD Windows Vulkan driver (`cbm_l` 105–159 GB/s vs row-major LDS-`xh` 178–226 GB/s on
+      GDN and `lm_head` shapes; CBM also slower for MoE `down`). Row-major tiles with 8 waves per WG reading adjacent `b` blocks at the
+      same `t` give better memory behavior here than per-wave contiguous CBM streams. Therefore **no trellis repack / pack rebuild**.
+    - **Wave GEMV v2 (`row_l`)**: row-major tiles + LDS-staged `xh` 32-tile chunks (2 barriers per chunk, unconditional clamped staging
+      loads to avoid lesson-8 `s_cbranch_execz`+`s_waitcnt` trap) + compile-time bit-width specialized shaders (`_b3`, `_b4`, `_b6`, generic
+      runtime-bits LDS versions for other bits / mixed expert bits). Verified `relL2 = 0.0` partials vs original wave kernel; isolated
+      `lm_head` K6 wave GEMV **1.69 ms (226 GB/s)** vs 2.09 ms before (−19%), `gdn_qkv/z/out` GEMVs ~0.065/0.035/0.035 ms (~180–193 GB/s),
+      N=512/640 non-expert with `ks=16` ~0.0053 ms vs 0.0109 ms (~2x). MoE wave `_b3/_b4` with `ks=8` (gate/up `K=2048`) and `ks=2`
+      (down `K<=512`) cut isolated GEMV 17–30%.
+    - **Gate+up+silu pair fusion (Crucible multi-matrix `Lin` / `rocm_exl3` 2S-slot concept)**: 7 serial dispatches -> 3 per pair.
+      Partials and `moe_xh` bit-exact; final `silu(g)*u` matches two `sum_had_out` + `silu_mul` to `relL2 ≈ 8e-8` (~1 fp32 ULP) in
+      `test_pair_fusion` (two separate LDS arrays `sh_a`/`sh_b` for the two `HAD128_SHUF` calls avoid WAR hazards without extra barriers).
+    - **Small dense lesson (`dense_small` vs `dense_wg`)**: `dense_small` (LDS x chunks, serial K loop per thread, `gx=ceil(N/128)`) was
+      good for `M>16` prefill router (`0.25 ms` vs old loop `1.36 ms` at M=512) but **bad for small N at decode M** (1 WG doing a serial
+      2048-K loop: N=32 measured **43 µs**, N=1 **22.6 µs**; N=256 44 µs vs old `dense_gemv_reg`+reduce 23.8 µs). Fixed with `dense_wg`
+      (one 128-thread WG per output column, K-parallel lanes + shuffle/LDS sum, grid `(N, M)`): N=32 **3.6 µs**, N=1 **2.9 µs**. Kept old
+      `dense_gemv_reg`+reduce for `M<=16` and N in `(64,2048]` (router 24–28 µs). Measured end-to-end via `test_model` section profile:
+      `gdn_proj_qkv_z_ab` dropped **8.32 -> 4.04 ms**, `moe_router` **3.63 -> 1.84 ms**, `moe_shared` **3.07 -> 2.09 ms**, summed M=1 GPU
+      section time **29.46 -> 22.77 ms** (non-profiled single-submit GPU span for M=1 via `STRIXWIN_TRACE` now **~21.3–22.0 ms**).
+    - **QSA decode**: old `qsa_select` slow path (`nb_q > block_topk`, i.e. context > ~2K) ran `sel_k=512` serial argmax iterations with
+      ~9 barriers each (~4,600 barriers per layer: **0.58 ms per layer at P=4096**). `qsa_select_fast` computes scores via wave-per-block
+      `uvec4` loads (bitcast `uvec4` components with `uintBitsToFloat` — raw `uint*float` multiplies uint integer values, a bug caught
+      during bring-up) and exact binary search on `sort_u` keys with smallest-`j` tie fill: **bit-identical mask words** vs old
+      `qsa_select` on integer inputs and exact-tie inputs. `attn_qsa_fast` (256 threads, 4 KV splits per `(m,h)`, wave32 coalesced K dot
+      products, 2 barriers per 32-key tile, skips `pj==0` V loads) + `attn_qsa_merge` in fixed `s` order: verified relL2 < 1e-4 vs old
+      `attn_qsa` and **bit-identical output for query row `m` between plain `M=1` and verify `M=4`**.
+    - **PLE streamed from SSD instead of VRAM (user requirement)**: `weights.pack` (unchanged tag/layout) keeps PLE on SSD and is
+      read-only memory-mapped via existing `MappedFile` RAII (`MapViewOfFile` demand paging); `Model::forward_ple` gathers 16 rows/token
+      from `last_ngram_rows_` on CPU (`bf16<<16` conversion) into mapped `ple_emb_buf_` via `memcpy`. Skips allocating/uploading 45 GB
+      `ple_table_bufs_` and skips reading PLE blobs in pack cache load. Verified `ple_emb` (32,768 floats) and full logits (248,320)
+      **bit-identical (`0` bit diffs)** vs `STRIXWIN_PLE_VRAM=1` (`test_ple_stream`). Peak GPU dedicated during load **67.67 -> 25.51 GB**,
+      cached `Model::load` time **68.74 -> 33.74 s**, HTTP `/health` ready in **24.3 s**.
+    - **Verified end-to-end results (clean GPU, no external model server)**:
+      - Interleaved A/B (`ab_decode 64 2000`, 2 reps × 6 prompts alternating plain/D2/D3 with 2 s cooldowns, `avg_bg_cores=0.64`):
+        plain mean **37.56 tok/s**, **D=2 mean 47.43 tok/s (12/12 exact vs plain)**, **D=3 mean 47.81 tok/s (12/12 exact vs plain)**.
+        (A sequential-block `test_mtp 96` run also measured plain mean **37.77 tok/s**, all prompts 37.3–38.5, 6/6 exact D2 and D3; its
+        later MTP prompts were confounded by CPU thermal soak / Chrome+kimi load.)
+      - `test_grouped` with SSD PLE: `max_abs_diff_vs_ungrouped = 0` on all 4 checks, grouped prefill **397.7 tok/s (L=512)** and
+        **371.6 tok/s (L=1024)** (also 419.4/392.8 tok/s measured in same pass before SSD PLE). ≥40 tok/s decode target met;
+        ≥2000 tok/s prefill target still unmet (needs WMMA EXL3 GEMM and larger prefill chunks).
+      - `tools/test_http.py` passed all checks against `strixwin.exe serve --mtp --max_ctx 8192 --chunk_size 512` on SSD PLE; server
+        stopped cleanly (`0` `strixwin` processes). `dumpbin /dependents` clean (Vulkan + WS2_32 + CRT only).
+    - **WDDM `0x141` TDR note**: recoverable LiveKernelEvent `0x141` (`amdkmdag.sys`) TDR resets (no Event 41 bugchecks / reboots;
+      `exllamav3-amd` `.pyd` never loaded) occurred only when running two GPU jobs concurrently or chaining many short-lived Vulkan
+      test processes back-to-back rapidly. Running one GPU process at a time (with pauses between short unit exes) ran all full-model
+      gates (`test_mtp`, `ab_decode`, `test_grouped`, `test_model`, HTTP server) cleanly to completion.

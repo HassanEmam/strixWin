@@ -1,0 +1,43 @@
+#version 460
+#include "common.glsl"
+
+// Merge KV-split partials from attn_qsa_fast: online-softmax combine in fixed split order s=0..kvs-1.
+// Push: u0=M, u1=nq, u3=hd(256), u5=gate_off, u9=out_off, u13=part_stride_floats, u14=KV_SPLIT.
+// Grid: (M, nq, 1), WG = 256. Bindings: 0=partials, 1=gate, 2=out.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 256) in;
+shared float sh_m[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x, h = gl_WorkGroupID.y;
+    uint nq = p.u1, hd = p.u3, kvs = min(8u, max(1u, p.u14));
+    uint pstride = p.u13;
+    uint pbase0 = (m * nq + h) * kvs * pstride;
+
+    if (tid < kvs) sh_m[tid] = uintBitsToFloat(b0.data[pbase0 + tid * pstride + 256u]);
+    barrier();
+
+    float m_tot = -1e30f;
+    for (uint k = 0; k < kvs; ++k) m_tot = max(m_tot, sh_m[k]);
+
+    float l_tot = 0.0f, acc = 0.0f;
+    if (m_tot > -1e20f) {
+        for (uint k = 0; k < kvs; ++k) {
+            float ms = sh_m[k];
+            float es = (ms > -1e20f) ? exp(ms - m_tot) : 0.0f;
+            uint pb = pbase0 + k * pstride;
+            float ls = uintBitsToFloat(b0.data[pb + 257u]);
+            l_tot += ls * es;
+            acc += uintBitsToFloat(b0.data[pb + tid]) * es;
+        }
+    }
+
+    float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    uint oidx = p.u9 + m * nq * hd + h * hd + tid;
+    float g = uintBitsToFloat(b1.data[p.u5 + m * nq * hd + h * hd + tid]);
+    b2.data[oidx] = floatBitsToUint(acc * inv_l * g);
+}

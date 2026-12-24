@@ -43,15 +43,20 @@
 
 ## Memory Layout and the 4 GiB Storage-Buffer Limit
 
-The device reports `maxStorageBufferRange = 4,294,967,295` bytes (~4.0 GiB). Several tensors exceed or approach this:
-- **PLE n-gram embedding table**: 128 BF16 shards of `1,250,028` rows × 128 dims (41 GB total). Repacked into **14 GPU buffers**
-  of 10 original shards each (`12,500,280` rows × 256 B ≈ 3.2 GB per buffer; last chunks zero-padded), bound at `b0..b13` in
-  `ple_gather.comp`, selected per token-head row with uniform workgroup branch (`local_size_x = 64`).
-- **Pre-decoded non-expert `W_eff`**: ~4.57 GB of FP16 weights total — exceeds one 4 GiB binding. Split across **two buffers**
-  (`weff_w_buf_[0]`, `weff_w_buf_[1]`, pool 0 filled up to ~3.4 GB and remainder in pool 1). Each `Exl3Ref` records `weff_buf`
-  (pool index) and `weff_u32_off` (uint32 word offset).
+The device reports `maxStorageBufferRange = 4,294,967,295` bytes (~4.0 GiB).
+- **PLE n-gram embedding table (streamed from SSD by default, 0 VRAM)**: 128 BF16 shards (`~45 GB` total stored in `weights.pack` as 14
+  `ple_chunk_*` blobs of `12,500,280` rows × 256 B). In default SSD mode (`!STRIXWIN_PLE_VRAM`) **no GPU PLE buffers are allocated or
+  uploaded**: `weights.pack` is mapped read-only (`MappedFile` -> `MapViewOfFile`) for the model lifetime, each token's 16 global row
+  indices are looked up on CPU, and the 16×128 BF16 values are converted to FP32 into a `M×2048` host staging buffer copied straight
+  into mapped `ple_emb_buf_`. Windows demand-pages only touched rows from SSD. This is **bit-exact** vs GPU `ple_gather` and cuts peak
+  GPU dedicated memory from **67.7 GB to 25.5 GB** and cached load time from **68.7 s to 33.7 s**. Setting `STRIXWIN_PLE_VRAM=1` allocates
+  the 14 chunk GPU buffers (~3.2 GB each, < 4 GiB) and runs `ple_gather.comp` as before.
+- **Pre-decoded non-expert `W_eff`**: ~4.57 GB of FP16 weights total — split across **two buffers** (`weff_w_buf_[0]`, `weff_w_buf_[1]`,
+  pool 0 filled up to ~3.4 GB and remainder in pool 1) so each binding stays `< 4 GiB`. Each `Exl3Ref` records `weff_buf` (pool index)
+  and `weff_u32_off` (uint32 word offset). Decode (`M <= 4`) uses trellis wave GEMV rather than `W_eff`.
 
-Device-local budget is ~91 GiB; total resident model weights are ~70 GB including PLE, routed expert trellises, and FP16 `W_eff`.
+Device-local budget is ~91 GiB; default resident non-PLE model weights are ~22 GB (routed expert trellises, non-expert trellis + `W_eff`,
+and KV/state buffers).
 
 ## Pack Cache (`weights.pack` + `manifest.json`)
 
@@ -75,7 +80,8 @@ Manifest tag: `strixwin-v3-weff-<layers>-<vocab>-<ple_chunk_rows>` (currently `s
      - CPU `compute_ngram_rows` computes 16 row indices per token: bigram hashes for heads `0..7`, trigram hashes for heads `8..15`
        using 64-bit wrapped multiplication/XOR with `layer_multipliers`, modulo per-head vocab sizes plus offsets, with EOS-aware
        segment-shifted history (`ple_eos_token_id = 248044`).
-     - `ple_gather` gathers 16×128 BF16 values per token; `key_proj` (EXL3 -> `W_eff` GEMV), `value_proj`, `(1+w)` group norms,
+     - In default SSD mode CPU gathers 16×128 BF16 values per token from mapped `weights.pack` into `ple_emb_buf_` (VRAM mode uses
+       `ple_gather`); `key_proj` and `value_proj` run via EXL3 linear (wave GEMV at decode, `t64` at prefill), `(1+w)` group norms,
        `q·k` gate with `sigmoid(sign(s)*sqrt(max(|s|,1e-6)))`, `norm_conv`, and dilated causal depthwise conv (taps `t-9, t-6, t-3, t`,
        state length 9) + SiLU added into streams.
    - `attn_hyper_connection` mix (`hc_mix`):

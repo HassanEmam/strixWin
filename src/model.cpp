@@ -306,6 +306,14 @@ void Model::build_or_load_weights(const std::string& pack_cache_dir) {
         do_proj("gate_proj", emp.gate_off_u32, emp.gate_bits, mt.gate_off_tab_off, mt.gate_bits_tab_off, mt.gate_suh_off, mt.gate_svh_off, cur_msuh, cur_msvh);
         do_proj("up_proj", emp.up_off_u32, emp.up_bits, mt.up_off_tab_off, mt.up_bits_tab_off, mt.up_suh_off, mt.up_svh_off, cur_msuh, cur_msvh);
         do_proj("down_proj", emp.dn_off_u32, emp.dn_bits, mt.dn_off_tab_off, mt.dn_bits_tab_off, mt.dn_suh_off, mt.dn_svh_off, cur_msuh, cur_msvh);
+        auto uni_bits = [](const std::vector<uint32_t>& v) -> uint32_t {
+            if (v.empty()) return 0u;
+            for (uint32_t x : v) if (x != v[0]) return 0u;
+            return v[0];
+        };
+        mt.gate_bits_u = uni_bits(emp.gate_bits);
+        mt.up_bits_u = uni_bits(emp.up_bits);
+        mt.dn_bits_u = uni_bits(emp.dn_bits);
         emp.slab_u32_size = align_u32(slab_u32, 64);
     };
 
@@ -431,9 +439,13 @@ void Model::build_or_load_weights(const std::string& pack_cache_dir) {
     embed_bf16_buf_ = ctx_.create_buffer(emb_bytes);
     for (size_t bi = 0; bi < bdesc.size(); ++bi)
         moe_tables_[bi].trellis_slab = ctx_.create_buffer(uint64_t(expert_meta[bi].slab_u32_size) * 4ull);
+    static const bool ple_vram_env = std::getenv("STRIXWIN_PLE_VRAM") != nullptr;
+    ple_ssd_mode_ = !ple_vram_env && has_ple_ && cfg.ple_embed_dim == 16 * 128;
     ple_table_bufs_.clear();
-    for (int i = 0; i < 14; ++i)
-        ple_table_bufs_.push_back(ctx_.create_buffer(uint64_t(ple_chunk_rows_) * 256ull));
+    if (!ple_ssd_mode_) {
+        for (int i = 0; i < 14; ++i)
+            ple_table_bufs_.push_back(ctx_.create_buffer(uint64_t(ple_chunk_rows_) * 256ull));
+    }
 
     // Target lookup helpers for GPU buffer + offsets used in upload phase
     auto gpu_ptr_for_blob = [&](const std::string& name) -> GpuBuffer* {
@@ -449,7 +461,8 @@ void Model::build_or_load_weights(const std::string& pack_cache_dir) {
         if (name == "moe_svh") return moe_svh_buf_.get();
         if (name == "embed_bf16") return embed_bf16_buf_.get();
         if (name.rfind("expert_slab_", 0) == 0) return moe_tables_[size_t(std::stoi(name.substr(12)))].trellis_slab.get();
-        if (name.rfind("ple_chunk_", 0) == 0) return ple_table_bufs_[size_t(std::stoi(name.substr(10)))].get();
+        if (name.rfind("ple_chunk_", 0) == 0)
+            return ple_table_bufs_.empty() ? nullptr : ple_table_bufs_[size_t(std::stoi(name.substr(10)))].get();
         throw std::runtime_error("Unknown blob name " + name);
     };
 
@@ -477,11 +490,13 @@ void Model::build_or_load_weights(const std::string& pack_cache_dir) {
         Json man = parse_json_file(manifest_path);
         const Json& blobs = man.at("blobs");
         for (const auto& bs : blob_sizes) {
+            if (ple_ssd_mode_ && bs.first.rfind("ple_chunk_", 0) == 0) continue;
             uint64_t off = uint64_t(blobs.at(bs.first).at(0).as_int());
             uint64_t sz = bs.second;
             GpuBuffer* dst = gpu_ptr_for_blob(bs.first);
-            ctx_.upload(*dst, pack_file.data + off, VkDeviceSize(sz));
+            if (dst) ctx_.upload(*dst, pack_file.data + off, VkDeviceSize(sz));
         }
+        if (ple_ssd_mode_) init_ple_ssd_mmap(pack_bin_path, manifest_path);
         return;
     }
 
@@ -502,7 +517,7 @@ void Model::build_or_load_weights(const std::string& pack_cache_dir) {
         write_off += bytes;
 
         GpuBuffer* dst = gpu_ptr_for_blob(name);
-        ctx_.upload(*dst, host_data, VkDeviceSize(bytes));
+        if (dst) ctx_.upload(*dst, host_data, VkDeviceSize(bytes));
     };
 
     // 1. Global EXL3 trellis blob
@@ -666,9 +681,26 @@ void Model::build_or_load_weights(const std::string& pack_cache_dir) {
     { std::error_code ec; std::filesystem::remove(manifest_path, ec); }
     std::rename(tmp_man.c_str(), manifest_path.c_str());
 
+    if (ple_ssd_mode_) init_ple_ssd_mmap(pack_bin_path, manifest_path);
+
     auto t_end = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t_end - t_start).count();
     std::cout << "[strixwin] Pack built and weights uploaded in " << sec << " s\n";
+}
+
+void Model::init_ple_ssd_mmap(const std::string& pack_bin_path, const std::string& manifest_path) {
+    ple_pack_mmap_ = std::make_unique<MappedFile>(pack_bin_path);
+    Json man = parse_json_file(manifest_path);
+    const Json& blobs = man.at("blobs");
+    for (int i = 0; i < 14; ++i) {
+        std::string key = "ple_chunk_" + std::to_string(i);
+        uint64_t off = uint64_t(blobs.at(key).at(0).as_int());
+        uint64_t sz = uint64_t(blobs.at(key).at(1).as_int());
+        if (off + sz > ple_pack_mmap_->size) throw std::runtime_error("PLE blob out of pack bounds");
+        ple_chunk_file_off_[size_t(i)] = off;
+    }
+    ple_ssd_ready_ = true;
+    std::cout << "[strixwin] PLE ngram tables: streaming from SSD via read-only mmap (~45 GB on SSD, 0 VRAM allocated)\n" << std::flush;
 }
 
 namespace {
@@ -694,6 +726,7 @@ void Model::allocate_runtime_buffers() {
     t_buf_ = ctx_.create_buffer(size_t(M) * cfg.hc_rank * 4);
     wpre_buf_ = ctx_.create_buffer(size_t(M) * HD * 4);
     xh_scratch_ = ctx_.create_buffer(size_t(M) * HD * 4);
+    xh_pair_buf_ = ctx_.create_buffer(2ull * 8 * 8192 * 4);
     uint32_t zh_floats = std::max<uint32_t>(M * HD, uint32_t(cfg.vocab_size));
     zh_scratch_ = ctx_.create_buffer(size_t(zh_floats) * 4);
     part_scratch_buf_ = ctx_.create_buffer(48ull * 1024 * 1024);
@@ -722,6 +755,7 @@ void Model::allocate_runtime_buffers() {
     uint32_t mask_words = (max_blocks + 31u) / 32u;
     block_mask_buf_ = ctx_.create_buffer(size_t(M) * mask_words * 4);
     score_scratch_buf_ = ctx_.create_buffer(size_t(M) * max_blocks * 4);
+    qsa_part_buf_ = ctx_.create_buffer(size_t(16) * 32 * 4 * 272 * 4);
 
     moe_sorted_buf_ = ctx_.create_buffer(size_t(R) * 4 + 256);
     {
@@ -731,7 +765,7 @@ void Model::allocate_runtime_buffers() {
     router_sel_buf_ = ctx_.create_buffer(size_t(R) * 4);
     router_logits_buf_ = ctx_.create_buffer(size_t(M) * size_t(cfg.num_experts) * 4);
     router_w_buf_ = ctx_.create_buffer(size_t(R) * 4);
-    moe_xh_buf_ = ctx_.create_buffer(size_t(R) * D * 4);
+    moe_xh_buf_ = ctx_.create_buffer(size_t(R) * D * 2ull * 4);
     gate_out_buf_ = ctx_.create_buffer(size_t(R) * inter * 4);
     up_out_buf_ = ctx_.create_buffer(size_t(R) * inter * 4);
     down_out_buf_ = ctx_.create_buffer(size_t(R) * D * 4);
@@ -860,8 +894,11 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
     }
     if (!ne_fp16 && (ne_trellis || M <= 4u) && r.K % 128u == 0u && r.N % 16u == 0u && r.bits >= 1u && r.bits <= 8u) {
         uint32_t kt_count = r.K / 16u;
-        uint32_t ks = (r.N >= 8192u) ? 4u : 8u;
+        uint32_t ks = (r.N <= 1024u) ? std::min(16u, std::max(4u, kt_count / 8u))
+                     : ((r.N >= 8192u) ? 4u : 8u);
         ks = std::min(ks, std::max(1u, kt_count));
+        const std::string wave_pipe = (r.bits == 3u || r.bits == 4u || r.bits == 6u)
+            ? ("exl3_gemv_wave_b" + std::to_string(r.bits)) : "exl3_gemv_wave";
         for (uint32_t mb = 0; mb < M; mb += 4u) {
             uint32_t ms = std::min(4u, M - mb);
             P16 hi{};
@@ -874,7 +911,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
             rg.u[0] = ms; rg.u[1] = r.K; rg.u[2] = r.N; rg.u[3] = r.bits; rg.u[4] = ks;
             rg.u[5] = r.tr_u32; rg.u[6] = 0; rg.u[7] = 0;
             rg.u[9] = r.tr_nt_stride ? r.tr_nt_stride : (r.N / 16u); rg.u[10] = r.K; rg.u[11] = r.cb;
-            ctx_.record_dispatch("exl3_gemv_wave", rg.u, sizeof(rg.u), (r.N + 127u) / 128u, ks, 1,
+            ctx_.record_dispatch(wave_pipe, rg.u, sizeof(rg.u), (r.N + 127u) / 128u, ks, 1,
                                  {{exl3_trellis_buf_.get(), 0}, {xh_scratch_.get(), 0},
                                   {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
 
@@ -974,6 +1011,23 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
 void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
                          GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
     if (M == 0) return;
+    static const bool old_dense = std::getenv("STRIXWIN_OLD_DENSE") != nullptr;
+    if (!old_dense && M <= 16u && r.N <= 64u) {
+        P16 dw{};
+        dw.u[0] = M; dw.u[1] = r.K; dw.u[2] = r.N; dw.u[3] = in_off; dw.u[4] = r.w_off;
+        dw.u[5] = out_off; dw.u[6] = in_stride; dw.u[7] = out_stride; dw.u[8] = r.N;
+        ctx_.record_dispatch("dense_wg", dw.u, sizeof(dw.u), r.N, M, 1,
+                             {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
+        return;
+    }
+    if (!old_dense && M > 16u && r.N <= 2048u) {
+        P16 ds{};
+        ds.u[0] = M; ds.u[1] = r.K; ds.u[2] = r.N; ds.u[3] = in_off; ds.u[4] = r.w_off;
+        ds.u[5] = out_off; ds.u[6] = in_stride; ds.u[7] = out_stride; ds.u[8] = r.N;
+        ctx_.record_dispatch("dense_small", ds.u, sizeof(ds.u), (r.N + 127u) / 128u, M, 1,
+                             {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
+        return;
+    }
     if (r.N <= 4096u) {
         uint32_t ks = std::min(uint32_t(r.K), std::min(32u, std::max(4u, 8192u / std::max<uint32_t>(1u, r.N))));
         ks = std::max(1u, std::min(ks, uint32_t(r.K)));
@@ -1196,7 +1250,8 @@ void Model::hc_apply(const HCRef& hc, const GpuBuffer* sub_out, uint32_t sub_off
     P16 p{};
     p.u[0] = M; p.u[1] = uint32_t(cfg.hidden_size); p.u[2] = uint32_t(cfg.hc_mult);
     p.u[3] = 0; p.u[4] = sub_off; p.u[5] = 0; p.u[6] = uint32_t(cfg.hidden_size);
-    ctx_.record_dispatch("gr_apply", p.u, sizeof(p.u), M, 1, 1,
+    uint32_t hdim = uint32_t(cfg.hidden_size) * uint32_t(cfg.hc_mult);
+    ctx_.record_dispatch("gr_apply", p.u, sizeof(p.u), (hdim + 127u) / 128u, M, 1,
                          {{streams_buf_.get(), 0}, {sub_out, 0}, {gr_post_buf_.get(), 0}});
 }
 
@@ -1302,10 +1357,13 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     uint32_t max_blocks = uint32_t(max_ctx_) / cr + 2u;
     uint32_t mask_words = (max_blocks + 31u) / 32u;
     uint32_t block_topk = uint32_t(cfg.indexer_budget) / cr;
+    static const bool old_qsa = std::getenv("STRIXWIN_OLD_QSA") != nullptr;
+    bool fast_qsa = !old_qsa && cfg.indexer_compress_ratio == 4 && cfg.indexer_n_heads == 4 &&
+                    cfg.indexer_head_dim == 128 && nb_complete <= 8192u;
     P16 qs{};
     qs.u[0] = M; qs.u[1] = past_len; qs.u[2] = block_topk; qs.u[3] = mask_words;
     qs.u[4] = mask_words; qs.u[5] = 0; qs.u[6] = 0; qs.u[7] = max_blocks; qs.u[8] = nb_complete;
-    ctx_.record_dispatch("qsa_select", qs.u, sizeof(qs.u), M, 1, 1,
+    ctx_.record_dispatch(fast_qsa ? "qsa_select_fast" : "qsa_select", qs.u, sizeof(qs.u), M, 1, 1,
                          {{idx_q_buf_.get(), 0}, {st.pooled_keys.get(), 0},
                           {block_mask_buf_.get(), 0}, {score_scratch_buf_.get(), 0}});
 
@@ -1313,9 +1371,19 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     at.u[0] = M; at.u[1] = uint32_t(cfg.num_q_heads); at.u[2] = uint32_t(cfg.num_kv_heads); at.u[3] = uint32_t(cfg.head_dim);
     at.u[4] = past_len; at.u[5] = 0; at.u[6] = 0; at.u[7] = 0; at.u[8] = 0; at.u[9] = 0;
     at.u[10] = 0; at.u[11] = mask_words; at.u[12] = 1;
-    ctx_.record_dispatch("attn_qsa", at.u, sizeof(at.u), M, uint32_t(cfg.num_q_heads), 1,
-                         {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
-                          {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0}});
+    if (!old_qsa && cfg.head_dim == 256 && M <= 8u && cfg.num_q_heads <= 32u) {
+        at.u[13] = 272u; at.u[14] = 4u;
+        ctx_.record_dispatch("attn_qsa_fast", at.u, sizeof(at.u), M, uint32_t(cfg.num_q_heads), 4u,
+                             {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
+                              {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0},
+                              {qsa_part_buf_.get(), 0}});
+        ctx_.record_dispatch("attn_qsa_merge", at.u, sizeof(at.u), M, uint32_t(cfg.num_q_heads), 1,
+                             {{qsa_part_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {attn_o_buf_.get(), 0}});
+    } else {
+        ctx_.record_dispatch("attn_qsa", at.u, sizeof(at.u), M, uint32_t(cfg.num_q_heads), 1,
+                             {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
+                              {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0}});
+    }
 
     });
     prof_section("attn_o_proj", [&]() {
@@ -1339,13 +1407,44 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
                          {{router_logits_buf_.get(), 0}, {router_sel_buf_.get(), 0}, {router_w_buf_.get(), 0}});
     });
     prof_section("moe_shared", [&]() {
-    // Shared expert
-    exl3_linear(w.sh_gate, gr_mixed_buf_.get(), 0, D, sh_g_buf_.get(), 0, inter, M);
-    exl3_linear(w.sh_up, gr_mixed_buf_.get(), 0, D, sh_u_buf_.get(), 0, inter, M);
-    P16 sm{};
-    sm.u[0] = M * inter; sm.u[1] = 0; sm.u[2] = 0; sm.u[3] = 0;
-    ctx_.record_dispatch("silu_mul", sm.u, sizeof(sm.u), (sm.u[0] + 255u) / 256u, 1, 1,
-                         {{sh_g_buf_.get(), 0}, {sh_u_buf_.get(), 0}, {sh_g_buf_.get(), 0}});
+    // Shared expert (gate+up+silu fused into 3 dispatches when eligible)
+    static const bool old_pair = std::getenv("STRIXWIN_OLD_PAIR") != nullptr;
+    static const bool ne_fp16_env = std::getenv("STRIXWIN_NE_FP16") != nullptr;
+    const Exl3Ref& sg = w.sh_gate;
+    const Exl3Ref& su = w.sh_up;
+    bool pair_ok = !old_pair && !ne_fp16_env && M <= 4u &&
+                   sg.K == su.K && sg.N == su.N && sg.K % 128u == 0u && sg.N % 16u == 0u &&
+                   (sg.bits == 3u || sg.bits == 4u || sg.bits == 6u) && sg.bits == su.bits && sg.cb == 1u;
+    if (pair_ok) {
+        uint32_t kt_count = sg.K / 16u;
+        uint32_t ks = std::min(16u, std::max(4u, kt_count / 8u));
+        ks = std::min(ks, std::max(1u, kt_count));
+        P16 hp{};
+        hp.u[0] = sg.K; hp.u[1] = M; hp.u[2] = 0; hp.u[3] = sg.suh_off; hp.u[4] = 0;
+        hp.u[5] = D; hp.u[6] = sg.K; hp.u[8] = su.suh_off;
+        ctx_.record_dispatch("had_in_pair", hp.u, sizeof(hp.u), (sg.K + 127u) / 128u, 2u * M, 1,
+                             {{gr_mixed_buf_.get(), 0}, {exl3_suh_buf_.get(), 0}, {xh_pair_buf_.get(), 0}});
+        P16 rp{};
+        rp.u[0] = M; rp.u[1] = sg.K; rp.u[2] = sg.N; rp.u[3] = sg.bits; rp.u[4] = ks;
+        rp.u[5] = sg.tr_u32; rp.u[7] = 0; rp.u[8] = su.tr_u32;
+        rp.u[9] = sg.tr_nt_stride ? sg.tr_nt_stride : (sg.N / 16u); rp.u[10] = sg.K; rp.u[11] = sg.cb;
+        ctx_.record_dispatch("exl3_gemv_wave_pair_b" + std::to_string(sg.bits), rp.u, sizeof(rp.u),
+                             (sg.N + 127u) / 128u, ks, 2,
+                             {{exl3_trellis_buf_.get(), 0}, {xh_pair_buf_.get(), 0},
+                              {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+        P16 sp{};
+        sp.u[0] = sg.N; sp.u[1] = M; sp.u[3] = sg.svh_off; sp.u[4] = 0; sp.u[5] = inter;
+        sp.u[6] = ks; sp.u[8] = su.svh_off;
+        ctx_.record_dispatch("sum_had_pair_silu", sp.u, sizeof(sp.u), (sg.N + 127u) / 128u, M, 1,
+                             {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {sh_g_buf_.get(), 0}});
+    } else {
+        exl3_linear(sg, gr_mixed_buf_.get(), 0, D, sh_g_buf_.get(), 0, inter, M);
+        exl3_linear(su, gr_mixed_buf_.get(), 0, D, sh_u_buf_.get(), 0, inter, M);
+        P16 sm{};
+        sm.u[0] = M * inter; sm.u[1] = 0; sm.u[2] = 0; sm.u[3] = 0;
+        ctx_.record_dispatch("silu_mul", sm.u, sizeof(sm.u), (sm.u[0] + 255u) / 256u, 1, 1,
+                             {{sh_g_buf_.get(), 0}, {sh_u_buf_.get(), 0}, {sh_g_buf_.get(), 0}});
+    }
     exl3_linear(w.sh_down, sh_g_buf_.get(), 0, inter, sh_down_buf_.get(), 0, D, M);
     dense_linear(w.shared_gate, gr_mixed_buf_.get(), 0, D, sh_logit_buf_.get(), 0, 1, M);
 
@@ -1368,7 +1467,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
                              {{in_buf, 0}, {moe_suh_buf_.get(), 0}, {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0}});
     };
     auto moe_gemv = [&](uint32_t K, uint32_t N, uint32_t off_tab, uint32_t bits_tab, uint32_t svh_off,
-                        const GpuBuffer* out_buf, uint32_t out_stride) {
+                        const GpuBuffer* out_buf, uint32_t out_stride, uint32_t bits_u) {
         static const bool old_gemv = std::getenv("STRIXWIN_OLD_GEMV") != nullptr;
         static const bool old_moe_gemv = std::getenv("STRIXWIN_OLD_MOE_GEMV") != nullptr;
         static const uint32_t moe_ks_env = []() { const char* s = std::getenv("STRIXWIN_MOE_KS"); return s ? uint32_t(std::atoi(s)) : 0u; }();
@@ -1377,6 +1476,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         ks = std::min(ks, std::max(1u, K / 16u));
         uint64_t max_floats = 20ull * 1024ull * 1024ull;
         while (uint64_t(ks) * R * N > max_floats && ks > 1u) ks >>= 1u;
+        uint32_t ks_out = ks;
 
         P16 mg{};
         mg.u[0] = R; mg.u[1] = K; mg.u[2] = N; mg.u[5] = 0; mg.u[7] = ks; mg.u[10] = K;
@@ -1390,7 +1490,14 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
                                   {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0},
                                   {moe_gdesc_buf_.get(), 0}, {moe_sorted_buf_.get(), 0}});
         } else if (!old_gemv && !old_moe_gemv && M < 16u) {
-            ctx_.record_dispatch("moe_expert_gemv_wave", mg.u, sizeof(mg.u), (N + 127u) / 128u, R, ks,
+            uint32_t wks = (K <= 512u) ? 2u : 8u;
+            wks = std::min(moe_ks_env ? moe_ks_env : wks, std::max(1u, K / 16u));
+            while (uint64_t(wks) * R * N > max_floats && wks > 1u) wks >>= 1u;
+            ks_out = wks;
+            mg.u[7] = wks;
+            const std::string moe_pipe = (bits_u == 3u || bits_u == 4u || bits_u == 6u)
+                ? ("moe_expert_gemv_wave_b" + std::to_string(bits_u)) : "moe_expert_gemv_wave";
+            ctx_.record_dispatch(moe_pipe, mg.u, sizeof(mg.u), (N + 127u) / 128u, R, wks,
                                  {{mt.trellis_slab.get(), 0},
                                   {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
                                   {meta_u32_buf_.get(), uint64_t(bits_tab) * 4ull},
@@ -1406,30 +1513,64 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         }
 
         P16 so{};
-        so.u[0] = R; so.u[1] = N; so.u[2] = ks; so.u[3] = svh_off; so.u[4] = N;
+        so.u[0] = R; so.u[1] = N; so.u[2] = ks_out; so.u[3] = svh_off; so.u[4] = N;
         so.u[5] = 0; so.u[6] = out_stride;
         ctx_.record_dispatch("moe_sum_had_out", so.u, sizeof(so.u), (N + 127u) / 128u, R, 1,
                              {{moe_part_buf_.get(), 0}, {router_sel_buf_.get(), 0},
                               {moe_svh_buf_.get(), 0}, {out_buf, 0}});
     };
 
-    moe_had(D, gr_mixed_buf_.get(), D, 0, mt.gate_suh_off);
-    moe_gemv(D, inter, mt.gate_off_tab_off, mt.gate_bits_tab_off, mt.gate_svh_off, gate_out_buf_.get(), inter);
-    moe_had(D, gr_mixed_buf_.get(), D, 0, mt.up_suh_off);
-    moe_gemv(D, inter, mt.up_off_tab_off, mt.up_bits_tab_off, mt.up_svh_off, up_out_buf_.get(), inter);
+    static const bool old_pair = std::getenv("STRIXWIN_OLD_PAIR") != nullptr;
+    static const bool old_gemv_p = std::getenv("STRIXWIN_OLD_GEMV") != nullptr;
+    static const bool old_moe_gemv_p = std::getenv("STRIXWIN_OLD_MOE_GEMV") != nullptr;
+    static const uint32_t moe_ks_env_p = []() { const char* s = std::getenv("STRIXWIN_MOE_KS"); return s ? uint32_t(std::atoi(s)) : 0u; }();
+    bool rpair_ok = !use_grouped && !old_pair && !old_gemv_p && !old_moe_gemv_p && M < 16u &&
+                    mt.gate_bits_u == mt.up_bits_u &&
+                    (mt.gate_bits_u == 3u || mt.gate_bits_u == 4u || mt.gate_bits_u == 6u);
+    if (rpair_ok) {
+        const uint32_t K = D, N = inter;
+        uint32_t wks = moe_ks_env_p ? moe_ks_env_p : 8u;
+        wks = std::min(wks, std::max(1u, K / 16u));
+        while (uint64_t(wks) * (2u * R) * N > 20ull * 1024ull * 1024ull && wks > 1u) wks >>= 1u;
+        P16 hp{};
+        hp.u[0] = K; hp.u[1] = R; hp.u[2] = 0; hp.u[3] = mt.gate_suh_off; hp.u[4] = 0;
+        hp.u[5] = D; hp.u[6] = K; hp.u[7] = 0; hp.u[8] = top_k; hp.u[9] = mt.up_suh_off;
+        ctx_.record_dispatch("moe_had_in_gu", hp.u, sizeof(hp.u), (K + 127u) / 128u, 2u * R, 1,
+                             {{gr_mixed_buf_.get(), 0}, {moe_suh_buf_.get(), 0}, {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0}});
+        P16 mg{};
+        mg.u[0] = R; mg.u[1] = K; mg.u[2] = N; mg.u[5] = 0; mg.u[7] = wks; mg.u[10] = K; mg.u[11] = mt.cb;
+        ctx_.record_dispatch("moe_expert_gemv_wave_gu_b" + std::to_string(mt.gate_bits_u), mg.u, sizeof(mg.u),
+                             (N + 127u) / 128u, 2u * R, wks,
+                             {{mt.trellis_slab.get(), 0},
+                              {meta_u32_buf_.get(), uint64_t(mt.gate_off_tab_off) * 4ull},
+                              {meta_u32_buf_.get(), uint64_t(mt.gate_bits_tab_off) * 4ull},
+                              {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
+                              {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0},
+                              {meta_u32_buf_.get(), uint64_t(mt.up_off_tab_off) * 4ull}});
+        P16 so{};
+        so.u[0] = R; so.u[1] = N; so.u[2] = wks; so.u[3] = mt.gate_svh_off; so.u[4] = N;
+        so.u[5] = 0; so.u[6] = inter; so.u[8] = mt.up_svh_off;
+        ctx_.record_dispatch("moe_sum_had_gu_silu", so.u, sizeof(so.u), (N + 127u) / 128u, R, 1,
+                             {{moe_part_buf_.get(), 0}, {router_sel_buf_.get(), 0}, {moe_svh_buf_.get(), 0}, {gate_out_buf_.get(), 0}});
+    } else {
+        moe_had(D, gr_mixed_buf_.get(), D, 0, mt.gate_suh_off);
+        moe_gemv(D, inter, mt.gate_off_tab_off, mt.gate_bits_tab_off, mt.gate_svh_off, gate_out_buf_.get(), inter, mt.gate_bits_u);
+        moe_had(D, gr_mixed_buf_.get(), D, 0, mt.up_suh_off);
+        moe_gemv(D, inter, mt.up_off_tab_off, mt.up_bits_tab_off, mt.up_svh_off, up_out_buf_.get(), inter, mt.up_bits_u);
 
-    P16 sm2{};
-    sm2.u[0] = R * inter; sm2.u[1] = 0; sm2.u[2] = 0; sm2.u[3] = 0;
-    ctx_.record_dispatch("silu_mul", sm2.u, sizeof(sm2.u), (sm2.u[0] + 255u) / 256u, 1, 1,
-                         {{gate_out_buf_.get(), 0}, {up_out_buf_.get(), 0}, {gate_out_buf_.get(), 0}});
+        P16 sm2{};
+        sm2.u[0] = R * inter; sm2.u[1] = 0; sm2.u[2] = 0; sm2.u[3] = 0;
+        ctx_.record_dispatch("silu_mul", sm2.u, sizeof(sm2.u), (sm2.u[0] + 255u) / 256u, 1, 1,
+                             {{gate_out_buf_.get(), 0}, {up_out_buf_.get(), 0}, {gate_out_buf_.get(), 0}});
+    }
 
     moe_had(inter, gate_out_buf_.get(), inter, 1, mt.dn_suh_off);
-    moe_gemv(inter, D, mt.dn_off_tab_off, mt.dn_bits_tab_off, mt.dn_svh_off, down_out_buf_.get(), D);
+    moe_gemv(inter, D, mt.dn_off_tab_off, mt.dn_bits_tab_off, mt.dn_svh_off, down_out_buf_.get(), D, mt.dn_bits_u);
 
     P16 red{};
     red.u[0] = M; red.u[1] = D; red.u[2] = top_k; red.u[3] = 0; red.u[4] = 0; red.u[5] = 0;
     red.u[6] = 0; red.u[7] = 0; red.u[8] = 1;
-    ctx_.record_dispatch("moe_reduce", red.u, sizeof(red.u), M, 1, 1,
+    ctx_.record_dispatch("moe_reduce", red.u, sizeof(red.u), 16, M, 1,
                          {{down_out_buf_.get(), 0}, {router_w_buf_.get(), 0}, {moe_out_buf_.get(), 0},
                           {sh_down_buf_.get(), 0}, {sh_logit_buf_.get(), 0}});
     });
@@ -1438,13 +1579,42 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
 void Model::forward_ple(uint32_t M) {
     const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
 
-    P16 pg{};
-    pg.u[0] = M; pg.u[1] = ple_chunk_rows_; pg.u[3] = 0; pg.u[4] = ple_max_valid_row_;
-    std::vector<BufferBinding> pb;
-    for (int i = 0; i < 14; ++i) pb.push_back({ple_table_bufs_[size_t(i)].get(), 0});
-    pb.push_back({ngram_ids_buf_.get(), 0});
-    pb.push_back({ple_emb_buf_.get(), 0});
-    ctx_.record_dispatch("ple_gather", pg.u, sizeof(pg.u), M, 16, 1, pb);
+    if (ple_ssd_ready_) {
+        const size_t emb_floats = size_t(M) * uint32_t(cfg.ple_embed_dim);
+        ple_host_stage_.resize(emb_floats);
+        const uint8_t* base = ple_pack_mmap_->data;
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t h = 0; h < 16u; ++h) {
+                uint32_t row = last_ngram_rows_[size_t(m) * 16u + h];
+                uint32_t words[64];
+                if (row < ple_max_valid_row_) {
+                    uint32_t chunk = row / ple_chunk_rows_;
+                    uint32_t loc = row % ple_chunk_rows_;
+                    const uint8_t* src = base + ple_chunk_file_off_[chunk] + uint64_t(loc) * 256ull;
+                    std::memcpy(words, src, 256);
+                } else {
+                    std::memset(words, 0, sizeof(words));
+                }
+                uint32_t* dst = reinterpret_cast<uint32_t*>(ple_host_stage_.data() + (size_t(m) * 16u + h) * 128u);
+                for (uint32_t w = 0; w < 64u; ++w) {
+                    dst[2u * w] = (words[w] & 0xffffu) << 16;
+                    dst[2u * w + 1u] = (words[w] >> 16) << 16;
+                }
+            }
+        }
+        if (ple_emb_buf_->mapped)
+            std::memcpy(ple_emb_buf_->mapped, ple_host_stage_.data(), emb_floats * 4ull);
+        else
+            ctx_.upload(*ple_emb_buf_, ple_host_stage_.data(), emb_floats * 4ull);
+    } else {
+        P16 pg{};
+        pg.u[0] = M; pg.u[1] = ple_chunk_rows_; pg.u[3] = 0; pg.u[4] = ple_max_valid_row_;
+        std::vector<BufferBinding> pb;
+        for (int i = 0; i < 14; ++i) pb.push_back({ple_table_bufs_[size_t(i)].get(), 0});
+        pb.push_back({ngram_ids_buf_.get(), 0});
+        pb.push_back({ple_emb_buf_.get(), 0});
+        ctx_.record_dispatch("ple_gather", pg.u, sizeof(pg.u), M, 16, 1, pb);
+    }
 
     exl3_linear(ple_w_.key_proj, ple_emb_buf_.get(), 0, uint32_t(cfg.ple_embed_dim),
                 ple_key_buf_.get(), 0, H * D, M);
@@ -1552,7 +1722,8 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
     if (has_ple_) {
         std::vector<uint32_t> rows;
         compute_ngram_rows(ids_chunk, past_len, M, rows);
-        ctx_.upload(*ngram_ids_buf_, rows.data(), rows.size() * 4);
+        if (!ple_ssd_ready_) ctx_.upload(*ngram_ids_buf_, rows.data(), rows.size() * 4);
+        last_ngram_rows_ = std::move(rows);
     }
     std::vector<uint32_t> tids(M);
     for (uint32_t i = 0; i < M; ++i) tids[i] = uint32_t(ids_chunk[i]);
@@ -2074,8 +2245,13 @@ std::vector<float> Model::debug_read_vec(int which, uint32_t count) const {
 }
 
 std::vector<uint32_t> Model::debug_read_ple_u32(int chunk, uint64_t word_off, uint32_t count) const {
-    Model* self = const_cast<Model*>(this);
     std::vector<uint32_t> out(count, 0);
+    if (ple_ssd_ready_) {
+        const uint8_t* src = ple_pack_mmap_->data + ple_chunk_file_off_[size_t(chunk)] + word_off * 4ull;
+        std::memcpy(out.data(), src, size_t(count) * 4ull);
+        return out;
+    }
+    Model* self = const_cast<Model*>(this);
     self->ctx_.download(*ple_table_bufs_[size_t(chunk)], out.data(), uint64_t(count) * 4ull, word_off * 4ull);
     return out;
 }

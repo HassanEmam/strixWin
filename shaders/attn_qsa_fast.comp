@@ -1,0 +1,113 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Sparse/causal GQA partial attention over a KV split (hd = 256, 4-token QSA blocks).
+// WG = 256 threads (8 waves); thread tid owns output dim d = tid. Grid: (M, nq, KV_SPLIT).
+// Partials per (m, h, s): [acc[0..255], m_run, l_run] floats at stride u13, packed via floatBitsToUint in b6.
+// Push: u0=M, u1=nq, u2=nk, u3=hd(256), u4=past_len, u5=q_off, u6=gate_off, u7=k_off, u8=v_off, u9=out_off,
+//       u10=mask_word_off, u11=mask_words_per_row, u12=use_sparse, u13=part_stride_floats, u14=KV_SPLIT.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b5);
+DECL_RW_BUF(6, b6);
+
+layout(local_size_x = 256) in;
+shared float sh_q[256];
+shared float sh_sc[32];
+shared float sh_p[32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint m = gl_WorkGroupID.x, h = gl_WorkGroupID.y, s = gl_WorkGroupID.z;
+    uint nq = p.u1, nk = p.u2, hd = p.u3, kvs = max(1u, p.u14);
+    uint abs_pos = p.u4 + m;
+    uint mask_words = p.u11;
+    uint nb_q = (abs_pos + 1u) / 4u;
+    float sm_scale = inversesqrt(float(hd));
+    uint kvh = h / (nq / nk);
+    uint q_base = p.u5 + (m * nq + h) * hd;
+
+    sh_q[tid] = uintBitsToFloat(b0.data[q_base + tid]);
+    barrier();
+
+    uint ntiles = (abs_pos + 32u) / 32u;
+    uint tiles_per_split = (ntiles + kvs - 1u) / kvs;
+    uint t_begin = s * tiles_per_split;
+    uint t_end = min(ntiles, t_begin + tiles_per_split);
+
+    float m_run = -1e30f, l_run = 0.0f, acc = 0.0f;
+
+    for (uint tile = t_begin; tile < t_end; ++tile) {
+        uint t_base = tile * 32u;
+        for (uint kk = 0; kk < 4u; ++kk) {
+            uint j = wave + 8u * kk;
+            uint tkey = t_base + j;
+            bool allow = (tkey <= abs_pos);
+            if (allow && p.u12 != 0u) {
+                uint blk = tkey >> 2u;
+                if (blk < nb_q) {
+                    uint word = b5.data[p.u10 + m * mask_words + (blk >> 5u)];
+                    if (((word >> (blk & 31u)) & 1u) == 0u) allow = false;
+                }
+            }
+            float sc_sum = 0.0f;
+            if (allow) {
+                uint kl = p.u7 + (tkey * nk + kvh) * hd + lane;
+                float k0 = uintBitsToFloat(b2.data[kl]);
+                float k1 = uintBitsToFloat(b2.data[kl + 32u]);
+                float k2 = uintBitsToFloat(b2.data[kl + 64u]);
+                float k3 = uintBitsToFloat(b2.data[kl + 96u]);
+                float k4 = uintBitsToFloat(b2.data[kl + 128u]);
+                float k5 = uintBitsToFloat(b2.data[kl + 160u]);
+                float k6 = uintBitsToFloat(b2.data[kl + 192u]);
+                float k7 = uintBitsToFloat(b2.data[kl + 224u]);
+                float v = k0 * sh_q[lane] + k1 * sh_q[lane + 32u] + k2 * sh_q[lane + 64u] + k3 * sh_q[lane + 96u]
+                        + k4 * sh_q[lane + 128u] + k5 * sh_q[lane + 160u] + k6 * sh_q[lane + 192u] + k7 * sh_q[lane + 224u];
+                v += subgroupShuffleXor(v, 1u);
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 4u);
+                v += subgroupShuffleXor(v, 8u);
+                v += subgroupShuffleXor(v, 16u);
+                sc_sum = v * sm_scale;
+            }
+            if (lane == 0u) sh_sc[j] = allow ? sc_sum : -1e30f;
+        }
+        barrier();
+
+        float tmax = -1e30f;
+        for (uint jj = 0; jj < 32u; ++jj) tmax = max(tmax, sh_sc[jj]);
+        float m_new = max(m_run, tmax);
+        float alpha = (m_run > -1e20f) ? exp(m_run - m_new) : 0.0f;
+        if (tid < 32u) {
+            sh_p[tid] = (sh_sc[tid] > -1e20f && m_new > -1e20f) ? exp(sh_sc[tid] - m_new) : 0.0f;
+        }
+        barrier();
+
+        float lacc = 0.0f;
+        acc *= alpha;
+        for (uint jj = 0; jj < 32u; ++jj) {
+            float pj = sh_p[jj];
+            lacc += pj;
+            if (pj != 0.0f) {
+                uint vb = p.u8 + ((t_base + jj) * nk + kvh) * hd;
+                acc += pj * uintBitsToFloat(b3.data[vb + tid]);
+            }
+        }
+        l_run = l_run * alpha + lacc;
+        m_run = m_new;
+    }
+
+    uint pbase = ((m * nq + h) * kvs + s) * p.u13;
+    b6.data[pbase + tid] = floatBitsToUint(acc);
+    if (tid == 0u) {
+        b6.data[pbase + 256u] = floatBitsToUint(m_run);
+        b6.data[pbase + 257u] = floatBitsToUint(l_run);
+    }
+}

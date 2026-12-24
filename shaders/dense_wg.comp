@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// K-parallel FP32 dense GEMV: one 128-thread workgroup per (col, row m).
+// Grid: gx = N, gy = M. Push: u0=M, u1=K, u2=N, u3=in_off, u4=w_off, u5=out_off, u6=in_stride, u7=out_stride, u8=w_stride.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 128) in;
+shared float sh_red[4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint K = p.u1, N = p.u2;
+    if (col >= N || m >= p.u0) return;
+
+    uint w_stride = p.u8 != 0u ? p.u8 : N;
+    float acc = 0.0f;
+    for (uint k = tid; k < K; k += 128u) {
+        float xv = uintBitsToFloat(b0.data[p.u3 + m * p.u6 + k]);
+        float wv = uintBitsToFloat(b1.data[p.u4 + k * w_stride + col]);
+        acc += xv * wv;
+    }
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    acc += subgroupShuffleXor(acc, 4u);
+    acc += subgroupShuffleXor(acc, 8u);
+    acc += subgroupShuffleXor(acc, 16u);
+    if ((tid & 31u) == 0u) sh_red[tid >> 5u] = acc;
+    barrier();
+    if (tid == 0u) {
+        float sum = (sh_red[0] + sh_red[1u]) + (sh_red[2u] + sh_red[3u]);
+        b2.data[p.u5 + m * p.u7 + col] = floatBitsToUint(sum);
+    }
+}

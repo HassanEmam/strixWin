@@ -81,6 +81,7 @@ struct HCRef {
 struct MoELayerTables {
     std::shared_ptr<GpuBuffer> trellis_slab;  // one per layer combining gate/up/down trellises
     uint32_t cb = 1;
+    uint32_t gate_bits_u = 0, up_bits_u = 0, dn_bits_u = 0;  // uniform expert bits for projection (0 = mixed per expert)
     uint32_t gate_off_tab_off = 0;  // uint32 offset in meta_u32_buf (descriptor byte offset = *4, 256-aligned)
     uint32_t gate_bits_tab_off = 0;
     uint32_t up_off_tab_off = 0;
@@ -194,6 +195,7 @@ private:
     struct GpuLinearContext {};
 
     void build_or_load_weights(const std::string& pack_cache_dir);
+    void init_ple_ssd_mmap(const std::string& pack_bin_path, const std::string& manifest_path);
     void allocate_runtime_buffers();
     void build_hc_q8_weights();
     void build_draft_q8_weights();
@@ -262,8 +264,14 @@ private:
     std::shared_ptr<GpuBuffer> dense_w_buf_, vec_buf_, embed_bf16_buf_;
     std::shared_ptr<GpuBuffer> meta_u32_buf_, moe_suh_buf_, moe_svh_buf_;
 
-    // PLE 14 buffers
+    // PLE 14 buffers (only allocated in VRAM mode; default streams rows from SSD via read-only mmap)
     std::vector<std::shared_ptr<GpuBuffer>> ple_table_bufs_;
+    bool ple_ssd_mode_ = false;
+    bool ple_ssd_ready_ = false;
+    std::unique_ptr<MappedFile> ple_pack_mmap_;
+    std::array<uint64_t, 14> ple_chunk_file_off_{};
+    std::vector<uint32_t> last_ngram_rows_;
+    std::vector<float> ple_host_stage_;
     uint32_t ple_chunk_rows_ = 12500280;
     uint32_t ple_max_valid_row_ = 0;
 
@@ -294,7 +302,7 @@ private:
     std::shared_ptr<GpuBuffer> streams_buf_, gr_normed_buf_, gr_mixed_buf_, gr_post_buf_;
     std::shared_ptr<GpuBuffer> dm_buf_, t_buf_, wpre_buf_;
     std::shared_ptr<GpuBuffer> hc_fn_q8_buf_, hc_fn_scale_buf_, hc_up_q8_buf_, hc_up_scale_buf_;
-    std::shared_ptr<GpuBuffer> xh_scratch_, zh_scratch_;
+    std::shared_ptr<GpuBuffer> xh_scratch_, zh_scratch_, xh_pair_buf_;
     std::shared_ptr<GpuBuffer> part_scratch_buf_, moe_part_buf_;
     std::shared_ptr<GpuBuffer> tok_ids_buf_;
 
@@ -305,6 +313,7 @@ private:
     // Attention workspaces
     std::shared_ptr<GpuBuffer> qg_buf_, k_in_buf_, v_in_buf_, q_out_buf_, attn_gate_buf_;
     std::shared_ptr<GpuBuffer> attn_o_buf_, idx_qk_buf_, idx_q_buf_, block_mask_buf_, score_scratch_buf_;
+    std::shared_ptr<GpuBuffer> qsa_part_buf_;
 
     // MoE workspaces
     std::shared_ptr<GpuBuffer> moe_sorted_buf_, moe_gdesc_buf_;

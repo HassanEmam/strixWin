@@ -14,10 +14,10 @@ in this repository. Only `vulkan-1.dll`, `WS2_32.dll`, and Windows/MSVC C runtim
   - Visual Studio 2022 Build Tools / Community with MSVC C++ workload (`vcvars64.bat`)
   - CMake (>= 3.25) and Ninja
   - Vulkan SDK (`C:\VulkanSDK\1.4.357.0` by default; provides `glslc.exe` and `vulkan-1.lib`/`Include`)
-- **GPU memory**: Cyber-Frost with the BF16 PLE n-gram table resident needs ~70 GB VRAM (PLE is ~41 GB, routed EXL3 experts
-  ~20 GB, pre-decoded non-expert FP16 `W_eff` ~4.6 GB, plus KV/state buffers). Designed for Strix Halo unified-memory setups
-  where most RAM is carved out to the GPU (~96 GiB carve-out, ~91 GiB Vulkan budget). System RAM ~32 GB is sufficient because
-  PLE lives in VRAM, not OS RAM.
+- **GPU memory**: By default the ~45 GB PLE n-gram tables are **not** loaded into VRAM — they stream from SSD on demand
+  (read-only memory-mapped `weights.pack`, gathered per token on CPU into a small GPU staging buffer). Peak GPU dedicated memory
+  during load is **~25.5 GB** (down from ~67.7 GB when PLE was VRAM-resident). Setting `STRIXWIN_PLE_VRAM=1` restores the old
+  VRAM-resident PLE mode (~67.7 GB peak GPU). PLE is never resident in OS RAM either; Windows demand-pages rows from SSD.
 
 ## Build
 
@@ -70,9 +70,14 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).
   - `STRIXWIN_DRAFT_VOCAB` note: sibling default `65536` (`EXL3_MTP_DRAFT_VOCAB`) was A/B tested on Cyber-Frost and lowered D=2 draft
     acceptance (~0.59 vs ~0.64), so `98304` remains the default here.
+  - `STRIXWIN_PLE_VRAM=1`: load the ~45 GB PLE n-gram tables into VRAM and run GPU `ple_gather` (opt-in for A/B; default is SSD mmap streaming).
+  - `STRIXWIN_OLD_QSA=1`: use legacy `qsa_select` and `attn_qsa` for decode/verify (default uses `qsa_select_fast` and `attn_qsa_fast`+merge for `M <= 8`).
+  - `STRIXWIN_OLD_DENSE=1`: use legacy dense paths for all dense linear ops (default `dense_wg` for `M<=16, N<=64` and `dense_small` for `M>16, N<=2048`).
+  - `STRIXWIN_OLD_PAIR=1`: disable gate+up+silu pair fusion (default on for shared expert at `M<=4` and routed MoE at `M<16` with uniform bits).
   - `STRIXWIN_TRACE=1`: record per-section GPU timestamps inside one command buffer and print aggregated section times for the chunk.
-- First run builds a cached pack (`pack_cache\weights.pack` ~67 GB, `manifest.json` tag `strixwin-v3-weff-...`) in ~3 minutes;
-  subsequent starts load weights from the pack in ~55-60 seconds.
+- First run builds a cached pack (`pack_cache\weights.pack` ~67 GB on SSD, `manifest.json` tag `strixwin-v3-weff-...`); PLE remains in
+  that SSD file for demand-paged mmap. Subsequent starts load/upload only non-PLE weights (~22 GB) and start in **~25–34 s**
+  (measured server `/health` ready in **24.3 s**; full model load 33.7 s).
 
 ### Endpoints
 
@@ -92,7 +97,53 @@ CLI one-shot generation:
 
 ## Measured Performance (Windows 11, Strix Halo 8060S)
 
-### Latest pass: Crucible / other Strix Halo EXL3 engine research ports
+### Latest pass: decode kernel fusion, fast QSA, and SSD-streamed PLE
+
+Applied concepts from Crucible (multi-matrix / fused `Lin` GEMV, eliminating separate epilogue passes, parallel top-k instead of
+serial selection loops) and sibling `exllamav3-amd` (skinny dense projections, avoiding tiny-matrix split-K overhead):
+
+- **Wave trellis GEMV v2**: original row-major tile order (column-block-major CBM repack was A/B tested and **slower** on this driver,
+  so no pack rebuild) with LDS-staged `xh` 32-tile chunks and compile-time bit-width specialization (`exl3_gemv_wave_b3/b4/b6`,
+  `moe_expert_gemv_wave_b3/b4/b6` for uniform-bit MoE projections, plus generic runtime-bit LDS versions). Measured isolated GEMV
+  throughput ~180–226 GB/s (`lm_head` K6 1.69 ms at ~226 GB/s). Tuned K-splits: non-expert `N<=1024` uses `ks=min(16,max(4,kt/8))`,
+  `N>=8192` uses 4, else 8; MoE wave uses `ks=8` for `K=2048` and `ks=2` for `K<=512`.
+- **Gate+up+silu pair fusion**: `had_in_pair` + `exl3_gemv_wave_pair_b*` + `sum_had_pair_silu` (shared expert, `M<=4`) and
+  `moe_had_in_gu` + `moe_expert_gemv_wave_gu_b*` + `moe_sum_had_gu_silu` (routed MoE, `M<16`, uniform expert bits). Cuts 7 serial
+  dispatches to 3 per pair. Verified partials/`moe_xh` bit-identical and final output `relL2 ≈ 8e-8` (1 fp32 ULP) in `test_pair_fusion`.
+- **Fast QSA decode/verify**: `qsa_select_fast` (coalesced `uvec4` pooled-key loads, wave-per-block dot products, exact 32-step binary-search
+  top-k with smallest-index tie-break — replaces old 512-iteration ~4,600-barrier loop past 2K context) and `attn_qsa_fast` +
+  `attn_qsa_merge` (256 threads, 4 KV splits per query head, coalesced K loads, skips unselected blocks and zero-weight V loads).
+  Output is **bit-identical across plain vs verify rows** at the same query position; `qsa_select_fast` bitmask words match `qsa_select`
+  bit-exactly in `test_fast_decode`. Prefill (`M > 8`) still uses legacy `attn_qsa`.
+- **Small dense projections and parallel grids**: `dense_wg` (one 128-thread WG per output column) for `M<=16, N<=64` — measured
+  **3.6 µs vs 43 µs** for N=32 (`dense_small`) and 22.7 µs for old split-K; N=1 in 2.9 µs. `dense_small` kept for `M>16, N<=2048`
+  (prefill router 0.25 ms vs 1.36 ms old loop). `moe_reduce` and `gr_apply` parallelized over column blocks (math per element unchanged).
+- **PLE n-gram tables streamed from SSD instead of VRAM** (default): 45 GB PLE tables are read via read-only memory mapping of
+  `weights.pack` (OS demand paging from SSD) and gathered per token on CPU into `ple_emb_buf_`. Bit-exact `ple_emb` and full
+  248,320 logits vs VRAM PLE (`test_ple_stream`).
+
+Verified results on the GPU free of external model servers:
+
+| Metric | Baseline (`7cbafad` / earlier pass) | Current verified | Conditions |
+|---|---|---|---|
+| Plain greedy decode (6-prompt mean, 64 tok, interleaved A/B) | 25.01 tok/s | **37.56 tok/s** | Interleaved P/D2/D3 per prompt, `avg_bg_cores=0.64` |
+| **MTP greedy decode `D=2` (6-prompt mean, 2 reps)** | 31.60 tok/s | **47.43 tok/s** (**12/12 exact vs plain**) | Same interleaved A/B run (`ab_decode 64 2000`) |
+| **MTP greedy decode `D=3` (6-prompt mean, 2 reps)** | 24.51 tok/s | **47.81 tok/s** (**12/12 exact vs plain**) | Same interleaved A/B run |
+| Prefill `L=512` / `L=1024` (`test_grouped`, SSD PLE default) | 195.2 / 187.9 tok/s | **397.7 / 371.6 tok/s** (grouped; `max_abs_diff = 0` on all 4 checks) | Also 419.4 / 392.8 tok/s measured with VRAM PLE earlier in pass |
+| Peak GPU dedicated memory during load (`PLE` SSD vs VRAM) | 67.67 GB | **25.51 GB** | Measured via GPU Adapter Dedicated Usage counters |
+| Pack load time (`Model::load` from cache) | 68.74 s | **33.74 s** (HTTP `/health` ready in **24.3 s**) | SSD PLE skips reading/uploading 45 GB PLE |
+| PLE SSD gather vs VRAM GPU `ple_gather` | — | **bit-exact** (`ple_emb` 32,768 values and 248,320 logits: `0` bit diffs) | `test_ple_stream` A/B in separate processes |
+
+- The **≥40 tok/s decode target is met** (MTP `D=2` 47.43 tok/s and `D=3` 47.81 tok/s multi-prompt means; plain decode 37.56 tok/s).
+  The **≥2000 tok/s prefill target is still unmet** (~372–419 tok/s at 512-row chunks; needs WMMA EXL3 GEMM and larger prefill chunks).
+- Passed on this code: `test_core`, `test_decode_kernels`, `test_gemm_t64`, `test_ported_kernels`, `test_pair_fusion`,
+  `test_fast_decode`, `test_gpu`, `test_grouped`, and `tools/test_http.py` against `strixwin.exe serve --mtp --max_ctx 8192 --chunk_size 512`
+  (all HTTP checks passed; server stopped cleanly with 0 remaining processes). `dumpbin /dependents` lists only `vulkan-1.dll`,
+  `WS2_32.dll`, `KERNEL32.dll`, MSVC/UCRT. Note on running tests: run GPU test processes **one at a time** (avoid parallel GPU jobs
+  or launching 6+ short-lived Vulkan test processes back-to-back without pauses — that triggered recoverable WDDM `0x141` TDR resets
+  on this machine's `amdkmdag` driver, without reboots; long-lived single processes all completed cleanly).
+
+### Previous pass: Crucible / other Strix Halo EXL3 engine research ports (`2f5eafd`)
 
 Researched [Yamz-Labs/kyojin](https://github.com/Yamz-Labs/kyojin/tree/main/exllamav3),
 [jaedync/crucible-strix-halo](https://github.com/jaedync/crucible-strix-halo) (native C++/HIP Qwen4 EXL3 engine),
@@ -137,11 +188,9 @@ Accuracy & exactness for the new wave build: partials match `exl3_gemv_fast` to 
 `test_mtp 96` gave **6/6 exact vs plain on both D=2 and D=3**; fixed-prompt logits vs `7cbafad` default have **cosine 0.9973** with top-1
 `11751` (`' Paris'`) and **top-5 5/5** overlap. Plain greedy token IDs can differ from `7cbafad` on a few prompts because wave GEMV uses a
 different (fixed per-row) FP32 summation partition over trellis weights rather than FP16-rounded `W_eff` (greedy outputs remain coherent).
-`test_core`, `test_gpu`, `test_decode_kernels`, `test_ported_kernels`, and `test_gemm_t64` all passed, and `dumpbin /dependents` lists only
-`vulkan-1.dll`, `WS2_32.dll`, Win32/CRT. **HTTP functional suite on this exact commit was not re-run to completion**: an external
-`exllamav3-amd\serve_model.py` process (port 8090, holding ~25 GB GPU memory) was concurrently loading/serving a second model on the GPU,
-preventing our server from finishing pack load within the 240 s health window (server cleanup verified 0 remaining processes; HTTP server
-code itself is unchanged from the passing `7cbafad` run, and full-model `test_mtp` and `test_grouped` passed on this code).
+`test_core`, `test_gpu`, `test_decode_kernels`, `test_ported_kernels`, and `test_gemm_t64` all passed on that commit, and `dumpbin /dependents`
+lists only `vulkan-1.dll`, `WS2_32.dll`, Win32/CRT. HTTP suite was deferred on `2f5eafd` due to an external server on the GPU and has since
+been run and passed on the latest pass above.
 
 **Wall-clock throughput caveat (machine heavily contended this session)**: clean wall-clock throughput could not be re-measured after
 ~10:30 local because external background jobs (Chrome, Python, `omp`, `backgrounddownload`, Taskmgr) were consuming **~4 to ~14 non-idle CPU

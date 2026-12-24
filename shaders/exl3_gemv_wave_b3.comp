@@ -1,0 +1,194 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b_lut);
+
+layout(local_size_x = 256) in;
+shared float sh_x[2048];
+
+float mcg_fast(uint w) {
+    uint y = ((w * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+    f16vec2 hv = f16vec2(unpackHalf2x16(y));
+    float16_t s = hv.x + hv.y;
+    return float(s);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint q = lane & 3u;
+    uint r0 = 2u * q;
+    uint M = min(p.u0, 4u), K = p.u1, N = p.u2;
+    uint cb = p.u11;
+    uint tr_off = p.u5, x_off = p.u6, part_off = p.u7;
+    uint x_stride = p.u10 != 0u ? p.u10 : K;
+    uint nt_stride = p.u9 != 0u ? p.u9 : (N / 16u);
+    uint b = gl_WorkGroupID.x * 8u + wave;
+    uint W = 24u;
+    uint kt_count = K / 16u;
+    uint KSPLIT = max(1u, p.u4);
+    uint kt_per_split = (kt_count + KSPLIT - 1u) / KSPLIT;
+    uint kt_start = gl_WorkGroupID.y * kt_per_split;
+    uint kt_end = min(kt_count, kt_start + kt_per_split);
+    int sbit = int((8u * lane + 1u) * 3u) - 16;
+    int dw = (sbit - 1 >= 0) ? ((sbit - 1) / 32) : (-((32 - sbit) / 32));
+    int Tw = int(W);
+    int d0i = ((dw % Tw) + Tw) % Tw;
+    uint d0 = uint(d0i);
+    uint d1 = d0 + 1u; if (d1 >= W) d1 -= W;
+    uint d2 = d0 + 2u; if (d2 >= W) d2 -= W;
+    uint s32_c = uint(32 - (sbit - dw * 32));
+    float acc0_0 = 0.0f, acc0_1 = 0.0f;
+    float acc1_0 = 0.0f, acc1_1 = 0.0f;
+    float acc2_0 = 0.0f, acc2_1 = 0.0f;
+    float acc3_0 = 0.0f, acc3_1 = 0.0f;
+    uint r0_0 = 0u, r0_1 = 0u, r0_2 = 0u;
+    uint r1_0 = 0u, r1_1 = 0u, r1_2 = 0u;
+    uint r2_0 = 0u, r2_1 = 0u, r2_2 = 0u;
+    uint r3_0 = 0u, r3_1 = 0u, r3_2 = 0u;
+    uint b_ld = min(b, nt_stride - 1u);
+    for (uint cb0 = kt_start; cb0 < kt_end; cb0 += 32u) {
+        uint ce = min(kt_end, cb0 + 32u);
+        uint span16 = (ce - cb0) * 16u;
+        for (uint i = tid; i < M * 512u; i += 256u) {
+            uint mm = i >> 9u; uint rem = i & 511u;
+            uint ridx = (rem < span16) ? rem : (span16 - 1u);
+            sh_x[i] = uintBitsToFloat(b1.data[x_off + mm * x_stride + cb0 * 16u + ridx]);
+        }
+        barrier();
+        r0_0 = b0.data[(tr_off + (min(cb0 + 0u, kt_end - 1u) * nt_stride + b_ld) * W) + d0]; r0_1 = b0.data[(tr_off + (min(cb0 + 0u, kt_end - 1u) * nt_stride + b_ld) * W) + d1]; r0_2 = b0.data[(tr_off + (min(cb0 + 0u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+        r1_0 = b0.data[(tr_off + (min(cb0 + 1u, kt_end - 1u) * nt_stride + b_ld) * W) + d0]; r1_1 = b0.data[(tr_off + (min(cb0 + 1u, kt_end - 1u) * nt_stride + b_ld) * W) + d1]; r1_2 = b0.data[(tr_off + (min(cb0 + 1u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+        r2_0 = b0.data[(tr_off + (min(cb0 + 2u, kt_end - 1u) * nt_stride + b_ld) * W) + d0]; r2_1 = b0.data[(tr_off + (min(cb0 + 2u, kt_end - 1u) * nt_stride + b_ld) * W) + d1]; r2_2 = b0.data[(tr_off + (min(cb0 + 2u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+        r3_0 = b0.data[(tr_off + (min(cb0 + 3u, kt_end - 1u) * nt_stride + b_ld) * W) + d0]; r3_1 = b0.data[(tr_off + (min(cb0 + 3u, kt_end - 1u) * nt_stride + b_ld) * W) + d1]; r3_2 = b0.data[(tr_off + (min(cb0 + 3u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+        for (uint t = cb0; t < ce; t += 4u) {
+            uint n0_0 = b0.data[(tr_off + (min(t + 4u, kt_end - 1u) * nt_stride + b_ld) * W) + d0], n0_1 = b0.data[(tr_off + (min(t + 4u, kt_end - 1u) * nt_stride + b_ld) * W) + d1], n0_2 = b0.data[(tr_off + (min(t + 4u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+            uint n1_0 = b0.data[(tr_off + (min(t + 5u, kt_end - 1u) * nt_stride + b_ld) * W) + d0], n1_1 = b0.data[(tr_off + (min(t + 5u, kt_end - 1u) * nt_stride + b_ld) * W) + d1], n1_2 = b0.data[(tr_off + (min(t + 5u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+            uint n2_0 = b0.data[(tr_off + (min(t + 6u, kt_end - 1u) * nt_stride + b_ld) * W) + d0], n2_1 = b0.data[(tr_off + (min(t + 6u, kt_end - 1u) * nt_stride + b_ld) * W) + d1], n2_2 = b0.data[(tr_off + (min(t + 6u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+            uint n3_0 = b0.data[(tr_off + (min(t + 7u, kt_end - 1u) * nt_stride + b_ld) * W) + d0], n3_1 = b0.data[(tr_off + (min(t + 7u, kt_end - 1u) * nt_stride + b_ld) * W) + d1], n3_2 = b0.data[(tr_off + (min(t + 7u, kt_end - 1u) * nt_stride + b_ld) * W) + d2];
+            if (t + 0u < ce) {
+            uint a0_0 = (s32_c == 0u) ? r0_1 : ((r0_1 >> s32_c) | (r0_0 << (32u - s32_c)));
+            uint a1_0 = (s32_c == 0u) ? r0_2 : ((r0_2 >> s32_c) | (r0_1 << (32u - s32_c)));
+            uint st_0_0 = (a0_0 >> 16u) & 0xffffu;
+            float wv_0_0 = (cb == 1u) ? mcg_fast(st_0_0) : decode_cb(st_0_0, int(cb));
+            uint st_0_1 = (a0_0 >> 13u) & 0xffffu;
+            float wv_0_1 = (cb == 1u) ? mcg_fast(st_0_1) : decode_cb(st_0_1, int(cb));
+            uint st_0_2 = (a0_0 >> 10u) & 0xffffu;
+            float wv_0_2 = (cb == 1u) ? mcg_fast(st_0_2) : decode_cb(st_0_2, int(cb));
+            uint st_0_3 = (a0_0 >> 7u) & 0xffffu;
+            float wv_0_3 = (cb == 1u) ? mcg_fast(st_0_3) : decode_cb(st_0_3, int(cb));
+            uint st_0_4 = (a0_0 >> 4u) & 0xffffu;
+            float wv_0_4 = (cb == 1u) ? mcg_fast(st_0_4) : decode_cb(st_0_4, int(cb));
+            uint st_0_5 = (a0_0 >> 1u) & 0xffffu;
+            float wv_0_5 = (cb == 1u) ? mcg_fast(st_0_5) : decode_cb(st_0_5, int(cb));
+            uint st_0_6 = ((a1_0 >> 30u) | (a0_0 << 2u)) & 0xffffu;
+            float wv_0_6 = (cb == 1u) ? mcg_fast(st_0_6) : decode_cb(st_0_6, int(cb));
+            uint st_0_7 = ((a1_0 >> 27u) | (a0_0 << 5u)) & 0xffffu;
+            float wv_0_7 = (cb == 1u) ? mcg_fast(st_0_7) : decode_cb(st_0_7, int(cb));
+            if (true) { uint bx = 0u*512u + ((t - cb0 + 0u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc0_0 += wv_0_0*x00 + wv_0_1*x01 + wv_0_2*x10 + wv_0_3*x11; acc0_1 += wv_0_4*x00 + wv_0_5*x01 + wv_0_6*x10 + wv_0_7*x11; }
+            if (M >= 2u) { uint bx = 1u*512u + ((t - cb0 + 0u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc1_0 += wv_0_0*x00 + wv_0_1*x01 + wv_0_2*x10 + wv_0_3*x11; acc1_1 += wv_0_4*x00 + wv_0_5*x01 + wv_0_6*x10 + wv_0_7*x11; }
+            if (M >= 3u) { uint bx = 2u*512u + ((t - cb0 + 0u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc2_0 += wv_0_0*x00 + wv_0_1*x01 + wv_0_2*x10 + wv_0_3*x11; acc2_1 += wv_0_4*x00 + wv_0_5*x01 + wv_0_6*x10 + wv_0_7*x11; }
+            if (M >= 4u) { uint bx = 3u*512u + ((t - cb0 + 0u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc3_0 += wv_0_0*x00 + wv_0_1*x01 + wv_0_2*x10 + wv_0_3*x11; acc3_1 += wv_0_4*x00 + wv_0_5*x01 + wv_0_6*x10 + wv_0_7*x11; }
+            }
+            if (t + 1u < ce) {
+            uint a0_1 = (s32_c == 0u) ? r1_1 : ((r1_1 >> s32_c) | (r1_0 << (32u - s32_c)));
+            uint a1_1 = (s32_c == 0u) ? r1_2 : ((r1_2 >> s32_c) | (r1_1 << (32u - s32_c)));
+            uint st_1_0 = (a0_1 >> 16u) & 0xffffu;
+            float wv_1_0 = (cb == 1u) ? mcg_fast(st_1_0) : decode_cb(st_1_0, int(cb));
+            uint st_1_1 = (a0_1 >> 13u) & 0xffffu;
+            float wv_1_1 = (cb == 1u) ? mcg_fast(st_1_1) : decode_cb(st_1_1, int(cb));
+            uint st_1_2 = (a0_1 >> 10u) & 0xffffu;
+            float wv_1_2 = (cb == 1u) ? mcg_fast(st_1_2) : decode_cb(st_1_2, int(cb));
+            uint st_1_3 = (a0_1 >> 7u) & 0xffffu;
+            float wv_1_3 = (cb == 1u) ? mcg_fast(st_1_3) : decode_cb(st_1_3, int(cb));
+            uint st_1_4 = (a0_1 >> 4u) & 0xffffu;
+            float wv_1_4 = (cb == 1u) ? mcg_fast(st_1_4) : decode_cb(st_1_4, int(cb));
+            uint st_1_5 = (a0_1 >> 1u) & 0xffffu;
+            float wv_1_5 = (cb == 1u) ? mcg_fast(st_1_5) : decode_cb(st_1_5, int(cb));
+            uint st_1_6 = ((a1_1 >> 30u) | (a0_1 << 2u)) & 0xffffu;
+            float wv_1_6 = (cb == 1u) ? mcg_fast(st_1_6) : decode_cb(st_1_6, int(cb));
+            uint st_1_7 = ((a1_1 >> 27u) | (a0_1 << 5u)) & 0xffffu;
+            float wv_1_7 = (cb == 1u) ? mcg_fast(st_1_7) : decode_cb(st_1_7, int(cb));
+            if (true) { uint bx = 0u*512u + ((t - cb0 + 1u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc0_0 += wv_1_0*x00 + wv_1_1*x01 + wv_1_2*x10 + wv_1_3*x11; acc0_1 += wv_1_4*x00 + wv_1_5*x01 + wv_1_6*x10 + wv_1_7*x11; }
+            if (M >= 2u) { uint bx = 1u*512u + ((t - cb0 + 1u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc1_0 += wv_1_0*x00 + wv_1_1*x01 + wv_1_2*x10 + wv_1_3*x11; acc1_1 += wv_1_4*x00 + wv_1_5*x01 + wv_1_6*x10 + wv_1_7*x11; }
+            if (M >= 3u) { uint bx = 2u*512u + ((t - cb0 + 1u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc2_0 += wv_1_0*x00 + wv_1_1*x01 + wv_1_2*x10 + wv_1_3*x11; acc2_1 += wv_1_4*x00 + wv_1_5*x01 + wv_1_6*x10 + wv_1_7*x11; }
+            if (M >= 4u) { uint bx = 3u*512u + ((t - cb0 + 1u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc3_0 += wv_1_0*x00 + wv_1_1*x01 + wv_1_2*x10 + wv_1_3*x11; acc3_1 += wv_1_4*x00 + wv_1_5*x01 + wv_1_6*x10 + wv_1_7*x11; }
+            }
+            if (t + 2u < ce) {
+            uint a0_2 = (s32_c == 0u) ? r2_1 : ((r2_1 >> s32_c) | (r2_0 << (32u - s32_c)));
+            uint a1_2 = (s32_c == 0u) ? r2_2 : ((r2_2 >> s32_c) | (r2_1 << (32u - s32_c)));
+            uint st_2_0 = (a0_2 >> 16u) & 0xffffu;
+            float wv_2_0 = (cb == 1u) ? mcg_fast(st_2_0) : decode_cb(st_2_0, int(cb));
+            uint st_2_1 = (a0_2 >> 13u) & 0xffffu;
+            float wv_2_1 = (cb == 1u) ? mcg_fast(st_2_1) : decode_cb(st_2_1, int(cb));
+            uint st_2_2 = (a0_2 >> 10u) & 0xffffu;
+            float wv_2_2 = (cb == 1u) ? mcg_fast(st_2_2) : decode_cb(st_2_2, int(cb));
+            uint st_2_3 = (a0_2 >> 7u) & 0xffffu;
+            float wv_2_3 = (cb == 1u) ? mcg_fast(st_2_3) : decode_cb(st_2_3, int(cb));
+            uint st_2_4 = (a0_2 >> 4u) & 0xffffu;
+            float wv_2_4 = (cb == 1u) ? mcg_fast(st_2_4) : decode_cb(st_2_4, int(cb));
+            uint st_2_5 = (a0_2 >> 1u) & 0xffffu;
+            float wv_2_5 = (cb == 1u) ? mcg_fast(st_2_5) : decode_cb(st_2_5, int(cb));
+            uint st_2_6 = ((a1_2 >> 30u) | (a0_2 << 2u)) & 0xffffu;
+            float wv_2_6 = (cb == 1u) ? mcg_fast(st_2_6) : decode_cb(st_2_6, int(cb));
+            uint st_2_7 = ((a1_2 >> 27u) | (a0_2 << 5u)) & 0xffffu;
+            float wv_2_7 = (cb == 1u) ? mcg_fast(st_2_7) : decode_cb(st_2_7, int(cb));
+            if (true) { uint bx = 0u*512u + ((t - cb0 + 2u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc0_0 += wv_2_0*x00 + wv_2_1*x01 + wv_2_2*x10 + wv_2_3*x11; acc0_1 += wv_2_4*x00 + wv_2_5*x01 + wv_2_6*x10 + wv_2_7*x11; }
+            if (M >= 2u) { uint bx = 1u*512u + ((t - cb0 + 2u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc1_0 += wv_2_0*x00 + wv_2_1*x01 + wv_2_2*x10 + wv_2_3*x11; acc1_1 += wv_2_4*x00 + wv_2_5*x01 + wv_2_6*x10 + wv_2_7*x11; }
+            if (M >= 3u) { uint bx = 2u*512u + ((t - cb0 + 2u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc2_0 += wv_2_0*x00 + wv_2_1*x01 + wv_2_2*x10 + wv_2_3*x11; acc2_1 += wv_2_4*x00 + wv_2_5*x01 + wv_2_6*x10 + wv_2_7*x11; }
+            if (M >= 4u) { uint bx = 3u*512u + ((t - cb0 + 2u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc3_0 += wv_2_0*x00 + wv_2_1*x01 + wv_2_2*x10 + wv_2_3*x11; acc3_1 += wv_2_4*x00 + wv_2_5*x01 + wv_2_6*x10 + wv_2_7*x11; }
+            }
+            if (t + 3u < ce) {
+            uint a0_3 = (s32_c == 0u) ? r3_1 : ((r3_1 >> s32_c) | (r3_0 << (32u - s32_c)));
+            uint a1_3 = (s32_c == 0u) ? r3_2 : ((r3_2 >> s32_c) | (r3_1 << (32u - s32_c)));
+            uint st_3_0 = (a0_3 >> 16u) & 0xffffu;
+            float wv_3_0 = (cb == 1u) ? mcg_fast(st_3_0) : decode_cb(st_3_0, int(cb));
+            uint st_3_1 = (a0_3 >> 13u) & 0xffffu;
+            float wv_3_1 = (cb == 1u) ? mcg_fast(st_3_1) : decode_cb(st_3_1, int(cb));
+            uint st_3_2 = (a0_3 >> 10u) & 0xffffu;
+            float wv_3_2 = (cb == 1u) ? mcg_fast(st_3_2) : decode_cb(st_3_2, int(cb));
+            uint st_3_3 = (a0_3 >> 7u) & 0xffffu;
+            float wv_3_3 = (cb == 1u) ? mcg_fast(st_3_3) : decode_cb(st_3_3, int(cb));
+            uint st_3_4 = (a0_3 >> 4u) & 0xffffu;
+            float wv_3_4 = (cb == 1u) ? mcg_fast(st_3_4) : decode_cb(st_3_4, int(cb));
+            uint st_3_5 = (a0_3 >> 1u) & 0xffffu;
+            float wv_3_5 = (cb == 1u) ? mcg_fast(st_3_5) : decode_cb(st_3_5, int(cb));
+            uint st_3_6 = ((a1_3 >> 30u) | (a0_3 << 2u)) & 0xffffu;
+            float wv_3_6 = (cb == 1u) ? mcg_fast(st_3_6) : decode_cb(st_3_6, int(cb));
+            uint st_3_7 = ((a1_3 >> 27u) | (a0_3 << 5u)) & 0xffffu;
+            float wv_3_7 = (cb == 1u) ? mcg_fast(st_3_7) : decode_cb(st_3_7, int(cb));
+            if (true) { uint bx = 0u*512u + ((t - cb0 + 3u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc0_0 += wv_3_0*x00 + wv_3_1*x01 + wv_3_2*x10 + wv_3_3*x11; acc0_1 += wv_3_4*x00 + wv_3_5*x01 + wv_3_6*x10 + wv_3_7*x11; }
+            if (M >= 2u) { uint bx = 1u*512u + ((t - cb0 + 3u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc1_0 += wv_3_0*x00 + wv_3_1*x01 + wv_3_2*x10 + wv_3_3*x11; acc1_1 += wv_3_4*x00 + wv_3_5*x01 + wv_3_6*x10 + wv_3_7*x11; }
+            if (M >= 3u) { uint bx = 2u*512u + ((t - cb0 + 3u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc2_0 += wv_3_0*x00 + wv_3_1*x01 + wv_3_2*x10 + wv_3_3*x11; acc2_1 += wv_3_4*x00 + wv_3_5*x01 + wv_3_6*x10 + wv_3_7*x11; }
+            if (M >= 4u) { uint bx = 3u*512u + ((t - cb0 + 3u))*16u + r0; float x00=sh_x[bx], x01=sh_x[bx+1u], x10=sh_x[bx+8u], x11=sh_x[bx+9u]; acc3_0 += wv_3_0*x00 + wv_3_1*x01 + wv_3_2*x10 + wv_3_3*x11; acc3_1 += wv_3_4*x00 + wv_3_5*x01 + wv_3_6*x10 + wv_3_7*x11; }
+            }
+            r0_0 = n0_0; r0_1 = n0_1; r0_2 = n0_2;
+            r1_0 = n1_0; r1_1 = n1_1; r1_2 = n1_2;
+            r2_0 = n2_0; r2_1 = n2_1; r2_2 = n2_2;
+            r3_0 = n3_0; r3_1 = n3_1; r3_2 = n3_2;
+        }
+        barrier();
+    }
+    acc0_0 += subgroupShuffleXor(acc0_0, 1u); acc0_0 += subgroupShuffleXor(acc0_0, 2u);
+    acc0_1 += subgroupShuffleXor(acc0_1, 1u); acc0_1 += subgroupShuffleXor(acc0_1, 2u);
+    acc1_0 += subgroupShuffleXor(acc1_0, 1u); acc1_0 += subgroupShuffleXor(acc1_0, 2u);
+    acc1_1 += subgroupShuffleXor(acc1_1, 1u); acc1_1 += subgroupShuffleXor(acc1_1, 2u);
+    acc2_0 += subgroupShuffleXor(acc2_0, 1u); acc2_0 += subgroupShuffleXor(acc2_0, 2u);
+    acc2_1 += subgroupShuffleXor(acc2_1, 1u); acc2_1 += subgroupShuffleXor(acc2_1, 2u);
+    acc3_0 += subgroupShuffleXor(acc3_0, 1u); acc3_0 += subgroupShuffleXor(acc3_0, 2u);
+    acc3_1 += subgroupShuffleXor(acc3_1, 1u); acc3_1 += subgroupShuffleXor(acc3_1, 2u);
+    uint col = b * 16u + (lane >> 2u);
+    if (q == 0u && col < N && b < nt_stride) {
+        b2.data[part_off + (gl_WorkGroupID.y * M + 0u) * N + col] = floatBitsToUint(acc0_0);
+        b2.data[part_off + (gl_WorkGroupID.y * M + 0u) * N + col + 8u] = floatBitsToUint(acc0_1);
+        if (M >= 2u) { b2.data[part_off + (gl_WorkGroupID.y * M + 1u) * N + col] = floatBitsToUint(acc1_0); b2.data[part_off + (gl_WorkGroupID.y * M + 1u) * N + col + 8u] = floatBitsToUint(acc1_1); }
+        if (M >= 3u) { b2.data[part_off + (gl_WorkGroupID.y * M + 2u) * N + col] = floatBitsToUint(acc2_0); b2.data[part_off + (gl_WorkGroupID.y * M + 2u) * N + col + 8u] = floatBitsToUint(acc2_1); }
+        if (M >= 4u) { b2.data[part_off + (gl_WorkGroupID.y * M + 3u) * N + col] = floatBitsToUint(acc3_0); b2.data[part_off + (gl_WorkGroupID.y * M + 3u) * N + col + 8u] = floatBitsToUint(acc3_1); }
+    }
+}

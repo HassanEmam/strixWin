@@ -3,6 +3,7 @@
 
 // In-place residual stream update: streams[m, h, d] += post[m, h] * y[m, d]
 // Push: u0 = M, u1 = D, u2 = H, u3 = streams_off, u4 = y_off, u5 = post_off, u6 = y_row_stride
+// Grid: gx = column blocks, gy = M. Bit-identical math per element.
 DECL_RW_BUF(0, b0);
 DECL_RW_BUF(1, b1);
 DECL_RW_BUF(2, b2);
@@ -11,10 +12,10 @@ layout(local_size_x = 128) in;
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint m = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
     uint D = p.u1, H = p.u2;
     if (m >= p.u0) return;
-    for (uint i = tid; i < H * D; i += 128u) {
+    for (uint i = gl_WorkGroupID.x * 128u + tid; i < H * D; i += gl_NumWorkGroups.x * 128u) {
         uint h = i / D;
         float st = uintBitsToFloat(b0.data[p.u3 + m * H * D + i]);
         float pv = uintBitsToFloat(b2.data[p.u5 + m * H + h]);
