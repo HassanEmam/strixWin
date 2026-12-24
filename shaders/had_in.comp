@@ -1,5 +1,6 @@
 #version 460
 #include "common.glsl"
+#include "hadamard.glsl"
 
 // y_had = HAD128(x * suh) per 128-element block.
 // Push: u0 = K, u1 = M, u2 = x_offset_float, u3 = suh_offset_float,
@@ -22,16 +23,8 @@ void main() {
     if (valid) {
         v = uintBitsToFloat(b0.data[p.u2 + m * p.u5 + k]) * uintBitsToFloat(b1.data[p.u3 + k]);
     }
-    sh[tid] = v;
-    barrier();
-    for (int s = 1; s < 128; s <<= 1) {
-        float mine = sh[tid];
-        float other = sh[tid ^ s];
-        barrier();
-        sh[tid] = ((int(tid) & s) == 0) ? (mine + other) : (other - mine);
-        barrier();
-    }
+    HAD128_SHUF(tid, v, sh);
     if (valid) {
-        b2.data[p.u4 + m * p.u6 + k] = floatBitsToUint(sh[tid] * 0.08838834764831845);
+        b2.data[p.u4 + m * p.u6 + k] = floatBitsToUint(v * 0.08838834764831845);
     }
 }

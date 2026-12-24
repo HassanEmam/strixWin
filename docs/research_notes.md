@@ -67,3 +67,43 @@ The repositories and articles below were studied for design choices, pitfalls, a
 3. **Small workgroup grids stall batch-1 kernels.** `gr_tail` originally ran `gx = M = 1` workgroup doing ~768 scalar global loads per thread. Parallelizing across output columns and vectorizing the `post` dot (`gr_post.comp`, `vec4` loads) cut HC mix GPU time from ~19.5 ms to ~6.6 ms per token.
 4. **LDS bank conflicts and inner loop structure matter more than raw FLOPs.** Removing per-weight position recomputation (loop-invariant packed `pk[16]` indices), staging trellis tiles coalesced into LDS, and native `float16_t` MCG decode (with `#extension GL_EXT_shader_explicit_arithmetic_types_float16`) made MoE expert GEMV ~8x faster than the first global-scatter version. For non-expert weights, pre-decoded FP16 `W_eff` with 4 consecutive `uvec4` (64 B) per lane reached **220-237 GB/s** on Strix Halo.
 5. **Lifetime & TDR safety on Windows.** Keeping `VkContext` destroyed after all `GpuBuffer` members avoids `vkDestroyBuffer` on a dead device; Windows TDR registry keys were never modified. The engine caused **zero new bugchecks (`0x119`, Event 41/1001) or GPU resets (`4101`)** across all runs.
+
+## Additional empirical lessons from the decode/prefill optimization pass
+
+6. **Windows `glslc` ignores `#pragma unroll`** on this toolchain (SPIR-V `OpLoopMerge ... None`). Loops indexing `coopmat` arrays or local
+   `acc[i]` arrays stay dynamic and cause stack/local spills or broken LDS `coopMatLoad` fragment reads (PHI merges of `coopmat` values also miscompile).
+   Shaders that must stay in registers use explicit named scalar variables and straight-line macro/Python-expanded code — never `coopmat` arrays or
+   loop-indexed `acc` arrays. Verify with `VK_KHR_pipeline_executable_properties` (`scratchMemUsageInBytes`) and disassembled ISA dumps.
+7. **`VK_KHR_cooperative_matrix` on AMD Windows driver (Vulkan 1.4.367, driver 8389032)**: device exposes `16x16x16` FP16×FP16→FP32 matrices and
+   `coopMatMulAdd` peak measured in a register-only loop is **~44 TFLOP/s**, and conflict-free LDS unit-stride bandwidth is **~20.3 TB/s**, but real GEMM
+   loops were far slower:
+   - LDS `coopMatLoad` from shared arrays was intermittently corrupted/NaN when matrices were in arrays/PHIs; with explicit named variables it was exact.
+   - LDS `coopMatLoad` RowMajor strides 16, 20, 32, 40, 64, 68 all produced exact results, but bank conflicts depend on stride modulo 32 words; stride 32
+     halfs (64 B) caused severe bank conflicts.
+   - Global `coopMatLoad` (`ColumnMajor` B or `RowMajor` from `[K][N]` `W_t`) worked exactly (`relL2 ~8e-7`) but was latency/traffic bound (~5–15 TFLOP/s);
+     source-level register prefetch (load k+1 before MMA of k) did not overlap — LLVM kept serial load→MMA dependencies.
+   - Net: real tile GEMMs (both WMMA and SIMT FMA) plateaued around **~5–6 TFLOP/s** (best ~11 TFLOP/s on larger shapes with direct global loads), below the
+     ~11 TFLOP/s sustained needed for 2000 tok/s prefill.
+8. **Branch-free global loads are critical on AMD Vulkan**: `(gm < M) ? buf[i] : 0` inside staging loops compiled to `s_and_saveexec` +
+   `s_cbranch_execz` + **`s_waitcnt vmcnt(0)` after every single global load**, serializing DRAM latency per load. Fix is to issue unconditional loads
+   (clamp row index to `min(row, M-1)` so loads stay in allocation bounds, ignore extra rows on store) batched before LDS stores, with guards only on
+   final stores.
+9. **LDS bank conflicts dominate microbenchmarks**: unit-stride `t + j*256` LDS reads reached ~20.3 TB/s, while `t*16` indexing dropped to ~0.84 TB/s
+   (~24×). Similarly `sh_x[m][rr]` with row stride 16 floats caused 16-way conflicts when unrolled over `m`; odd/nearby strides (17 floats) avoid it.
+10. **Grouped MoE works when tile reuse is 2D (`vec4` X and `vec4` W)**:
+    - Grouping by expert alone (`moe_group_gemv_fast` with 16 scalar accumulators loading 16 LDS `sh_x` values per decoded weight) was slower than
+      ungrouped GEMV despite fewer weight reads — it traded trellis decode for LDS-load instruction pressure.
+    - `moe_group_gemm16` (16 rows × 64 N cols × 16 k tile, 2 `vec4` LDS loads per 16 FMAs per thread, partials scattered back to original assignment
+      rows) is **bit-exact** (`max_abs_diff = 0` vs ungrouped) and cut prefill at L=512 from **117.5 to 182.2 tok/s** (+55%) and L=1024 from **114.0 to 176.1 tok/s**.
+11. **MTP round host/snapshot overhead was a major tax**:
+    - Removing per-round 60 MB `snapshot_trunk_state()` copies (full accept needs no restore; rejection restores from existing verify history slabs via
+      batched `vkCmdCopyBuffer`), running all D draft steps in one command buffer with GPU-side token/stack copies, and doing GPU `argmax` for target
+      verify (downloading `D*4` bytes instead of `D*1 MB` logits + CPU argmax) lifted D=2 6-prompt mean from **25.39 to ~31.4–32.2 tok/s** (+24–27%).
+    - Plain greedy via GPU `argmax` avoids a ~1 MB mapped-memory download per token (CPU reads from mapped device memory cost ~2.2–2.4 ms per MB).
+    - Draft chain for D=2 is now ~8–10 ms; target verify pass is the dominant round cost (~45–50 ms wall for M=2, including `moe_routed_gu` scaling with
+      assignment rows R and GDN history-slab writes). Draft shortlist `V=32768/65536/98304` sweep showed <1% mean difference (~30.5–30.9 tok/s under background load).
+12. **Hadamard via subgroup shuffles**: `HAD128_SHUF` (5 `subgroupShuffleXor` stages with exact `(lane&s) ? partner - mine : mine + partner` pairing + one LDS
+    cross-subgroup H4 stage) preserves the exact butterfly FP order and cuts barriers from 14 to 1. Passed `test_gpu` Hadamard-based GEMM checks.
+13. **Benchmark integrity on this machine**: background processes (`chrome`, Tern `omp` daemons, desktop UI) and `HP Optimized (Modern Standby)` power
+    management cause large intermittent swings (5–28 tok/s under contention, 24.0 tok/s steady on quiet intervals). Always run benchmarks with
+    `tools/bench_wrap.ps1` to report concurrent background CPU load, and check `Get-Process strixwin` before/after so only one model instance is resident.

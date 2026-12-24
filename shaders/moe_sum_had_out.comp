@@ -1,9 +1,8 @@
 #version 460
 #include "common.glsl"
+#include "hadamard.glsl"
 
 // Sums KSPLIT partials for MoE expert rows, applies Hadamard-128 and per-expert svh.
-// Push: u0 = R (assignment rows), u1 = K_out (N, 512 or 2048), u2 = KSPLIT, u3 = svh_off, u4 = svh_expert_stride,
-//       u5 = out_off, u6 = out_row_stride, u7 = xh_expert? unused
 DECL_RW_BUF(0, b0); // partials [KSPLIT][R][K_out]
 DECL_RW_BUF(1, b1); // expert_for_row [R]
 DECL_RW_BUF(2, b2); // svh slab float
@@ -23,18 +22,10 @@ void main() {
         for (uint s = 0; s < KSPLIT; ++s)
             v += uintBitsToFloat(b0.data[((s * R + r) * N) + col]);
     }
-    sh[tid] = v;
-    barrier();
-    for (int st = 1; st < 128; st <<= 1) {
-        float mine = sh[tid];
-        float other = sh[tid ^ st];
-        barrier();
-        sh[tid] = ((int(tid) & st) == 0) ? (mine + other) : (other - mine);
-        barrier();
-    }
+    HAD128_SHUF(tid, v, sh);
     if (r < R && col < N) {
         uint expert = b1.data[r];
         float sv = uintBitsToFloat(b2.data[p.u3 + expert * p.u4 + col]);
-        b3.data[p.u5 + r * p.u6 + col] = floatBitsToUint(sh[tid] * (0.08838834764831845 * sv));
+        b3.data[p.u5 + r * p.u6 + col] = floatBitsToUint(v * (0.08838834764831845 * sv));
     }
 }

@@ -99,14 +99,23 @@ Manifest tag: `strixwin-v3-weff-<layers>-<vocab>-<ple_chunk_rows>` (currently `s
 ### Key Kernels
 
 - `weff_gemv_b4.comp`: row-major FP16 `W_t [N][K]` GEMV. Workgroup = 256 threads (4 groups of 64 lanes; group `wid` owns row `n`).
-  Each lane loads 4 consecutive `uvec4` (`64 B` per lane, `4 KB` per wave per step) of weights and matching `vec4` values of `x`.
-  Handles `M = 1..4` rows in a **single weight pass** (`acc[4]` registers, `M==1` specialized branch), writing output directly
-  with 64-lane LDS tree reduction — no Hadamard passes, no partial-sum buffer roundtrip. Measured **220-237 GB/s** on Strix Halo.
+  Each lane loads 4 consecutive `uvec4` (`64 B` per lane, `4 KB` per wave per step) of weights for K≥1024, plus a small-K branch (`K<1024`)
+  using coalesced `uvec4` loads with more active lanes. Handles `M = 1` (specialized branch), `weff_gemv_b2.comp` used for `M = 2` (named scalar
+  accumulators + single LDS transpose reduction, ~230 GB/s), and `weff_gemv_b4` in chunks of 4 for `M > 2`. Measured **220-237 GB/s** on Strix Halo.
+- Hadamard-128 kernels (`had_in`, `moe_had_in`, `exl3_sum_had_out`, `moe_sum_had_out`) use `HAD128_SHUF` (`shaders/hadamard.glsl`): 5 register
+  butterfly stages via `subgroupShuffleXor` (identical FP add/sub pairing to the LDS loop) plus one LDS pass for the `s=32,64` cross-subgroup
+  stages — **1 workgroup barrier instead of 14**.
+- `gr_tail_post.comp`: horizontal fusion of `gr_tail` and `gr_post` into one dispatch (independent branches on workgroup x; bit-exact).
 - `moe_expert_gemv_fast.comp`: 64-thread workgroup covers 64 N columns (4 adjacent 16×16 trellis tiles whose `4*W` uint32 words are
   contiguous in memory). Tiles loaded once per `kt` coalesced into `sh_w[256]` LDS, loop-invariant window indices `pk[16]` packed
   (`i0 | i1<<7 | s0<<14`) precomputed once outside the `kt` loop, MCG codebook decoded arithmetically with native `float16_t` add.
   Per-expert `bits` and offsets come from device tables; writes K-split partials reduced and Hadamard-transformed by `moe_sum_had_out`.
-- `dense_linear`: for `N <= 4096` uses K-split `dense_gemv_reg` + `dense_part_reduce`; larger N uses tiled-loop `dense_gemm`.
+- Grouped MoE prefill (`M >= 16`, default on): `moe_group_build.comp` (one 256-thread workgroup) builds expert-grouped assignment lists and
+  up to 16-row group descriptors on GPU. `moe_group_gemm16.comp` computes 16 group rows × 64 N columns × BK=16 tiles with `vec4` LDS loads
+  for X and decoded weights, so one trellis decode is shared by up to 16 assignments of the same expert and partials are written back at
+  **original assignment indices**. Output is bit-identical to ungrouped per-assignment partials (`test_grouped.exe` checks `max_abs_diff = 0`).
+- `moe_topk.comp`: parallel 64-lane argmax reduction per top-k slot (replaces single-thread serial scan).
+- `dense_linear`: for `N <= 4096` uses K-split `dense_gemv_reg` + `dense_part_reduce` (bounded KSPLIT ≤ 32); larger N uses `dense_gemm`.
 
 ## MTP Speculative Decoding (`--mtp` / `--num_draft_tokens N`)
 
@@ -127,17 +136,26 @@ Enabled for **greedy requests** (`temperature == 0`); temperature > 0 requests u
     for all `D` rows into `verify_logits_buf_` in one chunk pass.
   - Target prediction at row `k` (`argmax(vlogits[k])`) is target's greedy token for index `N+k+1`, compared with `drafts[k]`.
     - All `D` match: emit `drafts` (`D` new tokens); new `pending = drafts[D-1]` at index `N+D` = trunk's next `pos_`; trunk state
-      after verify is already exact (`last_logits_` = row `D-1` logits). **No snapshot restore needed.**
-    - First mismatch at `k < D`: emit `drafts[0..k-1]` plus correction token `t_pred = argmax(vlogits[k])` (`k+1` new tokens);
+      after verify is already exact. **No restore needed on full acceptance.**
+    - First mismatch at `k < D`: emit `drafts[0..k-1]` plus correction token `t_pred` from GPU argmax row `k` (`k+1` new tokens);
       new `pending = t_pred` (at index `N+k+1`). Restore trunk GDN/PLE states to `S_{k+1}` (state after processing the `k+1` verify
-      inputs `pending_old` and `drafts[0..k-1]`) and set `last_logits_ = vlogits[k]`.
-- **State snapshots without extra target passes**:
-  - Before verify, `snapshot_trunk_state()` copies GDN conv/recur states and PLE conv state into snapshot buffers via `gpu_copy`
-    (and records trunk `pooled_done` counters).
+      inputs `pending_old` and `drafts[0..k-1]`).
+- **Single-submit GPU draft chain**:
+  - `record_mtp_pass` records one MTP pass without host uploads/submits; `mtp_speculative_round` records all `D` draft steps into **one
+    command buffer**, passing token ids (`argmax_buf_` slot → `tok_ids_buf_[0]`) and the next draft stack (`streams_buf_` row 0 → `mtp_th_buf_`)
+    via tiny GPU `gpu_copy` dispatches, with per-step `argmax` written to `argmax_buf_[0..D-1]` and downloaded once as `D*4` bytes.
+- **History slabs without snapshot copies**:
+  - No full-state snapshot is taken per round (removed ~60 MB of state copies per round). Only CPU scalars (`round_pos_`, `round_pooled_done_`)
+    are saved before verify.
   - During verify (`save_hist_states_ = true`), `gdn_conv`, `gdn_recur`, and `ple_conv` write per-row recurrent state snapshots
     into preallocated slab buffers (`gdn_hist_*_slab_`, `ple_hist_slab_`, 16 slots per GDN layer).
-  - `restore_prefix_state(rows)` copies row `rows-1` history snapshots back into live GDN/PLE states on GPU (~2-3 ms) and resets
-    trunk `pooled_done` to pre-chunk values so `qsa_pool` recomputes any partial/straddling pooled keys from committed `idx_raw_k`.
-    KV cache positions `< pos_` are untouched by the verify chunk and need no rollback.
+  - On rejection only, `restore_prefix_state(rows)` restores row `rows-1` history snapshots back into live GDN/PLE states via batched native
+    `vkCmdCopyBuffer` (`VkContext::record_copy_batch`) with a single barrier (~0.2–1 ms wall) and resets `pos_` to `round_pos_ + rows` and
+    `pooled_done` to `round_pooled_done_`. KV cache positions `< pos_` are untouched by the verify chunk and need no rollback.
+- **GPU argmax everywhere in greedy paths**: target verify writes all D rows of logits into `verify_logits_buf_` and runs `argmax` dispatches
+  in the same command buffer (results written to `argmax_buf_[0..D-1]`). Rounds download only `D*4` argmax bytes plus `committed_rows` stream
+  stacks — full `D*1 MB` logit downloads and CPU full-vocab argmax loops are eliminated. Plain greedy (`generate_greedy` and HTTP greedy requests)
+  uses `forward_chunk_argmax_gpu` (GPU `argmax` + 4-byte download instead of 1 MB logits download per token). `argmax.comp` uses `vec4` loads
+  with 512 threads.
   - Verified invariant: every returned token is a target greedy token and `pos_` always equals `prompt_len + out.size() - 1`
     (the index of `pending`).

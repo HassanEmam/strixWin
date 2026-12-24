@@ -1,0 +1,98 @@
+#version 460
+#include "common.glsl"
+// Multi-row FP16 W_eff GEMV (up to 2 rows per weight pass, named scalar accumulators).
+// WG=256 (4 groups of 64 lanes), each group computes 2 x 1 N-column dot products. Grid gx=ceil(N/4).
+// Push: u0=M (<=BM), u1=K (mult of 32), u2=N, u3=x_float_off, u4=out_float_off, u5=out_stride, u6=w_u32_off, u7=x_stride
+layout(set = 0, binding = 0) buffer W4_t { uvec4 data[]; } b0;
+layout(set = 0, binding = 1) buffer X4_t { vec4 data[]; } b1;
+DECL_RW_BUF(2, b2);
+layout(local_size_x = 256) in;
+shared float sh_red[512];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    uint M = min(p.u0, 2u);
+    uint K = p.u1, N = p.u2;
+    uint x_stride = p.u7 != 0u ? p.u7 : K;
+    uint K4 = K >> 3u;
+    uint n = gl_WorkGroupID.x * 4u + wid;
+    uint w_vbase = (p.u6 >> 2u) + n * K4;
+    uint out_stride = p.u5 != 0u ? p.u5 : N;
+    uint xbase0 = p.u3 >> 2u;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (n < N) {
+        for (uint k0 = lid * 32u; k0 < K; k0 += 2048u) {
+            uint u4i = w_vbase + (k0 >> 3u);
+            uvec4 wv0 = b0.data[u4i + 0u];
+            uvec4 wv1 = b0.data[u4i + 1u];
+            uvec4 wv2 = b0.data[u4i + 2u];
+            uvec4 wv3 = b0.data[u4i + 3u];
+            vec2 w2_0 = unpackHalf2x16(wv0.x);
+            vec2 w2_1 = unpackHalf2x16(wv0.y);
+            vec2 w2_2 = unpackHalf2x16(wv0.z);
+            vec2 w2_3 = unpackHalf2x16(wv0.w);
+            vec2 w2_4 = unpackHalf2x16(wv1.x);
+            vec2 w2_5 = unpackHalf2x16(wv1.y);
+            vec2 w2_6 = unpackHalf2x16(wv1.z);
+            vec2 w2_7 = unpackHalf2x16(wv1.w);
+            vec2 w2_8 = unpackHalf2x16(wv2.x);
+            vec2 w2_9 = unpackHalf2x16(wv2.y);
+            vec2 w2_10 = unpackHalf2x16(wv2.z);
+            vec2 w2_11 = unpackHalf2x16(wv2.w);
+            vec2 w2_12 = unpackHalf2x16(wv3.x);
+            vec2 w2_13 = unpackHalf2x16(wv3.y);
+            vec2 w2_14 = unpackHalf2x16(wv3.z);
+            vec2 w2_15 = unpackHalf2x16(wv3.w);
+            float w0 = w2_0.x, w1 = w2_0.y;
+            float w2 = w2_1.x, w3 = w2_1.y;
+            float w4 = w2_2.x, w5 = w2_2.y;
+            float w6 = w2_3.x, w7 = w2_3.y;
+            float w8 = w2_4.x, w9 = w2_4.y;
+            float w10 = w2_5.x, w11 = w2_5.y;
+            float w12 = w2_6.x, w13 = w2_6.y;
+            float w14 = w2_7.x, w15 = w2_7.y;
+            float w16 = w2_8.x, w17 = w2_8.y;
+            float w18 = w2_9.x, w19 = w2_9.y;
+            float w20 = w2_10.x, w21 = w2_10.y;
+            float w22 = w2_11.x, w23 = w2_11.y;
+            float w24 = w2_12.x, w25 = w2_12.y;
+            float w26 = w2_13.x, w27 = w2_13.y;
+            float w28 = w2_14.x, w29 = w2_14.y;
+            float w30 = w2_15.x, w31 = w2_15.y;
+            { uint xv = xbase0 + (0u < M ? 0u : M - 1u) * (x_stride >> 2u) + (k0 >> 2u);
+              vec4 x0 = b1.data[xv + 0u];
+              vec4 x1 = b1.data[xv + 1u];
+              vec4 x2 = b1.data[xv + 2u];
+              vec4 x3 = b1.data[xv + 3u];
+              vec4 x4 = b1.data[xv + 4u];
+              vec4 x5 = b1.data[xv + 5u];
+              vec4 x6 = b1.data[xv + 6u];
+              vec4 x7 = b1.data[xv + 7u];
+              acc0 += (x0.x*w0 + x0.y*w1 + x0.z*w2 + x0.w*w3 + x1.x*w4 + x1.y*w5 + x1.z*w6 + x1.w*w7) + (x2.x*w8 + x2.y*w9 + x2.z*w10 + x2.w*w11 + x3.x*w12 + x3.y*w13 + x3.z*w14 + x3.w*w15) + (x4.x*w16 + x4.y*w17 + x4.z*w18 + x4.w*w19 + x5.x*w20 + x5.y*w21 + x5.z*w22 + x5.w*w23) + (x6.x*w24 + x6.y*w25 + x6.z*w26 + x6.w*w27 + x7.x*w28 + x7.y*w29 + x7.z*w30 + x7.w*w31);
+            }
+            { uint xv = xbase0 + (1u < M ? 1u : M - 1u) * (x_stride >> 2u) + (k0 >> 2u);
+              vec4 x0 = b1.data[xv + 0u];
+              vec4 x1 = b1.data[xv + 1u];
+              vec4 x2 = b1.data[xv + 2u];
+              vec4 x3 = b1.data[xv + 3u];
+              vec4 x4 = b1.data[xv + 4u];
+              vec4 x5 = b1.data[xv + 5u];
+              vec4 x6 = b1.data[xv + 6u];
+              vec4 x7 = b1.data[xv + 7u];
+              acc1 += (x0.x*w0 + x0.y*w1 + x0.z*w2 + x0.w*w3 + x1.x*w4 + x1.y*w5 + x1.z*w6 + x1.w*w7) + (x2.x*w8 + x2.y*w9 + x2.z*w10 + x2.w*w11 + x3.x*w12 + x3.y*w13 + x3.z*w14 + x3.w*w15) + (x4.x*w16 + x4.y*w17 + x4.z*w18 + x4.w*w19 + x5.x*w20 + x5.y*w21 + x5.z*w22 + x5.w*w23) + (x6.x*w24 + x6.y*w25 + x6.z*w26 + x6.w*w27 + x7.x*w28 + x7.y*w29 + x7.z*w30 + x7.w*w31);
+            }
+        }
+    }
+    sh_red[((wid * 64u + lid) * 2u + 0u)] = (uint(0) < M) ? acc0 : 0.0f;
+    sh_red[((wid * 64u + lid) * 2u + 1u)] = (uint(1) < M) ? acc1 : 0.0f;
+    barrier();
+    if (lid < 2u && lid < M && n < N) {
+        float s = 0.0f;
+        uint gbase = wid * 64u * 2u + lid;
+        for (uint k = 0u; k < 64u; ++k) s += sh_red[gbase + k * 2u];
+        uint m = lid;
+        if (m < M) b2.data[p.u4 + m * out_stride + n] = floatBitsToUint(s);
+    }
+}

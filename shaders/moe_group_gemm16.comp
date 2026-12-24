@@ -1,0 +1,475 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+// Grouped MoE expert tile GEMM: 16x64x16 tile per workgroup, one trellis decode per group of up to 16 assignments.
+// Thread (tm=tid&3, tn=tid>>2) computes 4 group rows (tm*4..+3) x 4 N cols (tn*4..+3) with vec4 LDS loads.
+// Push: u0=R, u1=K, u2=N, u5=part_out_off, u7=KSPLIT, u10=xh_stride, u11=cb (1=mcg).
+// Grid: gx=ceil(N/64), gy=max_groups, gz=KSPLIT.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+layout(set = 0, binding = 3) buffer XH4_t { vec4 data[]; } b3;
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b5);
+DECL_RW_BUF(6, b6);
+DECL_RW_BUF(7, b_lut);
+DECL_RW_BUF(8, b_gdesc);
+DECL_RW_BUF(9, b_sorted);
+layout(local_size_x = 64) in;
+shared uint sh_tw[256];
+shared vec4 sh_xv[16 * 5];
+shared vec4 sh_wv[16 * 17];
+shared uint sh_orig[16];
+float mcg_fast(uint w) {
+    uint y = ((w * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+    f16vec2 hv = f16vec2(unpackHalf2x16(y));
+    float16_t s = hv.x + hv.y;
+    return float(s);
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tm = tid & 3u, tn = tid >> 2u;
+    uint g = gl_WorkGroupID.y, ks = gl_WorkGroupID.z;
+    uint R = p.u0, N = p.u2, K = p.u1;
+    uint num_groups = b_gdesc.data[0];
+    if (g >= num_groups) return;
+    uint dw = 16u + g * 4u;
+    uint expert = b_gdesc.data[dw + 0u];
+    uint start = b_gdesc.data[dw + 1u];
+    uint count = b_gdesc.data[dw + 2u];
+    uint KSPLIT = max(1u, p.u7);
+    uint xh_stride = p.u10 != 0u ? p.u10 : K;
+    uint W = 8u * b2.data[expert];
+    uint expert_wbase = b1.data[expert];
+    uint nt_count = N / 16u;
+    uint wg_nt0 = gl_WorkGroupID.x * 4u;
+    uint my_nt_off = (tid >> 4u) * W;
+    uint c = tid & 15u, ch2 = c >> 1u;
+    uint base_e = 64u * (ch2 & 3u) + 32u * (c & 1u) + ((ch2 >= 4u) ? 4u : 0u);
+    uint bits_off = b2.data[expert];
+    uint b_add = 256u * bits_off + bits_off - 16u;
+    uint load_words = 4u * W;
+    uint kt_count = K / 16u;
+    uint kt_per_split = (kt_count + KSPLIT - 1u) / KSPLIT;
+    uint kt_start = ks * kt_per_split, kt_end = min(kt_count, kt_start + kt_per_split);
+    uint safe_count = max(1u, count);
+    if (tid < 16u) sh_orig[tid] = b_sorted.data[start + min(tid, safe_count - 1u)];
+    uint cb = p.u11;
+    float acc_00 = 0.0f;
+    float acc_01 = 0.0f;
+    float acc_02 = 0.0f;
+    float acc_03 = 0.0f;
+    float acc_10 = 0.0f;
+    float acc_11 = 0.0f;
+    float acc_12 = 0.0f;
+    float acc_13 = 0.0f;
+    float acc_20 = 0.0f;
+    float acc_21 = 0.0f;
+    float acc_22 = 0.0f;
+    float acc_23 = 0.0f;
+    float acc_30 = 0.0f;
+    float acc_31 = 0.0f;
+    float acc_32 = 0.0f;
+    float acc_33 = 0.0f;
+    for (uint kt = kt_start; kt < kt_end; ++kt) {
+        uint tile_base = expert_wbase + (kt * nt_count + wg_nt0) * W;
+        for (uint i = tid; i < load_words; i += 64u) sh_tw[i] = b0.data[tile_base + i];
+        // Load X vec4 for group row m = tid>>2? Need 4 k values per thread per row: 16 rows * 16 k = 256 floats -> 64 vec4 -> 1 vec4 per thread!
+        { uint m_loc = tid >> 2u, kq = tid & 3u; uint orow = sh_orig[m_loc];
+          uint x4i = (orow * xh_stride + kt * 16u + kq * 4u) >> 2u;
+          vec4 xv = b3.data[x4i]; uint m4 = m_loc >> 2u, mr = m_loc & 3u;
+          sh_xv[(kq*4u + 0u) * 5u + m4][mr] = xv.x;
+          sh_xv[(kq*4u + 1u) * 5u + m4][mr] = xv.y;
+          sh_xv[(kq*4u + 2u) * 5u + m4][mr] = xv.z;
+          sh_xv[(kq*4u + 3u) * 5u + m4][mr] = xv.w;
+        }
+        barrier();
+        { uint b0w = (base_e + 0u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[0u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 1u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[1u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 8u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[2u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 9u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[3u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 16u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[4u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 17u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[5u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 24u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[6u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 25u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[7u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 2u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[8u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 3u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[9u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 10u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[10u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 11u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[11u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 18u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[12u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 19u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[13u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 26u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[14u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        { uint b0w = (base_e + 27u) * bits_off + b_add; uint i0 = b0w >> 5u, i1 = (b0w + 15u) >> 5u;
+          if (i0 >= W) i0 -= W; if (i1 >= W) i1 -= W; uint s0 = 31u - ((b0w + 15u) & 31u);
+          uint wa = sh_tw[my_nt_off + i0], wb = sh_tw[my_nt_off + i1]; uint w = (s0 == 0u) ? wb : ((wb >> s0) | (wa << (32u - s0)));
+          uint code = w & 0xffffu; float wv = (cb == 1u) ? mcg_fast(code) : uintBitsToFloat(b_lut.data[code]);
+          sh_wv[15u * 17u + (tid >> 2u)][tid & 3u] = wv; }
+        barrier();
+        { vec4 xv = sh_xv[0u * 5u + tm]; vec4 wv = sh_wv[0u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[1u * 5u + tm]; vec4 wv = sh_wv[1u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[2u * 5u + tm]; vec4 wv = sh_wv[2u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[3u * 5u + tm]; vec4 wv = sh_wv[3u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[4u * 5u + tm]; vec4 wv = sh_wv[4u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[5u * 5u + tm]; vec4 wv = sh_wv[5u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[6u * 5u + tm]; vec4 wv = sh_wv[6u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[7u * 5u + tm]; vec4 wv = sh_wv[7u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[8u * 5u + tm]; vec4 wv = sh_wv[8u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[9u * 5u + tm]; vec4 wv = sh_wv[9u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[10u * 5u + tm]; vec4 wv = sh_wv[10u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[11u * 5u + tm]; vec4 wv = sh_wv[11u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[12u * 5u + tm]; vec4 wv = sh_wv[12u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[13u * 5u + tm]; vec4 wv = sh_wv[13u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[14u * 5u + tm]; vec4 wv = sh_wv[14u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+        { vec4 xv = sh_xv[15u * 5u + tm]; vec4 wv = sh_wv[15u * 17u + tn];
+          acc_00 += xv.x * wv.x;
+          acc_01 += xv.x * wv.y;
+          acc_02 += xv.x * wv.z;
+          acc_03 += xv.x * wv.w;
+          acc_10 += xv.y * wv.x;
+          acc_11 += xv.y * wv.y;
+          acc_12 += xv.y * wv.z;
+          acc_13 += xv.y * wv.w;
+          acc_20 += xv.z * wv.x;
+          acc_21 += xv.z * wv.y;
+          acc_22 += xv.z * wv.z;
+          acc_23 += xv.z * wv.w;
+          acc_30 += xv.w * wv.x;
+          acc_31 += xv.w * wv.y;
+          acc_32 += xv.w * wv.z;
+          acc_33 += xv.w * wv.w;
+        }
+    }
+    uint base_col = gl_WorkGroupID.x * 64u + tn * 4u;
+    uint base_row_local = tm * 4u;
+    if (base_row_local + 0u < count && base_col + 0u < N) { uint orow_0 = sh_orig[base_row_local + 0u]; b6.data[p.u5 + ((ks * R + orow_0) * N) + base_col + 0u] = floatBitsToUint(acc_00); }
+    if (base_row_local + 0u < count && base_col + 1u < N) { uint orow_0 = sh_orig[base_row_local + 0u]; b6.data[p.u5 + ((ks * R + orow_0) * N) + base_col + 1u] = floatBitsToUint(acc_01); }
+    if (base_row_local + 0u < count && base_col + 2u < N) { uint orow_0 = sh_orig[base_row_local + 0u]; b6.data[p.u5 + ((ks * R + orow_0) * N) + base_col + 2u] = floatBitsToUint(acc_02); }
+    if (base_row_local + 0u < count && base_col + 3u < N) { uint orow_0 = sh_orig[base_row_local + 0u]; b6.data[p.u5 + ((ks * R + orow_0) * N) + base_col + 3u] = floatBitsToUint(acc_03); }
+    if (base_row_local + 1u < count && base_col + 0u < N) { uint orow_1 = sh_orig[base_row_local + 1u]; b6.data[p.u5 + ((ks * R + orow_1) * N) + base_col + 0u] = floatBitsToUint(acc_10); }
+    if (base_row_local + 1u < count && base_col + 1u < N) { uint orow_1 = sh_orig[base_row_local + 1u]; b6.data[p.u5 + ((ks * R + orow_1) * N) + base_col + 1u] = floatBitsToUint(acc_11); }
+    if (base_row_local + 1u < count && base_col + 2u < N) { uint orow_1 = sh_orig[base_row_local + 1u]; b6.data[p.u5 + ((ks * R + orow_1) * N) + base_col + 2u] = floatBitsToUint(acc_12); }
+    if (base_row_local + 1u < count && base_col + 3u < N) { uint orow_1 = sh_orig[base_row_local + 1u]; b6.data[p.u5 + ((ks * R + orow_1) * N) + base_col + 3u] = floatBitsToUint(acc_13); }
+    if (base_row_local + 2u < count && base_col + 0u < N) { uint orow_2 = sh_orig[base_row_local + 2u]; b6.data[p.u5 + ((ks * R + orow_2) * N) + base_col + 0u] = floatBitsToUint(acc_20); }
+    if (base_row_local + 2u < count && base_col + 1u < N) { uint orow_2 = sh_orig[base_row_local + 2u]; b6.data[p.u5 + ((ks * R + orow_2) * N) + base_col + 1u] = floatBitsToUint(acc_21); }
+    if (base_row_local + 2u < count && base_col + 2u < N) { uint orow_2 = sh_orig[base_row_local + 2u]; b6.data[p.u5 + ((ks * R + orow_2) * N) + base_col + 2u] = floatBitsToUint(acc_22); }
+    if (base_row_local + 2u < count && base_col + 3u < N) { uint orow_2 = sh_orig[base_row_local + 2u]; b6.data[p.u5 + ((ks * R + orow_2) * N) + base_col + 3u] = floatBitsToUint(acc_23); }
+    if (base_row_local + 3u < count && base_col + 0u < N) { uint orow_3 = sh_orig[base_row_local + 3u]; b6.data[p.u5 + ((ks * R + orow_3) * N) + base_col + 0u] = floatBitsToUint(acc_30); }
+    if (base_row_local + 3u < count && base_col + 1u < N) { uint orow_3 = sh_orig[base_row_local + 3u]; b6.data[p.u5 + ((ks * R + orow_3) * N) + base_col + 1u] = floatBitsToUint(acc_31); }
+    if (base_row_local + 3u < count && base_col + 2u < N) { uint orow_3 = sh_orig[base_row_local + 3u]; b6.data[p.u5 + ((ks * R + orow_3) * N) + base_col + 2u] = floatBitsToUint(acc_32); }
+    if (base_row_local + 3u < count && base_col + 3u < N) { uint orow_3 = sh_orig[base_row_local + 3u]; b6.data[p.u5 + ((ks * R + orow_3) * N) + base_col + 3u] = floatBitsToUint(acc_33); }
+}

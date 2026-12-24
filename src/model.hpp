@@ -150,12 +150,16 @@ public:
     // Forward a chunk of token ids starting at current pos_, updating recurrent/KV states.
     // If compute_logits is true, computes logits for the last token of the chunk into last_logits().
     void forward_chunk(const std::vector<int64_t>& ids, bool compute_logits);
-    void forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk);
-    void run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows = false);
+    void forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk, bool download_logits = true);
+    int64_t last_argmax_gpu();
+    int64_t forward_chunk_argmax_gpu(const std::vector<int64_t>& ids);
+    void run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows = false,
+                       bool download_logits = true);
     const std::vector<float>& last_logits() const { return last_logits_; }
     std::vector<float> last_chunk_all_logits_;
 
     bool mtp_available() const { return has_mtp_; }
+    void set_draft_vocab_cols(uint32_t v) { uint32_t cols = v / 128u * 128u; uint32_t ds = uint32_t((cfg.eos_token_id / 128) * 128); draft_tail_start_ = ds; draft_v_cols_ = (ds < cols) ? 0u : cols; }
     // Greedy generation; if num_draft_tokens > 0 and MTP is loaded, runs exact speculative verification.
     std::vector<int64_t> generate_greedy(const std::vector<int64_t>& prompt_ids, int max_new_tokens,
                                          int num_draft_tokens = 0, int eos_token = -1);
@@ -169,6 +173,7 @@ public:
     double last_record_s = 0, last_submit_s = 0, last_download_s = 0, last_upload_s = 0;
     double gpu_ms_accum = 0.0, wall_ms_accum = 0.0, prefill_wall_ms = 0.0;
     bool profile_next_token = false;
+    void profile_next_chunk() { prof_active_ = true; prof_ms_.clear(); }
     bool debug_collect_streams = false;
 
     std::vector<float> debug_collected_streams;
@@ -202,9 +207,10 @@ private:
     void forward_ple(uint32_t M);
 
     // MTP helpers (has_mtp_)
-    void snapshot_trunk_state();
-    void restore_trunk_state();
     void restore_prefix_state(uint32_t i_accepted_rows);
+    uint32_t round_pos_ = 0;
+    std::vector<uint32_t> round_pooled_done_;
+    void record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draft, uint32_t argmax_slot);
     bool save_hist_states_ = false;
     std::shared_ptr<GpuBuffer> gdn_hist_conv_slab_, gdn_hist_recur_slab_, ple_hist_slab_;
     // Runs MTP input combine + MTP block (+ optional mixer/lm_head/argmax on last row).
@@ -215,11 +221,7 @@ private:
     uint32_t draft_v_cols_ = 98304, draft_tail_start_ = 247936;
     std::shared_ptr<GpuBuffer> draft_logits_buf_;
     uint32_t mtp_kv_synced_pos_ = 0;
-    std::vector<std::shared_ptr<GpuBuffer>> snap_gdn_conv_, snap_gdn_recur_;
-    std::shared_ptr<GpuBuffer> snap_ple_conv_;
-    std::vector<int64_t> snap_hist_tokens_;
-    uint32_t snap_pos_ = 0;
-    std::vector<uint32_t> snap_pooled_done_;
+
     std::vector<float> last_trunk_stacks_;
     uint32_t last_trunk_stack_base_ = 0;
     void compute_ngram_rows(const std::vector<int64_t>& ids_chunk, uint32_t past_len, uint32_t M,
@@ -297,6 +299,7 @@ private:
     std::shared_ptr<GpuBuffer> attn_o_buf_, idx_qk_buf_, idx_q_buf_, block_mask_buf_, score_scratch_buf_;
 
     // MoE workspaces
+    std::shared_ptr<GpuBuffer> moe_sorted_buf_, moe_gdesc_buf_;
     std::shared_ptr<GpuBuffer> router_sel_buf_, router_w_buf_, router_logits_buf_, moe_xh_buf_, gate_out_buf_, up_out_buf_;
     std::shared_ptr<GpuBuffer> down_out_buf_, moe_out_buf_, sh_g_buf_, sh_u_buf_, sh_down_buf_, sh_logit_buf_;
 

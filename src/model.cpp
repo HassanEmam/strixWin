@@ -113,6 +113,7 @@ void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
 
     ctx_.init(std::getenv("STRIXWIN_VALIDATION") != nullptr, device_index);
     ctx_.gpu_timestamps_enabled = true;
+    ctx_.skip_redundant_binds = true;
     tok_ = std::make_unique<Tokenizer>(tokenizer_dir);
     build_or_load_weights(pack_cache_dir);
     allocate_runtime_buffers();
@@ -709,6 +710,11 @@ void Model::allocate_runtime_buffers() {
     block_mask_buf_ = ctx_.create_buffer(size_t(M) * mask_words * 4);
     score_scratch_buf_ = ctx_.create_buffer(size_t(M) * max_blocks * 4);
 
+    moe_sorted_buf_ = ctx_.create_buffer(size_t(R) * 4 + 256);
+    {
+        uint64_t max_groups = uint64_t(R / 16u) + std::min<uint64_t>(uint64_t(cfg.num_experts), uint64_t(R)) + 16ull;
+        moe_gdesc_buf_ = ctx_.create_buffer(max_groups * 16ull + 256);
+    }
     router_sel_buf_ = ctx_.create_buffer(size_t(R) * 4);
     router_logits_buf_ = ctx_.create_buffer(size_t(M) * size_t(cfg.num_experts) * 4);
     router_w_buf_ = ctx_.create_buffer(size_t(R) * 4);
@@ -772,13 +778,6 @@ void Model::allocate_runtime_buffers() {
         gdn_states_[i].recur_state = ctx_.create_buffer(size_t(cfg.linear_num_value_heads) * cfg.linear_key_head_dim * cfg.linear_value_head_dim * 4);
     }
     if (has_mtp_) {
-        snap_gdn_conv_.resize(gdn_states_.size());
-        snap_gdn_recur_.resize(gdn_states_.size());
-        for (size_t i = 0; i < gdn_states_.size(); ++i) {
-            snap_gdn_conv_[i] = ctx_.create_buffer(gdn_states_[i].conv_state->size);
-            snap_gdn_recur_[i] = ctx_.create_buffer(gdn_states_[i].recur_state->size);
-        }
-        if (has_ple_) snap_ple_conv_ = ctx_.create_buffer(ple_conv_state_buf_->size);
         uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
         uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
         gdn_hist_conv_slab_ = ctx_.create_buffer(uint64_t(num_gdn) * 16ull * conv_f * 4ull);
@@ -818,6 +817,13 @@ void Model::reset_state() {
 }
 
 void Model::prof_section(const char* label, const std::function<void()>& fn) {
+    const char* tr_env = std::getenv("STRIXWIN_TRACE");
+    bool trace_sections = (tr_env && tr_env[0] != 0);
+    if (trace_sections) {
+        fn();
+        ctx_.trace_mark(label);
+        return;
+    }
     if (!prof_active_) { fn(); return; }
     fn();
     ctx_.submit_and_wait();
@@ -830,14 +836,23 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
     if (M == 0) return;
     static const bool ne_trellis = std::getenv("STRIXWIN_EXL3_TRELLIS") != nullptr;
     if (!ne_trellis && weff_w_buf_[r.weff_buf]) {
-        for (uint32_t mb = 0; mb < M; mb += 4u) {
-            uint32_t ms = std::min(4u, M - mb);
+        if (M == 1u || M == 2u) {
             P16 p{};
-            p.u[0] = ms; p.u[1] = r.K; p.u[2] = r.N;
-            p.u[3] = in_off + mb * in_stride; p.u[4] = out_off + mb * out_stride;
+            p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N;
+            p.u[3] = in_off; p.u[4] = out_off;
             p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
-            ctx_.record_dispatch("weff_gemv_b4", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
+            ctx_.record_dispatch(M == 1u ? "weff_gemv_b4" : "weff_gemv_b2", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
                                  {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}});
+        } else {
+            for (uint32_t mb = 0; mb < M; mb += 4u) {
+                uint32_t ms = std::min(4u, M - mb);
+                P16 p{};
+                p.u[0] = ms; p.u[1] = r.K; p.u[2] = r.N;
+                p.u[3] = in_off + mb * in_stride; p.u[4] = out_off + mb * out_stride;
+                p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
+                ctx_.record_dispatch("weff_gemv_b4", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
+                                     {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}});
+            }
         }
         return;
     }
@@ -909,8 +924,8 @@ void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in
                          GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
     if (M == 0) return;
     if (r.N <= 4096u) {
-        uint32_t ks = std::min(uint32_t(r.K), std::min(128u, std::max(8u, 16384u / std::max<uint32_t>(1u, r.N))));
-        ks = std::max(1u, std::min(ks, std::min<uint32_t>(128u, uint32_t(r.K))));
+        uint32_t ks = std::min(uint32_t(r.K), std::min(32u, std::max(4u, 8192u / std::max<uint32_t>(1u, r.N))));
+        ks = std::max(1u, std::min(ks, uint32_t(r.K)));
         for (uint32_t mb = 0; mb < M; mb += 16u) {
             uint32_t ms = std::min(16u, M - mb);
             uint32_t ks_local = ks;
@@ -959,18 +974,21 @@ void Model::hc_mix(const HCRef& hc, uint32_t M) {
     else
         dense_linear(hc.up_dense, t_buf_.get(), 0, uint32_t(cfg.hc_rank), wpre_buf_.get(), 0, H * D, M);
 
-    P16 tail{};
-    tail.u[0] = M; tail.u[1] = D; tail.u[2] = H; tail.u[3] = 0;
-    tail.u[4] = 0; tail.u[5] = 0; tail.u[6] = 0; tail.u[7] = 0; tail.u[8] = 0;
-    ctx_.record_dispatch("gr_tail", tail.u, sizeof(tail.u), (D + 63u) / 64u, M, 1,
-                         {{gr_normed_buf_.get(), 0}, {wpre_buf_.get(), 0}, {vec_buf_.get(), 0},
-                          {gr_mixed_buf_.get(), 0}, {gr_post_buf_.get(), 0}});
     if (hc.has_combine != 0u) {
         P16 tp{};
-        tp.u[0] = M; tp.u[1] = H; tp.u[2] = D; tp.u[3] = 0; tp.u[4] = hc.inject_off; tp.u[5] = 0;
-        ctx_.record_dispatch("gr_post", tp.u, sizeof(tp.u), 1, M, 1,
-                             {{gr_normed_buf_.get(), 0}, {vec_buf_.get(), 0}, {dummy_buf_.get(), 0},
-                              {gr_post_buf_.get(), 0}});
+        tp.u[0] = M; tp.u[1] = D; tp.u[2] = H;
+        tp.u[3] = 0; tp.u[4] = hc.inject_off; tp.u[5] = 0;
+        tp.u[6] = 0; tp.u[7] = 0; tp.u[8] = 0;
+        ctx_.record_dispatch("gr_tail_post", tp.u, sizeof(tp.u), (D + 255u) / 256u + 1u, M, 1,
+                             {{gr_normed_buf_.get(), 0}, {wpre_buf_.get(), 0}, {vec_buf_.get(), 0},
+                              {gr_mixed_buf_.get(), 0}, {gr_post_buf_.get(), 0}, {gr_normed_buf_.get(), 0}});
+    } else {
+        P16 tail{};
+        tail.u[0] = M; tail.u[1] = D; tail.u[2] = H; tail.u[3] = 0;
+        tail.u[4] = 0; tail.u[5] = 0; tail.u[6] = 0; tail.u[7] = 0; tail.u[8] = 0;
+        ctx_.record_dispatch("gr_tail", tail.u, sizeof(tail.u), (D + 63u) / 64u, M, 1,
+                             {{gr_normed_buf_.get(), 0}, {wpre_buf_.get(), 0}, {vec_buf_.get(), 0},
+                              {gr_mixed_buf_.get(), 0}, {gr_post_buf_.get(), 0}});
     }
     });
 }
@@ -1133,7 +1151,15 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
 
     });
     prof_section("moe_routed_gu", [&]() {
-    // Gate experts
+    const char* ge = std::getenv("STRIXWIN_MOE_GROUPED");
+    bool use_grouped = (M >= 16u) && !(ge && ge[0] == '0');
+    uint32_t max_groups = R / 16u + std::min<uint32_t>(uint32_t(cfg.num_experts), R) + 8u;
+    if (use_grouped) {
+        P16 gb{};
+        gb.u[0] = R; gb.u[1] = 16u;
+        ctx_.record_dispatch("moe_group_build", gb.u, sizeof(gb.u), 1, 1, 1,
+                             {{router_sel_buf_.get(), 0}, {moe_sorted_buf_.get(), 0}, {moe_gdesc_buf_.get(), 0}});
+    }
     auto moe_had = [&](uint32_t K, const GpuBuffer* in_buf, uint32_t in_stride, uint32_t mode, uint32_t suh_off) {
         P16 p{};
         p.u[0] = K; p.u[1] = R; p.u[2] = 0; p.u[3] = suh_off; p.u[4] = 0;
@@ -1154,12 +1180,22 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         P16 mg{};
         mg.u[0] = R; mg.u[1] = K; mg.u[2] = N; mg.u[5] = 0; mg.u[7] = ks; mg.u[10] = K;
         mg.u[11] = mt.cb;
-        ctx_.record_dispatch(old_gemv ? "moe_expert_gemv_reg" : "moe_expert_gemv_fast", mg.u, sizeof(mg.u), (N + 63u) / 64u, R, ks,
-                             {{mt.trellis_slab.get(), 0},
-                              {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
-                              {meta_u32_buf_.get(), uint64_t(bits_tab) * 4ull},
-                              {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
-                              {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+        if (use_grouped) {
+            ctx_.record_dispatch("moe_group_gemm16", mg.u, sizeof(mg.u), (N + 63u) / 64u, max_groups, ks,
+                                 {{mt.trellis_slab.get(), 0},
+                                  {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
+                                  {meta_u32_buf_.get(), uint64_t(bits_tab) * 4ull},
+                                  {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
+                                  {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0},
+                                  {moe_gdesc_buf_.get(), 0}, {moe_sorted_buf_.get(), 0}});
+        } else {
+            ctx_.record_dispatch(old_gemv ? "moe_expert_gemv_reg" : "moe_expert_gemv_fast", mg.u, sizeof(mg.u), (N + 63u) / 64u, R, ks,
+                                 {{mt.trellis_slab.get(), 0},
+                                  {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
+                                  {meta_u32_buf_.get(), uint64_t(bits_tab) * 4ull},
+                                  {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0},
+                                  {moe_svh_buf_.get(), 0}, {moe_part_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+        }
 
         P16 so{};
         so.u[0] = R; so.u[1] = N; so.u[2] = ks; so.u[3] = svh_off; so.u[4] = N;
@@ -1171,7 +1207,6 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
 
     moe_had(D, gr_mixed_buf_.get(), D, 0, mt.gate_suh_off);
     moe_gemv(D, inter, mt.gate_off_tab_off, mt.gate_bits_tab_off, mt.gate_svh_off, gate_out_buf_.get(), inter);
-
     moe_had(D, gr_mixed_buf_.get(), D, 0, mt.up_suh_off);
     moe_gemv(D, inter, mt.up_off_tab_off, mt.up_bits_tab_off, mt.up_svh_off, up_out_buf_.get(), inter);
 
@@ -1296,7 +1331,8 @@ void Model::forward_block(uint32_t block_idx, uint32_t M) {
     hc_apply(w.mlp_hc, moe_out_buf_.get(), 0, M);
 }
 
-void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows) {
+void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows,
+                          bool download_logits) {
     uint32_t M = uint32_t(ids_chunk.size());
     if (M == 0) return;
     if (M > uint32_t(chunk_size_)) throw std::runtime_error("Chunk larger than configured chunk_size");
@@ -1344,16 +1380,28 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
         prof_section("final_mixer_and_lm_head", [&]() {
         exl3_linear(lm_head_, gr_mixed_buf_.get(), last_off, D, lbuf, 0, uint32_t(cfg.vocab_size), all_logits_rows ? M : 1u);
         });
+        if (all_logits_rows && !download_logits) {
+            for (uint32_t r = 0; r < M; ++r) {
+                P16 am{};
+                am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = r * uint32_t(cfg.vocab_size); am.u[2] = r;
+                ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                                     {{verify_logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+            }
+        }
     }
     auto tr0 = std::chrono::steady_clock::now();
+    const char* tr_env2 = std::getenv("STRIXWIN_TRACE");
+    bool trace_eoc = (tr_env2 && tr_env2[0] != 0);
+    if (trace_eoc) ctx_.trace_mark("end_of_chunk");
     ctx_.submit_and_wait();
+    if (trace_eoc) ctx_.trace_flush_print();
     auto ts1 = std::chrono::steady_clock::now();
 
     pos_ += M;
     last_chunk_rows_ = M;
     hist_tokens_.insert(hist_tokens_.end(), ids_chunk.begin(), ids_chunk.end());
 
-    if (compute_logits) {
+    if (compute_logits && download_logits) {
         last_logits_.resize(size_t(cfg.vocab_size));
         if (all_logits_rows) {
             last_chunk_all_logits_.resize(size_t(M) * size_t(cfg.vocab_size));
@@ -1426,86 +1474,65 @@ std::vector<float> Model::all_streams_rows(uint32_t rows) const {
     return out;
 }
 
-void Model::forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk) {
+void Model::forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk, bool download_logits) {
     if (ids_chunk.size() > 16u)
         throw std::runtime_error("forward_chunk_all_logits supports up to 16 rows per chunk");
     save_hist_states_ = true;
-    try { run_one_chunk(ids_chunk, true, true); }
+    try { run_one_chunk(ids_chunk, true, true, download_logits); }
     catch (...) { save_hist_states_ = false; throw; }
     save_hist_states_ = false;
 }
 
+int64_t Model::last_argmax_gpu() {
+    uint32_t best = 0;
+    ctx_.begin_commands();
+    P16 am{};
+    am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = 0; am.u[2] = 0;
+    ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                         {{logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+    ctx_.submit_and_wait();
+    ctx_.download(*argmax_buf_, &best, 4);
+    return int64_t(best);
+}
+
+int64_t Model::forward_chunk_argmax_gpu(const std::vector<int64_t>& ids) {
+    if (ids.empty()) return last_argmax_gpu();
+    size_t done = 0;
+    while (done < ids.size()) {
+        size_t n = std::min(size_t(chunk_size_), ids.size() - done);
+        std::vector<int64_t> sub(ids.begin() + std::ptrdiff_t(done), ids.begin() + std::ptrdiff_t(done + n));
+        bool last = (done + n == ids.size());
+        run_one_chunk(sub, last, false, false);
+        done += n;
+    }
+    return last_argmax_gpu();
+}
+
 void Model::restore_prefix_state(uint32_t i_accepted_rows) {
-    if (i_accepted_rows == 0) { restore_trunk_state(); return; }
     const uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
     const uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
-    ctx_.begin_commands();
-    auto cp_off = [&](const GpuBuffer* src, uint32_t sw, const GpuBuffer* dst, uint32_t n) {
-        P16 p{}; p.u[0] = n; p.u[1] = sw; p.u[2] = 0;
-        ctx_.record_dispatch("gpu_copy", p.u, sizeof(p.u), (n + 255u) / 256u, 1, 1, {{src, 0}, {dst, 0}});
-    };
+    std::vector<VkContext::CopyRegion> copies;
+    copies.reserve(gdn_states_.size() * 2 + 1);
     for (size_t g = 0; g < gdn_states_.size(); ++g) {
-        cp_off(gdn_hist_conv_slab_.get(), uint32_t(g) * 16u * conv_f + (i_accepted_rows - 1u) * conv_f,
-               gdn_states_[g].conv_state.get(), conv_f);
-        cp_off(gdn_hist_recur_slab_.get(), uint32_t(g) * 16u * rec_f + (i_accepted_rows - 1u) * rec_f,
-               gdn_states_[g].recur_state.get(), rec_f);
+        copies.push_back({gdn_hist_conv_slab_.get(), gdn_states_[g].conv_state.get(),
+                          uint64_t(conv_f) * 4ull, uint64_t(uint32_t(g) * 16u + i_accepted_rows - 1u) * conv_f * 4ull, 0});
+        copies.push_back({gdn_hist_recur_slab_.get(), gdn_states_[g].recur_state.get(),
+                          uint64_t(rec_f) * 4ull, uint64_t(uint32_t(g) * 16u + i_accepted_rows - 1u) * rec_f * 4ull, 0});
     }
     if (has_ple_ && ple_hist_slab_)
-        cp_off(ple_hist_slab_.get(), (i_accepted_rows - 1u) * 8192u * 9u, ple_conv_state_buf_.get(), 8192u * 9u);
-    ctx_.submit_and_wait();
-
-    pos_ = snap_pos_ + i_accepted_rows;
-    for (size_t j = 0; j < snap_pooled_done_.size() && j < attn_states_.size(); ++j)
-        attn_states_[j].pooled_done = snap_pooled_done_[j];
-}
-
-static int64_t g_probe_token = 13;
-
-
-void Model::snapshot_trunk_state() {
-    const uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
-    const uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
+        copies.push_back({ple_hist_slab_.get(), ple_conv_state_buf_.get(),
+                          uint64_t(8192u * 9u) * 4ull, uint64_t(i_accepted_rows - 1u) * 8192u * 9u * 4ull, 0});
     ctx_.begin_commands();
-    auto cp = [&](const GpuBuffer* src, const GpuBuffer* dst, uint32_t words) {
-        P16 p{}; p.u[0] = words; p.u[1] = 0; p.u[2] = 0;
-        ctx_.record_dispatch("gpu_copy", p.u, sizeof(p.u), (words + 255u) / 256u, 1, 1, {{src, 0}, {dst, 0}});
-    };
-    for (size_t i = 0; i < gdn_states_.size(); ++i) {
-        cp(gdn_states_[i].conv_state.get(), snap_gdn_conv_[i].get(), conv_f);
-        cp(gdn_states_[i].recur_state.get(), snap_gdn_recur_[i].get(), rec_f);
-    }
-    if (has_ple_ && snap_ple_conv_)
-        cp(ple_conv_state_buf_.get(), snap_ple_conv_.get(), 8192u * 9u);
+    ctx_.record_copy_batch(copies);
     ctx_.submit_and_wait();
 
-    snap_pos_ = pos_;
-    snap_hist_tokens_ = hist_tokens_;
-    snap_pooled_done_.clear();
-    size_t ntrunk_attn = has_mtp_ ? size_t(attn_slot_of_block_[size_t(cfg.num_hidden_layers)]) : attn_states_.size();
-    for (size_t i = 0; i < ntrunk_attn; ++i) snap_pooled_done_.push_back(attn_states_[i].pooled_done);
+    pos_ = round_pos_ + i_accepted_rows;
+    for (size_t j = 0; j < round_pooled_done_.size() && j < attn_states_.size(); ++j)
+        attn_states_[j].pooled_done = round_pooled_done_[j];
 }
 
-void Model::restore_trunk_state() {
-    const uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
-    const uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
-    ctx_.begin_commands();
-    auto cp = [&](const GpuBuffer* src, const GpuBuffer* dst, uint32_t words) {
-        P16 p{}; p.u[0] = words; p.u[1] = 0; p.u[2] = 0;
-        ctx_.record_dispatch("gpu_copy", p.u, sizeof(p.u), (words + 255u) / 256u, 1, 1, {{src, 0}, {dst, 0}});
-    };
-    for (size_t i = 0; i < gdn_states_.size(); ++i) {
-        cp(snap_gdn_conv_[i].get(), gdn_states_[i].conv_state.get(), conv_f);
-        cp(snap_gdn_recur_[i].get(), gdn_states_[i].recur_state.get(), rec_f);
-    }
-    if (has_ple_ && snap_ple_conv_)
-        cp(snap_ple_conv_.get(), ple_conv_state_buf_.get(), 8192u * 9u);
-    ctx_.submit_and_wait();
 
-    pos_ = snap_pos_;
-    hist_tokens_ = snap_hist_tokens_;
-    for (size_t i = 0; i < snap_pooled_done_.size() && i < attn_states_.size(); ++i)
-        attn_states_[i].pooled_done = snap_pooled_done_[i];
-}
+
 
 int64_t Model::mtp_run(const std::vector<int64_t>& tok_ids, const std::vector<float>& th_stack_flat,
                        uint32_t mtp_past_len, bool compute_draft, std::vector<float>* out_last_stack) {
@@ -1519,6 +1546,23 @@ int64_t Model::mtp_run(const std::vector<int64_t>& tok_ids, const std::vector<fl
     ctx_.upload(*mtp_th_buf_, th_stack_flat.data(), size_t(M) * H * D * 4);
 
     ctx_.begin_commands();
+    record_mtp_pass(M, mtp_past_len, compute_draft, 0);
+    ctx_.submit_and_wait();
+
+    if (out_last_stack) {
+        out_last_stack->resize(size_t(H) * D);
+        ctx_.download(*streams_buf_, out_last_stack->data(), size_t(H) * D * 4, uint64_t(M - 1u) * H * D * 4ull);
+    }
+    if (compute_draft) {
+        uint32_t out_id = 0;
+        ctx_.download(*argmax_buf_, &out_id, 4);
+        return int64_t(out_id);
+    }
+    return -1;
+}
+
+void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draft, uint32_t argmax_slot) {
+    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
 
     P16 em{};
     em.u[0] = D; em.u[1] = M; em.u[2] = H; em.u[3] = 0; em.u[4] = 0; em.u[5] = 1; em.u[6] = 0;
@@ -1579,23 +1623,10 @@ int64_t Model::mtp_run(const std::vector<int64_t>& tok_ids, const std::vector<fl
             exl3_linear(lm_head_, gr_mixed_buf_.get(), last_off, D, draft_logits_buf_.get(), 0, V, 1u);
         }
         P16 am{};
-        am.u[0] = V; am.u[1] = 0; am.u[2] = 0;
+        am.u[0] = V; am.u[1] = 0; am.u[2] = argmax_slot;
         ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
                              {{draft_logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
     }
-
-    ctx_.submit_and_wait();
-
-    if (out_last_stack) {
-        out_last_stack->resize(size_t(H) * D);
-        ctx_.download(*streams_buf_, out_last_stack->data(), size_t(H) * D * 4, uint64_t(M - 1u) * H * D * 4ull);
-    }
-    if (compute_draft) {
-        uint32_t out_id = 0;
-        ctx_.download(*argmax_buf_, &out_id, 4);
-        return int64_t(out_id);
-    }
-    return -1;
 }
 
 int64_t Model::mtp_begin_greedy() {
@@ -1610,7 +1641,6 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
     (void)eos_token;
     const int D = std::max(1, std::min(num_draft, 8));
     const uint32_t H = uint32_t(cfg.hc_mult), Dm = uint32_t(cfg.hidden_size), HD = H * Dm;
-    const size_t V = size_t(cfg.vocab_size);
     if (pos_ < 1u || !has_mtp_) return {};
     const uint32_t N = pos_;  // mtp_pending_tok_ sits at index N, already emitted to user, not yet fed to trunk
 
@@ -1627,7 +1657,10 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
         th0.assign(allr.end() - std::ptrdiff_t(HD), allr.end());
     }
 
-    snapshot_trunk_state();
+    round_pos_ = N;
+    round_pooled_done_.clear();
+    size_t ntrunk_attn = has_mtp_ ? size_t(attn_slot_of_block_[size_t(cfg.num_hidden_layers)]) : attn_states_.size();
+    for (size_t i = 0; i < ntrunk_attn; ++i) round_pooled_done_.push_back(attn_states_[i].pooled_done);
 
     // Sync MTP KV cache for committed positions [mtp_kv_synced_pos_, N) (all positions < pos_ processed by trunk).
     if (mtp_kv_synced_pos_ < N) {
@@ -1649,17 +1682,32 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
         mtp_kv_synced_pos_ = N;
     }
 
-    // Draft D tokens for positions N+1 .. N+D given pending token at position N.
-    std::vector<int64_t> drafts;
-    drafts.reserve(size_t(D));
-    std::vector<float> th = th0, next_th;
-    for (int s = 0; s < D; ++s) {
-        uint32_t mtp_past = N + uint32_t(s);
-        int64_t tok_in = (s == 0) ? mtp_pending_tok_ : drafts.back();
-        int64_t dtok = mtp_run({tok_in}, th, mtp_past, true, (s + 1 < D) ? &next_th : nullptr);
-        drafts.push_back(dtok);
-        if (s + 1 < D) th.swap(next_th);
+    // GPU-side draft chain: D draft steps recorded into ONE command buffer, token and stack passed via GPU copies.
+    {
+        uint32_t t0 = uint32_t(mtp_pending_tok_);
+        ctx_.upload(*tok_ids_buf_, &t0, 4);
+        ctx_.upload(*mtp_th_buf_, th0.data(), size_t(HD) * 4);
+        ctx_.begin_commands();
+        for (int s = 0; s < D; ++s) {
+            record_mtp_pass(1u, N + uint32_t(s), true, uint32_t(s));
+            if (s + 1 < D) {
+                P16 ct{};
+                ct.u[0] = 1u; ct.u[1] = uint32_t(s); ct.u[2] = 0u;
+                ctx_.record_dispatch("gpu_copy", ct.u, sizeof(ct.u), 1, 1, 1,
+                                     {{argmax_buf_.get(), 0}, {tok_ids_buf_.get(), 0}});
+                P16 cs{};
+                cs.u[0] = HD; cs.u[1] = 0u; cs.u[2] = 0u;
+                ctx_.record_dispatch("gpu_copy", cs.u, sizeof(cs.u), (HD + 255u) / 256u, 1, 1,
+                                     {{streams_buf_.get(), 0}, {mtp_th_buf_.get(), 0}});
+            }
+        }
+        ctx_.submit_and_wait();
     }
+    double draft_gpu_ms = ctx_.last_gpu_submit_ms;
+    std::vector<uint32_t> draft_ids(size_t(D), 0);
+    ctx_.download(*argmax_buf_, draft_ids.data(), size_t(D) * 4);
+    std::vector<int64_t> drafts(size_t(D), 0);
+    for (int k = 0; k < D; ++k) drafts[size_t(k)] = int64_t(draft_ids[size_t(k)]);
     double tp1 = now_s();
 
     // Target verify chunk inputs: [pending_old, drafts[0..D-2]] (D tokens at positions N .. N+D-1).
@@ -1668,22 +1716,15 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
     verify_inputs.push_back(mtp_pending_tok_);
     for (int k = 0; k < D - 1; ++k) verify_inputs.push_back(drafts[size_t(k)]);
 
-    forward_chunk_all_logits(verify_inputs);
-    std::vector<float> verify_stacks = all_streams_rows(uint32_t(D));
-    std::vector<float> vlogits = last_chunk_all_logits_;
-    double tp2 = now_s();
-
-    auto argmax_row = [&](size_t r) -> int64_t {
-        const float* p = vlogits.data() + r * V;
-        size_t b = 0; float bv = p[0];
-        for (size_t i = 1; i < V; ++i) if (p[i] > bv) { bv = p[i]; b = i; }
-        return int64_t(b);
-    };
+    forward_chunk_all_logits(verify_inputs, false);
+    double ver_gpu_ms = ctx_.last_gpu_submit_ms;
+    std::vector<uint32_t> pred_ids(size_t(D), 0);
+    ctx_.download(*argmax_buf_, pred_ids.data(), size_t(D) * 4);
 
     std::vector<int64_t> emitted_new;
     size_t first_bad = size_t(D);
     for (int k = 0; k < D; ++k) {
-        int64_t t_pred = argmax_row(size_t(k));
+        int64_t t_pred = int64_t(pred_ids[size_t(k)]);
         if (drafts[size_t(k)] != t_pred) {
             first_bad = size_t(k);
             emitted_new.insert(emitted_new.end(), drafts.begin(), drafts.begin() + std::ptrdiff_t(k));
@@ -1691,23 +1732,24 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
             break;
         }
     }
+    double tp2 = now_s();
+
+    uint32_t committed_rows = (first_bad == size_t(D)) ? uint32_t(D) : uint32_t(first_bad + 1u);
+    std::vector<float> verify_stacks(size_t(committed_rows) * HD);
+    ctx_.download(*streams_buf_, verify_stacks.data(), verify_stacks.size() * 4);
 
     if (first_bad == size_t(D)) {
         emitted_new = drafts;
         mtp_pending_tok_ = drafts.back();
-        last_trunk_stacks_ = verify_stacks;
+        last_trunk_stacks_.swap(verify_stacks);
         last_trunk_stack_base_ = N;
-        last_logits_.assign(vlogits.end() - std::ptrdiff_t(V), vlogits.end());
     } else {
         uint32_t k = uint32_t(first_bad);
-        uint32_t committed_rows = k + 1u;  // pending_old + k accepted drafts processed by trunk
         restore_prefix_state(committed_rows);
         hist_tokens_.resize(size_t(N));
         hist_tokens_.push_back(mtp_pending_tok_);
         for (uint32_t j = 0; j < k; ++j) hist_tokens_.push_back(drafts[j]);
-        std::memcpy(last_logits_.data(), vlogits.data() + size_t(k) * V, V * 4);
         mtp_pending_tok_ = emitted_new.back();
-        verify_stacks.resize(size_t(committed_rows) * HD);
         last_trunk_stacks_.swap(verify_stacks);
         last_trunk_stack_base_ = N;
         mtp_kv_synced_pos_ = std::min(mtp_kv_synced_pos_, N);
@@ -1715,8 +1757,8 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
 
     if (mtp_prof) {
         double tp3 = now_s();
-        std::printf("[mtp-round] first_bad=%zu new_tok=%zu snap=%.1f chain=%.1f verify+rest=%.1f total=%.1f ms\n",
-                    first_bad, emitted_new.size(), tp1 - tp0, tp2 - tp1, tp3 - tp2, tp3 - tp0);
+        std::printf("[mtp-round] first_bad=%zu new_tok=%zu draft_ms=%.2f (draftGPU=%.2f) verify_ms=%.2f (verGPU=%.2f) rest_ms=%.1f total=%.1f ms\n",
+                    first_bad, emitted_new.size(), tp1 - tp0, draft_gpu_ms, tp2 - tp1, ver_gpu_ms, tp3 - tp2, tp3 - tp0);
         std::fflush(stdout);
     }
     mtp_stats.rounds++;
@@ -1758,11 +1800,6 @@ std::vector<int64_t> Model::generate_greedy(const std::vector<int64_t>& prompt_i
     auto is_eos = [&](int64_t t) {
         return t == 248046 || t == 248044 || t == int64_t(tok_->eos_token_id()) || (eos_token >= 0 && t == eos_token);
     };
-    auto argmax_vec = [&](const std::vector<float>& lg) -> int64_t {
-        size_t best = 0; float bv = lg[0];
-        for (size_t i = 1; i < lg.size(); ++i) if (lg[i] > bv) { bv = lg[i]; best = i; }
-        return int64_t(best);
-    };
 
     bool use_mtp = (num_draft_tokens > 0 && has_mtp_);
     bool stop = false;
@@ -1772,24 +1809,24 @@ std::vector<int64_t> Model::generate_greedy(const std::vector<int64_t>& prompt_i
         if (!is_eos(t0)) out.push_back(t0); else stop = true;
     } else {
         auto tp0 = std::chrono::steady_clock::now();
-        forward_chunk(prompt_ids, true);
+        int64_t first_tok = forward_chunk_argmax_gpu(prompt_ids);
         prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         gpu_ms_accum = 0.0; wall_ms_accum = 0.0;
+        if (!is_eos(first_tok)) out.push_back(first_tok); else stop = true;
+        while (int(out.size()) < max_new_tokens && !stop) {
+            int64_t t = forward_chunk_argmax_gpu({out.back()});
+            if (is_eos(t)) break;
+            out.push_back(t);
+        }
+        return out;
     }
     if (use_mtp) { gpu_ms_accum = 0.0; wall_ms_accum = 0.0; }
     while (int(out.size()) < max_new_tokens && !stop) {
-        if (use_mtp) {
-            auto batch = mtp_speculative_round(num_draft_tokens, eos_token);
-            for (int64_t t : batch) {
-                if (is_eos(t)) { stop = true; break; }
-                out.push_back(t);
-                if (int(out.size()) >= max_new_tokens) break;
-            }
-        } else {
-            int64_t t = argmax_vec(last_logits_);
-            if (is_eos(t)) break;
+        auto batch = mtp_speculative_round(num_draft_tokens, eos_token);
+        for (int64_t t : batch) {
+            if (is_eos(t)) { stop = true; break; }
             out.push_back(t);
-            if (int(out.size()) < max_new_tokens) forward_chunk({t}, true);
+            if (int(out.size()) >= max_new_tokens) break;
         }
     }
     return out;

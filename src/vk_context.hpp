@@ -51,6 +51,7 @@ public:
     std::shared_ptr<GpuBuffer> create_buffer(VkDeviceSize size, bool device_local = true,
                                              VkBufferUsageFlags extra_usage = 0, bool host_mapped = true);
     void print_memory_types() const;
+    void dump_pipeline_info(const std::string& name);
     void upload(const GpuBuffer& dst, const void* src, VkDeviceSize bytes, VkDeviceSize dst_offset = 0);
     void download(const GpuBuffer& src, void* dst, VkDeviceSize bytes, VkDeviceSize src_offset = 0);
     void upload_bytes(const GpuBuffer& dst, const void* src, size_t bytes, size_t dst_offset = 0);
@@ -62,10 +63,19 @@ public:
                          uint32_t gx, uint32_t gy, uint32_t gz,
                          const std::vector<BufferBinding>& bindings);
 
+    struct CopyRegion {
+        const GpuBuffer* src = nullptr;
+        const GpuBuffer* dst = nullptr;
+        VkDeviceSize size = 0, src_off = 0, dst_off = 0;
+    };
+    void record_copy_batch(const std::vector<CopyRegion>& copies);
+
     void begin_commands();
     void submit_and_wait(bool add_barrier_after_batch = true);
     double last_gpu_submit_ms = 0.0;
     bool gpu_timestamps_enabled = false;
+    bool cooperative_matrix_enabled = false;
+    bool skip_redundant_binds = false;
 
     void run_simple(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
                     uint32_t gx, uint32_t gy, uint32_t gz,
@@ -83,6 +93,8 @@ public:
     VkPhysicalDeviceProperties properties() const { return props_; }
 
     void memory_barrier(VkAccessFlags src_access, VkAccessFlags dst_access);
+    void trace_mark(const std::string& label);
+    void trace_flush_print();
 
 private:
     struct DescriptorCacheKey {
@@ -125,11 +137,15 @@ private:
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
+    VkQueryPool trace_pool_ = VK_NULL_HANDLE;
+    std::vector<std::string> trace_labels_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
 
     std::unordered_map<std::string, VkPipeline> pipelines_;
     std::unordered_map<DescriptorCacheKey, VkDescriptorSet, DescriptorKeyHash> ds_cache_;
+    VkPipeline last_bound_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet last_bound_ds_ = VK_NULL_HANDLE;
 };
 
 } // namespace strixwin

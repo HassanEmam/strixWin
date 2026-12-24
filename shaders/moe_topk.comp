@@ -2,13 +2,16 @@
 #include "common.glsl"
 
 // Top-k + softmax over precomputed router logits [M][E] -> selected ids [M][top_k] (uint), weights [M][top_k] (float).
+// Parallel argmax over 64 lanes (4 elements per lane) instead of single-thread scan.
 DECL_RW_BUF(0, b0);
 DECL_RW_BUF(1, b1);
 DECL_RW_BUF(2, b2);
 
 layout(local_size_x = 64) in;
-shared float sh_logits[256];
 shared float sh_selv[256];
+shared float sh_red_v[64];
+shared uint sh_red_i[64];
+shared float sh_top[32];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -18,32 +21,46 @@ void main() {
 
     for (uint i = tid; i < 256u; i += 64u) {
         float v = (i < E) ? uintBitsToFloat(b0.data[p.u3 + m * E + i]) : -1e30f;
-        sh_logits[i] = v;
         sh_selv[i] = v;
     }
     barrier();
 
-    if (tid == 0u) {
-        float maxv = -1e30f;
-        for (uint k = 0u; k < top_k; ++k) {
-            float bv = -1e30f;
-            uint be = 0u;
-            for (uint e = 0u; e < E; ++e) {
-                float v = sh_selv[e];
-                if (v > bv) { bv = v; be = e; }
+    for (uint k = 0u; k < top_k; ++k) {
+        float bv = -1e30f;
+        uint bi = 0xffffffffu;
+        for (uint e = tid; e < E; e += 64u) {
+            float v = sh_selv[e];
+            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+        }
+        sh_red_v[tid] = bv;
+        sh_red_i[tid] = bi;
+        barrier();
+        for (uint off = 32u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                float ov = sh_red_v[tid + off];
+                uint oi = sh_red_i[tid + off];
+                if (ov > sh_red_v[tid] || (ov == sh_red_v[tid] && oi < sh_red_i[tid])) {
+                    sh_red_v[tid] = ov;
+                    sh_red_i[tid] = oi;
+                }
             }
-            sh_selv[be] = -1e30f;
+            barrier();
+        }
+        if (tid == 0u) {
+            uint be = sh_red_i[0];
+            float bestv = sh_red_v[0];
             b1.data[p.u4 + m * top_k + k] = be;
-            sh_logits[k] = bv;  // store top logits in first top_k slots of shared array
-            if (bv > maxv) maxv = bv;
+            sh_top[k] = bestv;
+            sh_selv[be] = -1e30f;
         }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float maxv = sh_top[0];
+        for (uint k = 0u; k < top_k; ++k) if (sh_top[k] > maxv) maxv = sh_top[k];
         float esum = 0.0f;
-        for (uint k = 0u; k < top_k; ++k) {
-            float e = exp(sh_logits[k] - maxv);
-            sh_logits[k] = e;
-        }
-        for (uint k = 0u; k < top_k; ++k) esum += sh_logits[k];
-        for (uint k = 0u; k < top_k; ++k)
-            b2.data[p.u5 + m * top_k + k] = floatBitsToUint(sh_logits[k] / esum);
+        for (uint k = 0u; k < top_k; ++k) { float e = exp(sh_top[k] - maxv); sh_top[k] = e; esum += e; }
+        for (uint k = 0u; k < top_k; ++k) b2.data[p.u5 + m * top_k + k] = floatBitsToUint(sh_top[k] / esum);
     }
 }

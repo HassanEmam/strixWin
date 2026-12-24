@@ -91,10 +91,10 @@ Each item below is incremental and independently testable against a reference:
 ## Stage 4 — Cross-Cutting Runtime Improvements Needed at Scale
 
 1. **Prefill GEMM with `VK_KHR_cooperative_matrix`**:
-   - Current `weff_gemv_b4` handles up to 4 rows per weight pass, so 128-row prefill chunks re-read weights 32x (~98 tok/s at 682 tokens).
+   - Non-expert `weff_gemv_b4` handles up to 4 rows per weight pass; grouped MoE prefill (`moe_group_gemm16`, default for M>=16) improved 512–1024-token prefill to ~176–182 tok/s (705-token HTTP prompt ~158 tok/s), but non-expert GEMM remains ~2 TFLOP/s class on this Windows Vulkan driver.
    - Implement 16x16x16 FP16 cooperative-matrix tiled GEMM (or a standard 64x64 LDS-tiled FP16 GEMM as a fallback) over `W_eff` `[N][K]` reading tiles of `xh` and `W` into LDS. Expected prefill gain: 4-8x on prompts > 64 tokens, raising prefill from ~100 tok/s toward 500-1000+ tok/s.
 2. **Prefix / prompt caching with GDN checkpoints**:
-   - Reuse the snapshot slab mechanism already written for MTP (`snapshot_trunk_state`, per-row `gdn_conv`/`gdn_recur`/`ple_conv` history slabs).
+   - Reuse the per-row recurrent history slab mechanism already used for MTP rollback (`gdn_conv`/`gdn_recur`/`ple_conv` history slabs and `restore_prefix_state`).
    - Cache KV + GDN + PLE states at prompt-prefix boundaries keyed by a rolling hash of token IDs; on new request, restore matching prefix state (`gpu_copy` dispatch chain) and prefill only the suffix.
 3. **Concurrent sequences (continuous batching)**:
    - Parameterize state slots per sequence: `gdn_states_` per sequence slot (30 layers × ~2.1 MB = ~63 MB per sequence — 8 concurrent sequences ≈ 0.5 GB VRAM), KV cache paged by blocks (`max_ctx` currently preallocated per attention state — 10 layers × 2 caches × 8192 × 512 × 4 B ≈ 335 MB per sequence at 8k ctx, so block-paged KV pool avoids preallocating max context per user).

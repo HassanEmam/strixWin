@@ -1,0 +1,59 @@
+#version 460
+#include "common.glsl"
+
+// Horizontal fusion of gr_tail (first gx_tail workgroups in x) and gr_post (last workgroup in x).
+// Push: u0=M, u1=D, u2=H, u3=normed_vec4_off (floats/4? pass float offset, div4 here), u4=inject_off (floats),
+//       u5=post_out_off (floats), u6=mixed_out_off (floats), u7=normed_float_off (floats), u8=wpre_float_off (floats)
+DECL_RW_BUF(0, b0); // gr_normed uint view
+DECL_RW_BUF(1, b1); // wpre uint view
+layout(set = 0, binding = 2) buffer W4_t { vec4 data[]; } b2v; // vec_buf (inject) vec4 view
+DECL_RW_BUF(3, b3); // gr_mixed out
+DECL_RW_BUF(4, b4); // gr_post out
+layout(set = 0, binding = 5) buffer N4_t { vec4 data[]; } b0v; // gr_normed vec4 view
+
+layout(local_size_x = 256) in;
+shared float sh_red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg_x = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint M = p.u0, D = p.u1, H = p.u2;
+    uint tail_wgs = (D + 255u) / 256u;
+    if (wg_x < tail_wgs) {
+        uint d = wg_x * 256u + tid;
+        if (m >= M || d >= D) return;
+        uint nbase = p.u7 + m * H * D + d;
+        uint wbase = p.u8 + m * H * D + d;
+        float acc = 0.0f;
+        for (uint h = 0u; h < H; ++h) {
+            float w = sigmoid_f(uintBitsToFloat(b1.data[wbase + h * D]));
+            float nv = uintBitsToFloat(b0.data[nbase + h * D]);
+            acc += w * nv;
+        }
+        uint hb = f32_to_h16_bits(acc / float(H));
+        b3.data[p.u6 + m * D + d] = floatBitsToUint(half_bits_f(hb));
+        return;
+    }
+
+    // gr_post branch: one workgroup per m
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    float acc = 0.0f;
+    uint nbase = (p.u3 >> 2u) + m * ((H * D) >> 2u);
+    uint wbase = (p.u4 >> 2u) + wid * ((H * D) >> 2u);
+    if (wid < H) {
+        for (uint d4 = lid; d4 < ((H * D) >> 2u); d4 += 64u) {
+            vec4 a = b0v.data[nbase + d4];
+            vec4 b = b2v.data[wbase + d4];
+            acc += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+        }
+    }
+    sh_red[tid] = acc;
+    barrier();
+    for (uint off = 32u; off > 0u; off >>= 1u) {
+        if (lid < off) sh_red[tid] += sh_red[tid + off];
+        barrier();
+    }
+    if (lid == 0u && wid < H) b4.data[p.u5 + m * H + wid] = floatBitsToUint(2.0f * sigmoid_f(sh_red[tid] / float(H)));
+}

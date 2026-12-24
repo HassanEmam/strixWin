@@ -1,27 +1,43 @@
 #version 460
 #include "common.glsl"
 
-// Greedy argmax over logits[N] -> single uint token id in b1.data[u2].
-DECL_RW_BUF(0, b0);
+// Greedy argmax over float logits[N] -> uint token id in b1.data[u2].
+// Push: u0 = N (floats), u1 = float element offset into b0 (multiple of 4), u2 = uint out offset into b1.
+layout(set = 0, binding = 0) buffer L4_t { vec4 data[]; } b0v;
 DECL_RW_BUF(1, b1);
 
-layout(local_size_x = 256) in;
-shared float sh_v[256];
-shared uint sh_i[256];
+layout(local_size_x = 512) in;
+shared float sh_v[512];
+shared uint sh_i[512];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
     float bv = -1e30f;
     uint bi = 0xffffffffu;
     uint N = p.u0;
-    for (uint i = tid; i < N; i += 256u) {
-        float v = uintBitsToFloat(b0.data[p.u1 + i]);
-        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    uint N4 = N >> 2u;
+    uint base4 = p.u1 >> 2u;
+    for (uint i4 = tid; i4 < N4; i4 += 512u) {
+        vec4 v = b0v.data[base4 + i4];
+        uint idx = i4 * 4u;
+        if (v.x > bv || (v.x == bv && idx < bi)) { bv = v.x; bi = idx; }
+        if (v.y > bv || (v.y == bv && idx + 1u < bi)) { bv = v.y; bi = idx + 1u; }
+        if (v.z > bv || (v.z == bv && idx + 2u < bi)) { bv = v.z; bi = idx + 2u; }
+        if (v.w > bv || (v.w == bv && idx + 3u < bi)) { bv = v.w; bi = idx + 3u; }
+    }
+    for (uint i = (N4 << 2u) + tid; i < N; i += 512u) {
+        // remainder handled via uvec load on uint buffer view? Only if remainder nonzero and i index mapped:
+        // Use b0v scalar component via uintBits from vec4? Simpler: loop remainder on last thread via component read.
+        uint rem = i - (N4 << 2u);
+        uint i4 = N4;
+        vec4 v = b0v.data[base4 + i4];
+        float fv = (rem == 0u) ? v.x : ((rem == 1u) ? v.y : v.z);
+        if (fv > bv || (fv == bv && i < bi)) { bv = fv; bi = i; }
     }
     sh_v[tid] = bv;
     sh_i[tid] = bi;
     barrier();
-    for (uint off = 128u; off > 0u; off >>= 1u) {
+    for (uint off = 256u; off > 0u; off >>= 1u) {
         if (tid < off) {
             float ov = sh_v[tid + off];
             uint oi = sh_i[tid + off];

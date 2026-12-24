@@ -165,10 +165,12 @@ void VkContext::init(bool enable_validation, int device_index, bool use_device_l
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
 
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f11;
     f11.pNext = &f12;
     f12.pNext = &f13;
+    f13.pNext = &cmf;
     vkGetPhysicalDeviceFeatures2(physical_device_, &f2);
 
     // Rebuild chain with only the features we enable set to VK_TRUE.
@@ -196,8 +198,17 @@ void VkContext::init(bool enable_validation, int device_index, bool use_device_l
         for (const auto& e : list) if (std::strcmp(e.extensionName, name) == 0) return true;
         return false;
     };
-    if (has_ext("VK_KHR_cooperative_matrix")) exts.push_back("VK_KHR_cooperative_matrix");
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR want_cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    if (has_ext("VK_KHR_cooperative_matrix")) {
+        exts.push_back("VK_KHR_cooperative_matrix");
+        if (cmf.cooperativeMatrix) {
+            want_cm.cooperativeMatrix = VK_TRUE;
+            want13.pNext = &want_cm;
+            cooperative_matrix_enabled = true;
+        }
+    }
     if (has_ext("VK_KHR_shader_float16_int8")) exts.push_back("VK_KHR_shader_float16_int8");
+    if (has_ext("VK_KHR_pipeline_executable_properties")) exts.push_back("VK_KHR_pipeline_executable_properties");
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -247,6 +258,7 @@ VkContext::~VkContext() {
         for (auto& kv : pipelines_) if (kv.second) vkDestroyPipeline(device_, kv.second, nullptr);
         ds_cache_.clear();
         if (query_pool_) vkDestroyQueryPool(device_, query_pool_, nullptr);
+        if (trace_pool_) vkDestroyQueryPool(device_, trace_pool_, nullptr);
         if (descriptor_pool_) vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr);
         if (pipeline_cache_) vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
         if (pipeline_layout_) vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
@@ -264,6 +276,68 @@ uint32_t VkContext::find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags f
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
         if ((type_bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & flags) == flags) return i;
     throw std::runtime_error("find_memory_type failed");
+}
+
+void VkContext::dump_pipeline_info(const std::string& name) {
+    VkPipeline pipe = get_pipeline(name);
+    auto get_props = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutablePropertiesKHR"));
+    auto get_stats = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableStatisticsKHR"));
+    auto get_ir = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
+        vkGetDeviceProcAddr(device_, "vkGetPipelineExecutableInternalRepresentationsKHR"));
+    std::printf("=== Pipeline stats: %s (ext fns %p %p %p) ===\n", name.c_str(), (void*)get_props, (void*)get_stats, (void*)get_ir);
+    if (!get_props || !get_stats) { std::fflush(stdout); return; }
+    VkPipelineInfoKHR pi{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+    pi.pipeline = pipe;
+    uint32_t ne = 0;
+    if (get_props(device_, &pi, &ne, nullptr) != VK_SUCCESS || ne == 0) { std::printf("no exec props\n"); std::fflush(stdout); return; }
+    std::vector<VkPipelineExecutablePropertiesKHR> props(ne);
+    for (auto& p : props) { std::memset(&p, 0, sizeof(p)); p.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR; }
+    get_props(device_, &pi, &ne, props.data());
+    for (uint32_t e = 0; e < ne; ++e) {
+        std::printf("  executable[%u]: %s stages=0x%x\n", e, props[e].name, props[e].stages);
+        VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        ei.pipeline = pipe; ei.executableIndex = e;
+        uint32_t ns = 0;
+        get_stats(device_, &ei, &ns, nullptr);
+        std::vector<VkPipelineExecutableStatisticKHR> stats(ns);
+        for (auto& s : stats) { std::memset(&s, 0, sizeof(s)); s.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR; }
+        get_stats(device_, &ei, &ns, stats.data());
+        for (const auto& s : stats) {
+            std::printf("    stat %-32s fmt=%d int=%lld dbl=%f\n", s.name, int(s.format), (long long)s.value.i64, s.value.f64);
+        }
+        if (get_ir) {
+            uint32_t ni = 0;
+            get_ir(device_, &ei, &ni, nullptr);
+            if (ni > 0) {
+                std::vector<VkPipelineExecutableInternalRepresentationKHR> irs(ni);
+                for (auto& r : irs) { std::memset(&r, 0, sizeof(r)); r.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR; }
+                get_ir(device_, &ei, &ni, irs.data());
+                for (uint32_t i = 0; i < ni; ++i) {
+                    irs[i].dataSize = 0; irs[i].pData = nullptr;
+                    get_ir(device_, &ei, &ni, irs.data()); // sizes filled on two-call? pData null returns VK_INCOMPLETE but dataSize set
+                }
+                get_ir(device_, &ei, &ni, irs.data());
+                std::vector<std::vector<char>> bufs(ni);
+                std::vector<VkPipelineExecutableInternalRepresentationKHR> irs2(ni);
+                for (auto& r : irs2) { std::memset(&r, 0, sizeof(r)); r.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR; }
+                for (uint32_t i = 0; i < ni; ++i) {
+                    bufs[i].resize(irs[i].dataSize + 1, 0);
+                    irs2[i].dataSize = irs[i].dataSize;
+                    irs2[i].pData = bufs[i].data();
+                }
+                get_ir(device_, &ei, &ni, irs2.data());
+                for (uint32_t i = 0; i < ni; ++i) {
+                    std::string fname = "pipe_" + name + "_" + std::to_string(i) + (irs2[i].isText ? ".txt" : ".bin");
+                    FILE* f = fopen(fname.c_str(), "wb");
+                    if (f) { fwrite(irs2[i].pData, 1, irs2[i].dataSize, f); fclose(f); }
+                    std::printf("    ir[%u] %s isText=%d size=%zu -> %s\n", i, irs2[i].name, irs2[i].isText, irs2[i].dataSize, fname.c_str());
+                }
+            }
+        }
+    }
+    std::fflush(stdout);
 }
 
 void VkContext::print_memory_types() const {
@@ -612,6 +686,8 @@ void VkContext::begin_commands() {
     } else {
         vk_check(vkResetFences(device_, 1, &current_fence_), "vkResetFences");
     }
+    last_bound_pipe_ = VK_NULL_HANDLE;
+    last_bound_ds_ = VK_NULL_HANDLE;
     in_command_ = true;
 }
 
@@ -625,8 +701,14 @@ void VkContext::record_dispatch(const std::string& pipeline_name, const void* pu
 
     VkPipeline pipe = get_pipeline(pipeline_name);
     VkDescriptorSet ds = get_descriptor_set(bindings);
-    vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-    vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &ds, 0, nullptr);
+    if (!skip_redundant_binds || pipe != last_bound_pipe_) {
+        vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        last_bound_pipe_ = pipe;
+    }
+    if (!skip_redundant_binds || ds != last_bound_ds_) {
+        vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &ds, 0, nullptr);
+        last_bound_ds_ = ds;
+    }
     if (push_size > 0) vkCmdPushConstants(current_cmd_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
     vkCmdDispatch(current_cmd_, gx, gy, gz);
 
@@ -634,6 +716,21 @@ void VkContext::record_dispatch(const std::string& pipeline_name, const void* pu
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(current_cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+void VkContext::record_copy_batch(const std::vector<CopyRegion>& copies) {
+    if (copies.empty()) return;
+    if (!in_command_) throw std::runtime_error("record_copy_batch outside command buffer");
+    for (const auto& c : copies) {
+        if (c.size == 0) continue;
+        VkBufferCopy region{c.src_off, c.dst_off, c.size};
+        vkCmdCopyBuffer(current_cmd_, c.src->handle, c.dst->handle, 1, &region);
+    }
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(current_cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
@@ -660,6 +757,49 @@ void VkContext::submit_and_wait(bool add_barrier_after_batch) {
     }
 
     in_command_ = false;
+}
+
+void VkContext::trace_mark(const std::string& label) {
+    if (!in_command_) return;
+    if (trace_pool_ == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qci.queryCount = 4096;
+        vk_check(vkCreateQueryPool(device_, &qci, nullptr, &trace_pool_), "vkCreateQueryPool trace");
+    }
+    if (trace_labels_.empty()) {
+        vkCmdResetQueryPool(current_cmd_, trace_pool_, 0, 4096);
+        trace_labels_.push_back("__start__");
+        vkCmdWriteTimestamp(current_cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, trace_pool_, 0);
+    }
+    if (trace_labels_.size() >= 4096) return;
+    uint32_t idx = uint32_t(trace_labels_.size());
+    trace_labels_.push_back(label);
+    vkCmdWriteTimestamp(current_cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, trace_pool_, idx);
+}
+
+void VkContext::trace_flush_print() {
+    if (trace_labels_.empty() || trace_pool_ == VK_NULL_HANDLE) return;
+    std::vector<uint64_t> ts(trace_labels_.size(), 0);
+    vkGetQueryPoolResults(device_, trace_pool_, 0, uint32_t(ts.size()), ts.size() * 8, ts.data(), 8,
+                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    double period = double(props_.limits.timestampPeriod) / 1e6;
+    double total = double(ts.back() - ts[0]) * period;
+    std::unordered_map<std::string, double> by_label;
+    std::vector<std::pair<std::string, double>> first_block;
+    for (size_t i = 1; i < trace_labels_.size(); ++i) {
+        double ms = double(ts[i] - ts[i - 1]) * period;
+        by_label[trace_labels_[i]] += ms;
+        if (i < 40) first_block.push_back({trace_labels_[i], ms});
+    }
+    std::vector<std::pair<std::string, double>> sums(by_label.begin(), by_label.end());
+    std::sort(sums.begin(), sums.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    std::printf("[trace] total span %.3f ms; aggregated by section:\n", total);
+    for (const auto& s : sums) std::printf("  %8.3f ms  %s\n", s.second, s.first.c_str());
+    std::printf("[trace] first 40 marks timeline:\n");
+    for (const auto& s : first_block) std::printf("  %8.3f ms  %s\n", s.second, s.first.c_str());
+    std::fflush(stdout);
+    trace_labels_.clear();
 }
 
 void VkContext::run_simple(const std::string& pipeline_name, const void* push_data, uint32_t push_size,

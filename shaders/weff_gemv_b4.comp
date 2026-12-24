@@ -29,7 +29,18 @@ void main() {
     if (M == 1u) {
         float acc = 0.0f;
         if (n < N) {
-            for (uint k0 = lid * 32u; k0 < K; k0 += 2048u) {
+            if (K < 1024u) {
+                uint xv0 = (p.u3 >> 2u);
+                for (uint k0 = lid * 8u; k0 < K; k0 += 512u) {
+                    uvec4 a = b0.data[w_vbase + (k0 >> 3u)];
+                    uint xv = xv0 + (k0 >> 2u);
+                    vec4 x0 = b1.data[xv], x1 = b1.data[xv + 1u];
+                    vec2 w01 = unpackHalf2x16(a.x), w23 = unpackHalf2x16(a.y);
+                    vec2 w45 = unpackHalf2x16(a.z), w67 = unpackHalf2x16(a.w);
+                    acc += x0.x*w01.x + x0.y*w01.y + x0.z*w23.x + x0.w*w23.y;
+                    acc += x1.x*w45.x + x1.y*w45.y + x1.z*w67.x + x1.w*w67.y;
+                }
+            } else for (uint k0 = lid * 32u; k0 < K; k0 += 2048u) {
                 uint u4i = w_vbase + (k0 >> 3u);
                 uvec4 a = b0.data[u4i + 0u]; uvec4 b = b0.data[u4i + 1u];
                 uvec4 c = b0.data[u4i + 2u]; uvec4 d = b0.data[u4i + 3u];

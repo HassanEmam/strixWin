@@ -110,3 +110,12 @@ target_link_libraries(test_mtp PRIVATE strixwin_core)
 
 add_executable(bench_weff tests/bench_weff.cpp)
 target_link_libraries(bench_weff PRIVATE strixwin_core)
+
+add_executable(bench_stages tests/bench_stages.cpp)
+target_link_libraries(bench_stages PRIVATE strixwin_core)
+
+add_executable(test_grouped tests/test_grouped.cpp)
+target_link_libraries(test_grouped PRIVATE strixwin_core)
+
+add_executable(test_decode_kernels tests/test_decode_kernels.cpp)
+target_link_libraries(test_decode_kernels PRIVATE strixwin_core)

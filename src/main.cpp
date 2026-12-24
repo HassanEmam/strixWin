@@ -214,6 +214,13 @@ struct Engine {
                 }
                 if (stop) break;
             }
+        } else if (scfg.temperature <= 1e-5) {
+            int64_t tok = model.last_argmax_gpu();
+            for (int step = 0; step < max_new; ++step) {
+                if (!handle_tok(tok)) break;
+                if (step + 1 < max_new && out.completion_tokens < max_new)
+                    tok = model.forward_chunk_argmax_gpu({tok});
+            }
         } else {
             for (int step = 0; step < max_new; ++step) {
                 int64_t tok = sample_token(model.last_logits(), scfg, active_rng);

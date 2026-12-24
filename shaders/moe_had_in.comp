@@ -1,10 +1,8 @@
 #version 460
 #include "common.glsl"
+#include "hadamard.glsl"
 
 // Per-assignment EXL3 input Hadamard with per-expert suh.
-// Push: u0 = K, u1 = R (assignment rows), u2 = x base float offset, u3 = suh slab base float offset,
-//       u4 = out base float offset, u5 = x row stride (floats), u6 = suh expert stride (floats),
-//       u7 = input_mode (0: in_row = r / top_k on [M][K]; 1: in_row = r on [R][K]), u8 = top_k
 DECL_RW_BUF(0, b0);
 DECL_RW_BUF(1, b1);
 DECL_RW_BUF(2, b2);
@@ -28,16 +26,8 @@ void main() {
         float sval = uintBitsToFloat(b1.data[p.u3 + expert * p.u6 + k]);
         v = xval * sval;
     }
-    sh[tid] = v;
-    barrier();
-    for (int s = 1; s < 128; s <<= 1) {
-        float mine = sh[tid];
-        float other = sh[tid ^ s];
-        barrier();
-        sh[tid] = ((int(tid) & s) == 0) ? (mine + other) : (other - mine);
-        barrier();
-    }
+    HAD128_SHUF(tid, v, sh);
     if (valid) {
-        b2.data[p.u4 + r * K + k] = floatBitsToUint(sh[tid] * 0.08838834764831845);
+        b2.data[p.u4 + r * K + k] = floatBitsToUint(v * 0.08838834764831845);
     }
 }

@@ -1,0 +1,70 @@
+#version 460
+#include "common.glsl"
+
+// Build expert-grouped assignment lists on GPU from router_sel[R] (original assignment index r has expert router_sel[r]).
+// Single workgroup of 256 threads (E = 256 experts).
+// Outputs:
+//   b1 (sorted_buf): sorted assignment original indices [R]
+//   b2 (gdesc_buf): uint[0] = num_groups; descriptors at word offset 16 + g*4: {expert, start_sorted, count, 0}
+// Push: u0 = R (M*top_k), u1 = G (group capacity, 16)
+DECL_RW_BUF(0, b_sel);
+DECL_RW_BUF(1, b_sorted);
+DECL_RW_BUF(2, b_gdesc);
+
+layout(local_size_x = 256) in;
+shared uint sh_count[256];
+shared uint sh_off[256];
+shared uint sh_cur[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint R = p.u0;
+    uint G = p.u1;
+    if (tid == 0u) b_gdesc.data[0] = 0u;
+    sh_count[tid] = 0u;
+    barrier();
+
+    for (uint r = tid; r < R; r += 256u) {
+        uint e = b_sel.data[r];
+        atomicAdd(sh_count[e], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint e = 0u; e < 256u; ++e) {
+            sh_off[e] = acc;
+            sh_cur[e] = acc;
+            acc += sh_count[e];
+        }
+    }
+    barrier();
+
+    // Scatter original assignment ids into sorted positions.
+    for (uint r = tid; r < R; r += 256u) {
+        uint e = b_sel.data[r];
+        uint pos = atomicAdd(sh_cur[e], 1u);
+        b_sorted.data[pos] = r;
+    }
+    barrier();
+
+    // Now sh_off[e] is expert start, sh_count[e] count. Group boundaries are positions where
+    // (pos - sh_off[e]) % G == 0. Every position pos belongs to expert sel_of_pos; simpler:
+    // iterate experts in parallel (one thread per expert) and emit ceil(count/G) descriptors!
+    // Thread e writes ceil(sh_count[e]/G) descriptors directly -> no atomics on num_groups needed except bumping max.
+    uint e = tid;
+    uint start = sh_off[e];
+    uint cnt = sh_count[e];
+    uint ng_local = (cnt + G - 1u) / G;
+    if (ng_local > 0u) {
+        uint slot_base = atomicAdd(b_gdesc.data[0], ng_local);
+        for (uint k = 0u; k < ng_local; ++k) {
+            uint g = slot_base + k;
+            uint base_word = 16u + g * 4u;
+            b_gdesc.data[base_word + 0u] = e;
+            b_gdesc.data[base_word + 1u] = start + k * G;
+            b_gdesc.data[base_word + 2u] = min(G, cnt - k * G);
+            b_gdesc.data[base_word + 3u] = 0u;
+        }
+    }
+}
