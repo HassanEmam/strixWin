@@ -29,7 +29,7 @@ struct Args {
     std::string host = "127.0.0.1";
     int port = 8000;
     int max_ctx = 16384;
-    int chunk_size = 128;
+    int chunk_size = 4096;
     int max_new_tokens = 512;
     int num_draft_tokens = 0;
     double temperature = 1.0;

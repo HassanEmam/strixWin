@@ -75,6 +75,7 @@ public:
     double last_gpu_submit_ms = 0.0;
     bool gpu_timestamps_enabled = false;
     bool cooperative_matrix_enabled = false;
+    bool subgroup32_control = false;
     bool skip_redundant_binds = false;
 
     void run_simple(const std::string& pipeline_name, const void* push_data, uint32_t push_size,

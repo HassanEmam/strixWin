@@ -1,0 +1,77 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// MoE WMMA prefill fused mid-step: gate/up output Hadamard + svh, silu(g)*u, down input suh + Hadamard -> FP16 down_in.
+// In-place on b_gu rows [0..R) of stride inter; up rows at R*inter offset. Reads vector into registers before writing.
+// Push: u0=R, u1=inter, u2=g_svh_off, u3=u_svh_off, u4=d_suh_off, u5=gu_gate_half_off. Grid: gx=ceil(R*(inter/128)/8). WG=256.
+layout(set = 0, binding = 0) buffer GuV4_t { f16vec4 data[]; } b_gu4;
+layout(set = 0, binding = 1) readonly buffer SvhV4_t { vec4 data[]; } b_svh4;
+layout(set = 0, binding = 2) readonly buffer SuhV4_t { vec4 data[]; } b_suh4;
+DECL_RW_BUF(3, b_order);
+DECL_RW_BUF(4, b_sel);
+
+layout(local_size_x = 256) in;
+
+void had128_wave(inout float h0, inout float h1, inout float h2, inout float h3, uint lane) {
+    float t0 = h0 + h1, t1 = h0 - h1, t2 = h2 + h3, t3 = h2 - h3;
+    h0 = t0 + t2; h2 = t0 - t2; h1 = t1 + t3; h3 = t1 - t3;
+    for (uint i = 1u; i < 32u; i <<= 1u) {
+        float p0 = subgroupShuffleXor(h0, i);
+        float p1 = subgroupShuffleXor(h1, i);
+        float p2 = subgroupShuffleXor(h2, i);
+        float p3 = subgroupShuffleXor(h3, i);
+        if ((lane & i) != 0u) { h0 = p0 - h0; h1 = p1 - h1; h2 = p2 - h2; h3 = p3 - h3; }
+        else { h0 = h0 + p0; h1 = h1 + p1; h2 = h2 + p2; h3 = h3 + p3; }
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint wave = gl_LocalInvocationID.x >> 5u;
+    uint job = gl_WorkGroupID.x * 8u + wave;
+    uint R = p.u0, W = p.u1;
+    uint nb = W / 128u;
+    uint num_jobs = R * nb;
+    uint jc = min(job, num_jobs - 1u);
+    uint slot = jc / nb;
+    uint blk = jc % nb;
+
+    uint orig = b_order.data[slot];
+    uint e = b_sel.data[orig];
+    uint voff = lane;            // vec4 index within 32 vec4s of 128 block
+    uint gb = (p.u5 >> 2u) + slot * (W >> 2u) + blk * 32u + voff;
+    uint ub = (p.u5 >> 2u) + (R + slot) * (W >> 2u) + blk * 32u + voff;
+
+    f16vec4 gv = b_gu4.data[gb];
+    f16vec4 uv = b_gu4.data[ub];
+    float g0 = float(gv.x), g1 = float(gv.y), g2 = float(gv.z), g3 = float(gv.w);
+    float u0 = float(uv.x), u1 = float(uv.y), u2 = float(uv.z), u3 = float(uv.w);
+    had128_wave(g0, g1, g2, g3, lane);
+    had128_wave(u0, u1, u2, u3, lane);
+
+    uint kb4 = (blk * 128u + lane * 4u) >> 2u;
+    vec4 gsv = b_svh4.data[(p.u2 >> 2u) + e * (W >> 2u) + kb4];
+    vec4 usv = b_svh4.data[(p.u3 >> 2u) + e * (W >> 2u) + kb4];
+    vec4 dsu = b_suh4.data[(p.u4 >> 2u) + e * (W >> 2u) + kb4];
+    const float HS = 0.08838834764831845;
+    g0 = g0 * HS * gsv.x;
+    g1 = g1 * HS * gsv.y;
+    g2 = g2 * HS * gsv.z;
+    g3 = g3 * HS * gsv.w;
+    u0 = u0 * HS * usv.x;
+    u1 = u1 * HS * usv.y;
+    u2 = u2 * HS * usv.z;
+    u3 = u3 * HS * usv.w;
+
+    float a0 = silu_f(g0) * u0 * dsu.x;
+    float a1 = silu_f(g1) * u1 * dsu.y;
+    float a2 = silu_f(g2) * u2 * dsu.z;
+    float a3 = silu_f(g3) * u3 * dsu.w;
+    had128_wave(a0, a1, a2, a3, lane);
+
+    if (job < num_jobs) {
+        b_gu4.data[gb] = f16vec4(a0 * HS, a1 * HS, a2 * HS, a3 * HS);
+    }
+}

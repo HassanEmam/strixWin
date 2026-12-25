@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// Convert FP32 rows [M][K] (stride in_stride) at in_off to FP16 rows with out_stride halfs.
+// Push: u0=M, u1=K (mult 4), u2=in_off (float offset), u3=in_stride (floats), u4=out_stride (halfs).
+// Grid: gx=ceil(K/1024), gy=M. WG=256 (4 halfs per thread = 1024 per WG). No barriers -> early return safe.
+layout(set = 0, binding = 0) readonly buffer XU_t { uint data[]; } b_x;
+layout(set = 0, binding = 1) buffer YH4_t { f16vec4 data[]; } b_y4;
+
+layout(local_size_x = 256) in;
+
+void main() {
+    uint k = (gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) * 4u;
+    uint K = p.u1, in_off = p.u2, in_stride = p.u3, out_stride = p.u4;
+    if (k >= K) return;
+    uint xb = in_off + gl_WorkGroupID.y * in_stride + k;
+    float x0 = uintBitsToFloat(b_x.data[xb]);
+    float x1 = uintBitsToFloat(b_x.data[xb + 1u]);
+    float x2 = uintBitsToFloat(b_x.data[xb + 2u]);
+    float x3 = uintBitsToFloat(b_x.data[xb + 3u]);
+    uint ob4 = (gl_WorkGroupID.y * out_stride + k) >> 2u;
+    b_y4.data[ob4] = f16vec4(x0, x1, x2, x3);
+}

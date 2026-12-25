@@ -185,6 +185,8 @@ void VkContext::init(bool enable_validation, int device_index, bool use_device_l
     want12.shaderStorageBufferArrayNonUniformIndexing = f12.shaderStorageBufferArrayNonUniformIndexing;
     want12.descriptorIndexing = f12.descriptorIndexing;
     want12.runtimeDescriptorArray = f12.runtimeDescriptorArray;
+    want13.subgroupSizeControl = f13.subgroupSizeControl;
+    want13.computeFullSubgroups = f13.computeFullSubgroups;
     want_f2.pNext = &want11;
     want11.pNext = &want12;
     want12.pNext = &want13;
@@ -209,6 +211,14 @@ void VkContext::init(bool enable_validation, int device_index, bool use_device_l
     }
     if (has_ext("VK_KHR_shader_float16_int8")) exts.push_back("VK_KHR_shader_float16_int8");
     if (has_ext("VK_KHR_pipeline_executable_properties")) exts.push_back("VK_KHR_pipeline_executable_properties");
+
+    VkPhysicalDeviceSubgroupSizeControlProperties ssp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    VkPhysicalDeviceProperties2 pp_ss{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    pp_ss.pNext = &ssp;
+    vkGetPhysicalDeviceProperties2(physical_device_, &pp_ss);
+    subgroup32_control = want13.subgroupSizeControl && f13.computeFullSubgroups &&
+                         (ssp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                         ssp.minSubgroupSize <= 32u && ssp.maxSubgroupSize >= 32u;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -580,6 +590,16 @@ VkPipeline VkContext::get_pipeline(const std::string& name) {
     cpci.stage.module = sm;
     cpci.stage.pName = "main";
     cpci.layout = pipeline_layout_;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_ss{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    if (subgroup32_control &&
+        (name.rfind("wgemm_wmma", 0) == 0 || name.rfind("moe_group_wmma", 0) == 0 ||
+         name.rfind("moe_wmma2", 0) == 0 || name.rfind("moe_wmma5", 0) == 0 ||
+         name.rfind("attn_qsa_pf", 0) == 0 || name.rfind("gdn_chunk", 0) == 0)) {
+        req_ss.requiredSubgroupSize = 32u;
+        cpci.stage.pNext = &req_ss;
+        cpci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r = vkCreateComputePipelines(device_, pipeline_cache_, 1, &cpci, nullptr, &pipe);
     vkDestroyShaderModule(device_, sm, nullptr);

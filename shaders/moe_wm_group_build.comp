@@ -1,0 +1,67 @@
+#version 460
+#include "common.glsl"
+
+// Group metadata for MT=64 row-tile grouped MoE prefill WMMA.
+// Builds expert_offsets (E+1) at gdesc[16..], num_tiles at gdesc[0], tile descriptors (4 uints each)
+// at gdesc[1024 + g*4] = {row0_sorted, rows_in_tile, expert, 0}, plus order[sorted_slot]=orig and inv[orig]=slot.
+// Push: u0 = R (assignments), u1 = E (num experts, <= 256). Grid: (1,1,1), WG = 256.
+DECL_RW_BUF(0, b_sel);
+DECL_RW_BUF(1, b_gd);
+DECL_RW_BUF(2, b_order);
+DECL_RW_BUF(3, b_inv);
+
+layout(local_size_x = 256) in;
+shared uint sh_cnt[256];
+shared uint sh_tc[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint R = p.u0, E = p.u1;
+    uint MT = p.u2 != 0u ? p.u2 : 64u;
+    sh_cnt[tid] = 0u;
+    barrier();
+
+    for (uint r = tid; r < R; r += 256u) {
+        uint e = b_sel.data[r];
+        if (e < E) atomicAdd(sh_cnt[e], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint s_acc = 0u, t_acc = 0u;
+        for (uint e = 0; e < 256u; ++e) {
+            if (e >= E) {
+                sh_tc[e] = s_acc;
+                b_gd.data[16u + e] = s_acc;
+                continue;
+            }
+            uint cnt = sh_cnt[e];
+            uint nch = (cnt + MT - 1u) / MT;
+            b_gd.data[16u + e] = s_acc;
+            sh_tc[e] = s_acc;
+            for (uint c = 0u; c < nch; ++c) {
+                uint r0 = s_acc + c * MT;
+                uint rows = min(MT, cnt - c * MT);
+                uint base = 1024u + (t_acc + c) * 4u;
+                b_gd.data[base] = r0;
+                b_gd.data[base + 1u] = rows;
+                b_gd.data[base + 2u] = e;
+                b_gd.data[base + 3u] = 0u;
+            }
+            s_acc += cnt;
+            t_acc += nch;
+        }
+        b_gd.data[16u + E] = s_acc;
+        b_gd.data[0] = t_acc;
+    }
+    barrier();
+
+    for (uint r = tid; r < R; r += 256u) {
+        uint e = b_sel.data[r];
+        if (e < E) {
+            uint pos = atomicAdd(sh_tc[e], 1u);
+            b_order.data[pos] = r;
+            b_inv.data[r] = pos;
+        }
+    }
+}

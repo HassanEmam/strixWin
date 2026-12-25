@@ -50,6 +50,14 @@ Layout & pack cache:
   reduced Cyber-Frost draft acceptance). Do NOT use `float st[32]` arrays or unrolled array accumulators in GLSL — named scalars only.
   Host CPU-visible RAM is ~31.8 GB (rest is GPU carveout); with SSD PLE streaming cached loads take **~25–34 s** and peak GPU
   dedicated memory is **~25.5 GB** (vs ~67.7 GB and ~69 s with VRAM PLE).
+- Current prefill defaults: `chunk_size=4096`; `wgemm_wmma` for eligible non-expert GEMMs at `M>=16` with N-group swizzle 8
+  (`STRIXWIN_OLD_WMMA=1` opt out), using four-way split-K for `N<=256, K>=2048`. Grouped MoE uses the six-kernel
+  `moe_wmma5` pipeline for uniform 3/4/6-bit experts (`STRIXWIN_OLD_MOE_WMMA=1` opt out). `attn_qsa_pf` is the prefill
+  attention kernel (`STRIXWIN_OLD_PF_ATTN=1` opt out). `gdn_chunk` processes 16-token WY chunks at `M>=16` when history
+  checkpoints are disabled (`STRIXWIN_OLD_GDN_CHUNK=1` opt out); it clamps `log(exp(g))` input to `1e-30` and requires
+  workgroup-wide cooperative-matrix handoffs. All cooperative-matrix pipelines require Vulkan subgroup size 32.
+  `moe_part_buf_` must be `max(80 MiB, R*max(D,inter)*4)` bytes: the old fixed 80 MiB allocation overflowed above ~1250
+  tokens and caused incorrect legacy-reference logits plus GPU memory faults. Large chunks submit every four blocks for TDR safety.
 - Latest decode defaults (all bit-exact or within ~1 ULP of previous path, tested):
   - Wave GEMVs (`exl3_gemv_wave`, `moe_expert_gemv_wave`) are now LDS-`xh`-staged (32-tile chunks, uniform workgroup barriers) with
     specialized `exl3_gemv_wave_b3/b4/b6` and `moe_expert_gemv_wave_b3/b4/b6` used when bits/uniformity match (`MoELayerTables::*_bits_u`
@@ -62,7 +70,7 @@ Layout & pack cache:
     `off_tab` at binding 1 and up `off_tab` at binding 8.
   - QSA (`STRIXWIN_OLD_QSA=1` opt out): `qsa_select_fast` (`cr==4, n_heads==4, idx_hd==128, nb_complete<=8192`) and `attn_qsa_fast` +
     `attn_qsa_merge` (`head_dim==256, M<=8, nq<=32`, using `qsa_part_buf_`, push `u13=272, u14=4`, grid `(M, nq, 4)` for partials).
-    Legacy `attn_qsa` still used for prefill (`M>8`).
+    `attn_qsa_fast` stays decode-only; prefill uses `attn_qsa_pf` as described above.
   - Dense (`STRIXWIN_OLD_DENSE=1` opt out): `dense_wg` for `M<=16, N<=64` (3.6 us at N=32 — use ONLY small N at small M); `dense_small`
     ONLY for `M>16, N<=2048` (prefill router 0.25 ms); old `dense_gemv_reg`+reduce for `M<=16` N in `(64, 2048]` (router 24–28 us beats
     `dense_small` 44 us). Never use `dense_small` for N<=64 at small M (43 us null).
@@ -85,7 +93,8 @@ Verification gates after changes:
    Also `test_fast_decode.exe` (wave LDS/generic/specialized partials, MoE wave incl mixed bits, `dense_small`/`dense_wg`,
    `attn_qsa_fast` accuracy & bit-exact row consistency, `qsa_select_fast` exact mask match, `moe_reduce`/`gr_apply`) and
    `test_pair_fusion.exe` (pair partials bit-exact, final silu relL2 < 1e-5). `test_ple_stream.exe` A/B (`STRIXWIN_PLE_VRAM=1` vs default)
-   verifies PLE SSD vs VRAM bit-exact `ple_emb` and logits.
+   verifies PLE SSD vs VRAM bit-exact `ple_emb` and logits. Also run `test_wmma.exe`, `test_moe_e256.exe 5 3`,
+   `test_attn_pf.exe`, and `test_gdn_chunk.exe` when changing their respective prefill kernels.
 5. `test_mtp.exe 96` or `ab_decode.exe 64 2000` via `tools/bench_wrap.ps1` (plain vs MTP greedy equivalence & throughput on 6 prompts
    + background CPU report; `ab_decode` interleaves P/D2/D3 per prompt to avoid thermal-order bias).
 6. `tools/test_http.py <port>` against a running `strixwin.exe serve` instance (always stop server afterwards and verify no `strixwin.exe` process remains).

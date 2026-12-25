@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// Gather token activation rows once per (slot, blk128), compute BOTH gate and up Hadamard -> FP16 gu_had.
+// gu_had layout: gate rows [0..R) then up rows [R..2R), each row K halfs.
+// Push: u0=R, u1=K, u2=in_float_off, u3=gate_suh_off, u4=out_half_base, u5=in_stride, u6=top_k, u8=up_suh_off.
+// Grid: gx=ceil(R*(K/128)/8). WG=256. Subgroup-agnostic: 32-lane groups XOR-shuffle (masks 1..16 never cross 32 lanes).
+layout(set = 0, binding = 0) readonly buffer InV4_t { vec4 data[]; } b_in4;
+layout(set = 0, binding = 1) readonly buffer SuhV4_t { vec4 data[]; } b_suh4;
+layout(set = 0, binding = 2) buffer GuV4_t { f16vec4 data[]; } b_outh4;
+DECL_RW_BUF(3, b_order);
+DECL_RW_BUF(4, b_sel);
+
+layout(local_size_x = 256) in;
+
+void had128_wave(inout float h0, inout float h1, inout float h2, inout float h3, uint lane) {
+    float t0 = h0 + h1, t1 = h0 - h1, t2 = h2 + h3, t3 = h2 - h3;
+    h0 = t0 + t2; h2 = t0 - t2; h1 = t1 + t3; h3 = t1 - t3;
+    for (uint i = 1u; i < 32u; i <<= 1u) {
+        float p0 = subgroupShuffleXor(h0, i);
+        float p1 = subgroupShuffleXor(h1, i);
+        float p2 = subgroupShuffleXor(h2, i);
+        float p3 = subgroupShuffleXor(h3, i);
+        if ((lane & i) != 0u) { h0 = p0 - h0; h1 = p1 - h1; h2 = p2 - h2; h3 = p3 - h3; }
+        else { h0 = h0 + p0; h1 = h1 + p1; h2 = h2 + p2; h3 = h3 + p3; }
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint wave = gl_LocalInvocationID.x >> 5u;
+    uint job = gl_WorkGroupID.x * 8u + wave;
+    uint R = p.u0, K = p.u1, top_k = p.u6;
+    uint nb = K / 128u;
+    uint num_jobs = R * nb;
+    uint jc = min(job, num_jobs - 1u);
+    uint slot = jc / nb;
+    uint blk = jc % nb;
+
+    uint orig = b_order.data[slot];
+    uint m = orig / top_k;
+    uint e = b_sel.data[orig];
+    uint k4 = blk * 32u + lane;
+    uint xv4 = (p.u2 >> 2u) + m * (p.u5 >> 2u) + k4;
+    uint sv4g = (p.u3 >> 2u) + e * (K >> 2u) + k4;
+    uint sv4u = (p.u8 >> 2u) + e * (K >> 2u) + k4;
+
+    vec4 xv = b_in4.data[xv4];
+    vec4 sg = b_suh4.data[sv4g];
+    vec4 su = b_suh4.data[sv4u];
+    float g0 = xv.x * sg.x, g1 = xv.y * sg.y, g2 = xv.z * sg.z, g3 = xv.w * sg.w;
+    float u0 = xv.x * su.x, u1 = xv.y * su.y, u2 = xv.z * su.z, u3 = xv.w * su.w;
+    had128_wave(g0, g1, g2, g3, lane);
+    had128_wave(u0, u1, u2, u3, lane);
+
+    if (job < num_jobs) {
+        const float HS = 0.08838834764831845;
+        uint obg = (p.u4 >> 2u) + (slot * K + blk * 128u + lane * 4u) / 4u;
+        uint obu = obg + (R * K) / 4u;
+        b_outh4.data[obg] = f16vec4(g0 * HS, g1 * HS, g2 * HS, g3 * HS);
+        b_outh4.data[obu] = f16vec4(u0 * HS, u1 * HS, u2 * HS, u3 * HS);
+    }
+}

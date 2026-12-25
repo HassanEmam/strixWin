@@ -45,7 +45,7 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
 .\build\win-release\strixwin.exe serve `
   --model_dir "C:\Users\hassa\.cache\huggingface\hub\models--Mia-AiLab--Cyber-Frost-35B-EXL3-3.5bpw\snapshots\297ce0b3b9ee94b34f59fe441c65da8cc33548f6" `
   --tokenizer_dir "C:\Users\hassa\inference\.cyber-frost-stage" `
-  --host 127.0.0.1 --port 8000 --max_ctx 8192 --chunk_size 128
+  --host 127.0.0.1 --port 8000 --max_ctx 8192 --chunk_size 4096
 
 # Enable built-in MTP speculative decoding (default draft length 2 on greedy requests; override with --num_draft_tokens N)
 .\build\win-release\strixwin.exe serve --port 8000 --mtp
@@ -66,6 +66,10 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_HC_MIX=1`: disable per-row int8 HC mix (`gr_fn_q8` + `gr_up_q8_gate`, default on for `M <= 4` on the 82 EXL3 combine
     sites) and skip building its ~340 MB int8 weights at load (A/B knob).
   - `STRIXWIN_OLD_GDN=1`: use legacy `gdn_recur` instead of register-resident `gdn_recur_reg` (A/B knob; default `gdn_recur_reg`).
+  - `STRIXWIN_OLD_GDN_CHUNK=1`: use `gdn_recur_reg` for large prefill chunks instead of the default 16-token WY `gdn_chunk` path.
+  - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).
+  - `STRIXWIN_OLD_MOE_WMMA=1`: disable the six-kernel grouped MoE WMMA prefill pipeline.
+  - `STRIXWIN_OLD_PF_ATTN=1`: use legacy `attn_qsa` for prefill instead of `attn_qsa_pf`.
   - `STRIXWIN_PRIORITY_NORMAL=1`: keep normal process priority. By default `Model::load` sets `ABOVE_NORMAL_PRIORITY_CLASS` on Windows
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).
   - `STRIXWIN_DRAFT_VOCAB` note: sibling default `65536` (`EXL3_MTP_DRAFT_VOCAB`) was A/B tested on Cyber-Frost and lowered D=2 draft
@@ -130,14 +134,18 @@ Verified results on the GPU free of external model servers:
 | **MTP greedy decode `D=2` (6-prompt mean, 2 reps)** | 31.60 tok/s | **47.43 tok/s** (**12/12 exact vs plain**) | Same interleaved A/B run (`ab_decode 64 2000`) |
 | **MTP greedy decode `D=3` (6-prompt mean, 2 reps)** | 24.51 tok/s | **47.81 tok/s** (**12/12 exact vs plain**) | Same interleaved A/B run |
 | Prefill `L=512` / `L=1024` (`test_grouped`, SSD PLE default) | 195.2 / 187.9 tok/s | **397.7 / 371.6 tok/s** (grouped; `max_abs_diff = 0` on all 4 checks) | Also 419.4 / 392.8 tok/s measured with VRAM PLE earlier in pass |
+| Prefill `L=2976–2977` (`bench_prefill`, `chunk_size=4096`) | 406.9 tok/s legacy reference | **802.2 / 1189.0 / 1190.1 tok/s** on seeds 707/808/909 | Expected top-1 tokens 22/23/24; GPU mean on the two longer runs is **1189.5 tok/s** |
 | Peak GPU dedicated memory during load (`PLE` SSD vs VRAM) | 67.67 GB | **25.51 GB** | Measured via GPU Adapter Dedicated Usage counters |
 | Pack load time (`Model::load` from cache) | 68.74 s | **33.74 s** (HTTP `/health` ready in **24.3 s**) | SSD PLE skips reading/uploading 45 GB PLE |
 | PLE SSD gather vs VRAM GPU `ple_gather` | — | **bit-exact** (`ple_emb` 32,768 values and 248,320 logits: `0` bit diffs) | `test_ple_stream` A/B in separate processes |
 
 - The **≥40 tok/s decode target is met** (MTP `D=2` 47.43 tok/s and `D=3` 47.81 tok/s multi-prompt means; plain decode 37.56 tok/s).
-  The **≥2000 tok/s prefill target is still unmet** (~372–419 tok/s at 512-row chunks; needs WMMA EXL3 GEMM and larger prefill chunks).
+  The **≥1900 tok/s prefill target is still unmet**: the cleaned WMMA + chunked-GDN build measures **1189.5 tok/s** on the two longer
+  prompts, with an 802.2 tok/s outlier on the first prompt. Non-expert WMMA, the six-kernel MoE WMMA pipeline, prefill QSA attention,
+  and 16-token WY GDN chunks are enabled by default. The legacy MoE partial-buffer overflow above ~1250 tokens is fixed.
 - Passed on this code: `test_core`, `test_decode_kernels`, `test_gemm_t64`, `test_ported_kernels`, `test_pair_fusion`,
-  `test_fast_decode`, `test_gpu`, `test_grouped`, and `tools/test_http.py` against `strixwin.exe serve --mtp --max_ctx 8192 --chunk_size 512`
+  `test_fast_decode`, `test_gpu`, `test_grouped`, `test_wmma`, `test_moe_e256 5 3`, `test_attn_pf`, `test_gdn_chunk`,
+  `test_mtp 96` (6/6 exact on D=2 and D=3), and `tools/test_http.py` against `strixwin.exe serve --mtp --max_ctx 8192 --chunk_size 4096`
   (all HTTP checks passed; server stopped cleanly with 0 remaining processes). `dumpbin /dependents` lists only `vulkan-1.dll`,
   `WS2_32.dll`, `KERNEL32.dll`, MSVC/UCRT. Note on running tests: run GPU test processes **one at a time** (avoid parallel GPU jobs
   or launching 6+ short-lived Vulkan test processes back-to-back without pauses — that triggered recoverable WDDM `0x141` TDR resets

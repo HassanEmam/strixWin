@@ -319,6 +319,8 @@ private:
     std::shared_ptr<GpuBuffer> moe_sorted_buf_, moe_gdesc_buf_;
     std::shared_ptr<GpuBuffer> router_sel_buf_, router_w_buf_, router_logits_buf_, moe_xh_buf_, gate_out_buf_, up_out_buf_;
     std::shared_ptr<GpuBuffer> down_out_buf_, moe_out_buf_, sh_g_buf_, sh_u_buf_, sh_down_buf_, sh_logit_buf_;
+    std::shared_ptr<GpuBuffer> x_fp16_buf_;
+    std::shared_ptr<GpuBuffer> moe_gu_had_buf_, moe_gu_out_h_buf_, moe_down_h_buf_, moe_ord_buf_, moe_inv_buf_, moe_wgdesc_buf_;
 
     // PLE workspaces
     std::shared_ptr<GpuBuffer> ple_emb_buf_, ple_key_buf_, ple_key_n_buf_, ple_val_buf_, ple_q_n_buf_;

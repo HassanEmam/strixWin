@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// MoE WMMA prefill fused down output Hadamard + svh + weighted sum over top_k (ascending slot order) + shared expert.
+// Push: u0=M, u1=D, u2=top_k, u3=d_svh_off, u4=down_half_base, u5=out_float_off,
+//       u6=shared_float_off, u7=sh_logit_off, u8=add_shared. Grid: gx=ceil(M*(D/128)/8). WG=256.
+layout(set = 0, binding = 0) readonly buffer DownV4_t { f16vec4 data[]; } b_down4;
+DECL_RW_BUF(1, b_sel);
+DECL_RW_BUF(2, b_w);
+DECL_RW_BUF(3, b_inv);
+DECL_RW_BUF(4, b_svh);
+DECL_RW_BUF(5, b_out);
+DECL_RW_BUF(6, b_sh);
+DECL_RW_BUF(7, b_lg);
+
+layout(local_size_x = 256) in;
+
+void had128_wave(inout float h0, inout float h1, inout float h2, inout float h3, uint lane) {
+    float t0 = h0 + h1, t1 = h0 - h1, t2 = h2 + h3, t3 = h2 - h3;
+    h0 = t0 + t2; h2 = t0 - t2; h1 = t1 + t3; h3 = t1 - t3;
+    for (uint i = 1u; i < 32u; i <<= 1u) {
+        float p0 = subgroupShuffleXor(h0, i);
+        float p1 = subgroupShuffleXor(h1, i);
+        float p2 = subgroupShuffleXor(h2, i);
+        float p3 = subgroupShuffleXor(h3, i);
+        if ((lane & i) != 0u) { h0 = p0 - h0; h1 = p1 - h1; h2 = p2 - h2; h3 = p3 - h3; }
+        else { h0 = h0 + p0; h1 = h1 + p1; h2 = h2 + p2; h3 = h3 + p3; }
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint wave = gl_LocalInvocationID.x >> 5u;
+    uint job = gl_WorkGroupID.x * 8u + wave;
+    uint M = p.u0, D = p.u1, top_k = min(p.u2, 8u);
+    uint nb = D / 128u;
+    uint num_jobs = M * nb;
+    uint jc = min(job, num_jobs - 1u);
+    uint m = jc / nb;
+    uint blk = jc % nb;
+    uint kb = blk * 128u + lane * 4u;
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    uint used = 0u;
+    for (uint rnk = 0u; rnk < top_k; ++rnk) {
+        uint best_slot = 0xffffffffu, best_k = 0u;
+        for (uint k = 0u; k < top_k; ++k) {
+            if ((used & (1u << k)) == 0u) {
+                uint slot = b_inv.data[m * top_k + k];
+                if (slot < best_slot) { best_slot = slot; best_k = k; }
+            }
+        }
+        used |= (1u << best_k);
+        uint orig = m * top_k + best_k;
+        uint e = b_sel.data[orig];
+        uint db = (p.u4 >> 2u) + (best_slot * D + kb) / 4u;
+        f16vec4 hv = b_down4.data[db];
+        float h0 = float(hv.x), h1 = float(hv.y), h2 = float(hv.z), h3 = float(hv.w);
+        had128_wave(h0, h1, h2, h3, lane);
+        uint sv = p.u3 + e * D + kb;
+        const float HS = 0.08838834764831845;
+        float w = uintBitsToFloat(b_w.data[orig]);
+        vec4 svv = vec4(uintBitsToFloat(b_svh.data[sv]), uintBitsToFloat(b_svh.data[sv+1u]),
+                        uintBitsToFloat(b_svh.data[sv+2u]), uintBitsToFloat(b_svh.data[sv+3u]));
+        s0 += (h0 * HS * svv.x) * w;
+        s1 += (h1 * HS * svv.y) * w;
+        s2 += (h2 * HS * svv.z) * w;
+        s3 += (h3 * HS * svv.w) * w;
+    }
+    if (p.u8 != 0u) {
+        uint sb = p.u6 + m * D + kb;
+        float lg = uintBitsToFloat(b_lg.data[p.u7 + m]);
+        float sg = sigmoid_f(lg);
+        s0 += uintBitsToFloat(b_sh.data[sb]) * sg;
+        s1 += uintBitsToFloat(b_sh.data[sb + 1u]) * sg;
+        s2 += uintBitsToFloat(b_sh.data[sb + 2u]) * sg;
+        s3 += uintBitsToFloat(b_sh.data[sb + 3u]) * sg;
+    }
+    if (job < num_jobs) {
+        uint ob = p.u5 + m * D + kb;
+        b_out.data[ob] = floatBitsToUint(s0);
+        b_out.data[ob + 1u] = floatBitsToUint(s1);
+        b_out.data[ob + 2u] = floatBitsToUint(s2);
+        b_out.data[ob + 3u] = floatBitsToUint(s3);
+    }
+}

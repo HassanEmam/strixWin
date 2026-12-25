@@ -145,3 +145,21 @@ target_link_libraries(ab_decode PRIVATE strixwin_core)
 
 add_executable(test_ple_stream tests/test_ple_stream.cpp)
 target_link_libraries(test_ple_stream PRIVATE strixwin_core)
+
+add_executable(test_wmma tests/test_wmma.cpp)
+target_link_libraries(test_wmma PRIVATE strixwin_core)
+
+add_executable(test_moe2 tests/test_moe2.cpp)
+target_link_libraries(test_moe2 PRIVATE strixwin_core)
+
+add_executable(bench_prefill tests/bench_prefill.cpp)
+target_link_libraries(bench_prefill PRIVATE strixwin_core)
+
+add_executable(test_attn_pf tests/test_attn_pf.cpp)
+target_link_libraries(test_attn_pf PRIVATE strixwin_core)
+
+add_executable(test_moe_e256 tests/test_moe_e256.cpp)
+target_link_libraries(test_moe_e256 PRIVATE strixwin_core)
+
+add_executable(test_gdn_chunk tests/test_gdn_chunk.cpp)
+target_link_libraries(test_gdn_chunk PRIVATE strixwin_core)
