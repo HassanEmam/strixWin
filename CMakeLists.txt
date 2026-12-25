@@ -163,3 +163,9 @@ target_link_libraries(test_moe_e256 PRIVATE strixwin_core)
 
 add_executable(test_gdn_chunk tests/test_gdn_chunk.cpp)
 target_link_libraries(test_gdn_chunk PRIVATE strixwin_core)
+
+add_executable(test_gdn_pair tests/test_gdn_pair.cpp)
+target_link_libraries(test_gdn_pair PRIVATE strixwin_core)
+
+add_executable(bench_dense_router tests/bench_dense_router.cpp)
+target_link_libraries(bench_dense_router PRIVATE strixwin_core)

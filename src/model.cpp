@@ -886,7 +886,7 @@ void Model::prof_section(const char* label, const std::function<void()>& fn) {
 }
 
 void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
-                        GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
+                        GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M, bool barrier_after) {
     if (M == 0) return;
     static const bool ne_fp16 = std::getenv("STRIXWIN_NE_FP16") != nullptr;
     static const bool ne_trellis = std::getenv("STRIXWIN_EXL3_TRELLIS") != nullptr;
@@ -912,10 +912,10 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
             P16 dr{};
             dr.u[0] = r.N; dr.u[1] = M; dr.u[2] = 0; dr.u[3] = out_off; dr.u[4] = out_stride; dr.u[5] = ksplit;
             ctx_.record_dispatch("dense_part_reduce", dr.u, sizeof(dr.u), (r.N + 63u) / 64u, M, 1,
-                                 {{part_scratch_buf_.get(), 0}, {out_buf, 0}});
+                                 {{part_scratch_buf_.get(), 0}, {out_buf, 0}}, barrier_after);
         } else {
             ctx_.record_dispatch("wgemm_wmma", p.u, sizeof(p.u), (r.N + 127u) / 128u, (M + 127u) / 128u, 1,
-                                 {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}, {out_buf, 0}, {out_buf, 0}});
+                                 {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}, {out_buf, 0}, {out_buf, 0}}, barrier_after);
         }
         return;
     }
@@ -924,7 +924,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N; p.u[3] = in_off; p.u[4] = out_off;
         p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
         ctx_.record_dispatch("weff_gemm_t64", p.u, sizeof(p.u), (r.N + 63u) / 64u, (M + 63u) / 64u, 1,
-                             {{in_buf, 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}});
+                             {{in_buf, 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}}, barrier_after);
         return;
     }
     if (!ne_fp16 && (ne_trellis || M <= 4u) && r.K % 128u == 0u && r.N % 16u == 0u && r.bits >= 1u && r.bits <= 8u) {
@@ -954,7 +954,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
             so.u[0] = r.N; so.u[1] = ms; so.u[2] = 0; so.u[3] = r.svh_off;
             so.u[4] = out_off + mb * out_stride; so.u[5] = out_stride; so.u[6] = ks; so.u[7] = r.N;
             ctx_.record_dispatch("exl3_sum_had_out", so.u, sizeof(so.u), (r.N + 127u) / 128u, ms, 1,
-                                 {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}});
+                                 {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}}, barrier_after);
         }
         return;
     }
@@ -965,7 +965,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
             p.u[3] = in_off; p.u[4] = out_off;
             p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
             ctx_.record_dispatch(M == 1u ? "weff_gemv_b4" : "weff_gemv_b2", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
-                                 {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}});
+                                 {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}}, barrier_after);
         } else {
             for (uint32_t mb = 0; mb < M; mb += 4u) {
                 uint32_t ms = std::min(4u, M - mb);
@@ -974,7 +974,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
                 p.u[3] = in_off + mb * in_stride; p.u[4] = out_off + mb * out_stride;
                 p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
                 ctx_.record_dispatch("weff_gemv_b4", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
-                                     {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}});
+                                     {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}}, barrier_after);
             }
         }
         return;
@@ -1010,7 +1010,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
             so.u[0] = r.N; so.u[1] = ms; so.u[2] = 0; so.u[3] = r.svh_off;
             so.u[4] = out_off + mb * out_stride; so.u[5] = out_stride; so.u[6] = ks_local; so.u[7] = r.N;
             ctx_.record_dispatch("exl3_sum_had_out", so.u, sizeof(so.u), (r.N + 127u) / 128u, ms, 1,
-                                 {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}});
+                                 {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}}, barrier_after);
         }
         return;
     }
@@ -1039,15 +1039,48 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         so.u[0] = r.N; so.u[1] = ms; so.u[2] = 0; so.u[3] = r.svh_off;
         so.u[4] = out_off + mb * out_stride; so.u[5] = out_stride; so.u[6] = ks_local; so.u[7] = r.N;
         ctx_.record_dispatch("exl3_sum_had_out", so.u, sizeof(so.u), (r.N + 127u) / 128u, ms, 1,
-                             {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}});
+                             {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_buf, 0}}, barrier_after);
     }
+}
+
+bool Model::exl3_linear_pair(const Exl3Ref& a, const Exl3Ref& b, const GpuBuffer* in_buf, uint32_t in_off,
+                             uint32_t in_stride, GpuBuffer* out_a, uint32_t out_a_off, uint32_t out_a_stride,
+                             GpuBuffer* out_b, uint32_t out_b_off, uint32_t out_b_stride, uint32_t M, bool barrier_after) {
+    static const bool old_pair = std::getenv("STRIXWIN_OLD_PAIR") != nullptr;
+    static const bool ne_fp16_env = std::getenv("STRIXWIN_NE_FP16") != nullptr;
+    if (old_pair || ne_fp16_env || M > 4u || a.K != b.K || a.bits != b.bits || a.cb != 1u ||
+        a.N < b.N || a.K % 128u != 0u || a.N % 128u != 0u || b.N % 128u != 0u ||
+        (a.bits != 3u && a.bits != 4u && a.bits != 6u)) return false;
+    uint32_t kt_count = a.K / 16u;
+    uint32_t ks = std::min(16u, std::max(4u, kt_count / 8u));
+    ks = std::min(ks, std::max(1u, kt_count));
+    P16 hp{};
+    hp.u[0] = a.K; hp.u[1] = M; hp.u[2] = in_off; hp.u[3] = a.suh_off; hp.u[4] = 0;
+    hp.u[5] = in_stride; hp.u[6] = a.K; hp.u[8] = b.suh_off;
+    ctx_.record_dispatch("had_in_pair", hp.u, sizeof(hp.u), (a.K + 127u) / 128u, 2u * M, 1,
+                         {{in_buf, 0}, {exl3_suh_buf_.get(), 0}, {xh_pair_buf_.get(), 0}});
+    P16 rp{};
+    rp.u[0] = M; rp.u[1] = a.K; rp.u[2] = a.N; rp.u[3] = a.bits; rp.u[4] = ks;
+    rp.u[5] = a.tr_u32; rp.u[7] = 0; rp.u[8] = b.tr_u32;
+    rp.u[9] = a.tr_nt_stride ? a.tr_nt_stride : (a.N / 16u); rp.u[10] = a.K; rp.u[11] = a.cb;
+    rp.u[12] = b.tr_nt_stride ? b.tr_nt_stride : (b.N / 16u);
+    ctx_.record_dispatch("exl3_gemv_wave_pair_b" + std::to_string(a.bits), rp.u, sizeof(rp.u),
+                         (a.N + 127u) / 128u, ks, 2,
+                         {{exl3_trellis_buf_.get(), 0}, {xh_pair_buf_.get(), 0},
+                          {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
+    P16 sp{};
+    sp.u[0] = a.N; sp.u[1] = M; sp.u[2] = b.N; sp.u[3] = a.svh_off; sp.u[4] = out_a_off; sp.u[5] = out_a_stride;
+    sp.u[6] = ks; sp.u[8] = b.svh_off; sp.u[9] = out_b_off; sp.u[10] = out_b_stride;
+    ctx_.record_dispatch("sum_had_pair", sp.u, sizeof(sp.u), (a.N + 127u) / 128u, M, 1,
+                         {{part_scratch_buf_.get(), 0}, {exl3_svh_buf_.get(), 0}, {out_a, 0}, {out_b, 0}}, barrier_after);
+    return true;
 }
 
 void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
                          GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
     if (M == 0) return;
     static const bool old_dense = std::getenv("STRIXWIN_OLD_DENSE") != nullptr;
-    if (!old_dense && M <= 16u && r.N <= 64u) {
+    if (!old_dense && ((M <= 16u && r.N <= 64u) || (M <= 4u && r.N <= 256u))) {
         P16 dw{};
         dw.u[0] = M; dw.u[1] = r.K; dw.u[2] = r.N; dw.u[3] = in_off; dw.u[4] = r.w_off;
         dw.u[5] = out_off; dw.u[6] = in_stride; dw.u[7] = out_stride; dw.u[8] = r.N;
@@ -1297,10 +1330,27 @@ void Model::hc_apply(const HCRef& hc, const GpuBuffer* sub_out, uint32_t sub_off
 void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
     const uint32_t D = uint32_t(cfg.hidden_size);
     prof_section("gdn_proj_qkv_z_ab", [&]() {
-    exl3_linear(w.gdn_qkv, gr_mixed_buf_.get(), 0, D, qkv_buf_.get(), 0, 8192, M);
-    exl3_linear(w.gdn_z, gr_mixed_buf_.get(), 0, D, z_buf_.get(), 0, 4096, M);
-    dense_linear(w.gdn_b, gr_mixed_buf_.get(), 0, D, b_in_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads), M);
-    dense_linear(w.gdn_a, gr_mixed_buf_.get(), 0, D, a_in_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads), M);
+    const bool barrier_after = std::getenv("STRIXWIN_OLD_BATCH") != nullptr;
+    static const bool old_pair = std::getenv("STRIXWIN_OLD_PAIR") != nullptr;
+    static const bool old_dense = std::getenv("STRIXWIN_OLD_DENSE") != nullptr;
+    if (!exl3_linear_pair(w.gdn_qkv, w.gdn_z, gr_mixed_buf_.get(), 0, D,
+                          qkv_buf_.get(), 0, 8192, z_buf_.get(), 0, 4096, M, barrier_after)) {
+        exl3_linear(w.gdn_qkv, gr_mixed_buf_.get(), 0, D, qkv_buf_.get(), 0, 8192, M, barrier_after);
+        exl3_linear(w.gdn_z, gr_mixed_buf_.get(), 0, D, z_buf_.get(), 0, 4096, M, barrier_after);
+    }
+    if (!old_pair && !old_dense && w.gdn_a.K == w.gdn_b.K && w.gdn_a.N == w.gdn_b.N) {
+        P16 dp{};
+        dp.u[0] = M; dp.u[1] = w.gdn_b.K; dp.u[2] = w.gdn_b.N; dp.u[3] = 0; dp.u[4] = w.gdn_b.w_off;
+        dp.u[5] = 0; dp.u[6] = D; dp.u[7] = w.gdn_b.N; dp.u[8] = w.gdn_b.N;
+        dp.u[9] = w.gdn_a.w_off; dp.u[10] = 0; dp.u[11] = w.gdn_a.N;
+        const char* pipe = M <= 16u ? "dense_wg_pair" : "dense_small_pair";
+        ctx_.record_dispatch(pipe, dp.u, sizeof(dp.u), M <= 16u ? w.gdn_b.N : (w.gdn_b.N + 127u) / 128u, M, 1,
+                             {{gr_mixed_buf_.get(), 0}, {dense_w_buf_.get(), 0}, {dense_w_buf_.get(), 0},
+                              {b_in_buf_.get(), 0}, {a_in_buf_.get(), 0}});
+    } else {
+        dense_linear(w.gdn_b, gr_mixed_buf_.get(), 0, D, b_in_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads), M);
+        dense_linear(w.gdn_a, gr_mixed_buf_.get(), 0, D, a_in_buf_.get(), 0, uint32_t(cfg.linear_num_value_heads), M);
+    }
 
     });
     prof_section("gdn_ba_conv_recur_norm", [&]() {
@@ -1366,10 +1416,18 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     uint32_t total_len = past_len + M;
 
     prof_section("attn_proj", [&]() {
-    exl3_linear(w.q_proj, gr_mixed_buf_.get(), 0, D, qg_buf_.get(), 0, w.q_proj.N, M);
-    exl3_linear(w.k_proj, gr_mixed_buf_.get(), 0, D, k_in_buf_.get(), 0, w.k_proj.N, M);
-    exl3_linear(w.v_proj, gr_mixed_buf_.get(), 0, D, v_in_buf_.get(), 0, w.v_proj.N, M);
-    exl3_linear(w.idx_qk_proj, gr_mixed_buf_.get(), 0, D, idx_qk_buf_.get(), 0, w.idx_qk_proj.N, M);
+    const bool barrier_after = std::getenv("STRIXWIN_OLD_BATCH") != nullptr;
+    if (!exl3_linear_pair(w.q_proj, w.idx_qk_proj, gr_mixed_buf_.get(), 0, D,
+                          qg_buf_.get(), 0, w.q_proj.N, idx_qk_buf_.get(), 0, w.idx_qk_proj.N, M, barrier_after)) {
+        exl3_linear(w.q_proj, gr_mixed_buf_.get(), 0, D, qg_buf_.get(), 0, w.q_proj.N, M, barrier_after);
+        exl3_linear(w.idx_qk_proj, gr_mixed_buf_.get(), 0, D, idx_qk_buf_.get(), 0, w.idx_qk_proj.N, M, barrier_after);
+    }
+    if (!exl3_linear_pair(w.k_proj, w.v_proj, gr_mixed_buf_.get(), 0, D,
+                          k_in_buf_.get(), 0, w.k_proj.N, v_in_buf_.get(), 0, w.v_proj.N, M, barrier_after)) {
+        exl3_linear(w.k_proj, gr_mixed_buf_.get(), 0, D, k_in_buf_.get(), 0, w.k_proj.N, M, barrier_after);
+        exl3_linear(w.v_proj, gr_mixed_buf_.get(), 0, D, v_in_buf_.get(), 0, w.v_proj.N, M, barrier_after);
+    }
+    if (!barrier_after) ctx_.memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
     });
     prof_section("attn_prep_qsa", [&]() {

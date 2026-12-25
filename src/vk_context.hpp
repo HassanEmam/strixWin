@@ -61,7 +61,7 @@ public:
 
     void record_dispatch(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
                          uint32_t gx, uint32_t gy, uint32_t gz,
-                         const std::vector<BufferBinding>& bindings);
+                         const std::vector<BufferBinding>& bindings, bool barrier_after = true);
 
     struct CopyRegion {
         const GpuBuffer* src = nullptr;

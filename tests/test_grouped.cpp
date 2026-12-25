@@ -14,18 +14,19 @@ int main() try {
     Model model;
     model.load("C:/Users/hassa/.cache/huggingface/hub/models--Mia-AiLab--Cyber-Frost-35B-EXL3-3.5bpw/snapshots/297ce0b3b9ee94b34f59fe441c65da8cc33548f6",
                "C:/Users/hassa/inference/.cyber-frost-stage",
-               "C:/Users/hassa/inference/strixWin/pack_cache", 8192, 512, -1);
+               "C:/Users/hassa/inference/strixWin/pack_cache", 8192, 4096, -1);
+    _putenv("STRIXWIN_OLD_MOE_WMMA=1");
     std::vector<int64_t> base = model.tokenizer().encode(
         "Explain in detail how transformer neural networks compute attention, mixture-of-experts routing, and speculative decoding. ", true);
     std::vector<int64_t> ids;
-    while (ids.size() < 1100) ids.insert(ids.end(), base.begin(), base.end());
-    ids.resize(1100);
+    while (ids.size() < 4096) ids.insert(ids.end(), base.begin(), base.end());
+    ids.resize(4096);
 
     model.reset_state();
     model.forward_chunk(std::vector<int64_t>(ids.begin(), ids.begin() + 64), true);
 
     bool pass = true;
-    for (int L : {512, 1024}) {
+    for (int L : {512, 1024, 2048, 4096}) {
         std::vector<float> ref_logits;
         double best_ms[2] = {1e30, 1e30};
         for (int rep = 0; rep < 2; ++rep) {

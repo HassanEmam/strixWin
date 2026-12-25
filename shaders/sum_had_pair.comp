@@ -1,0 +1,41 @@
+#version 460
+#include "common.glsl"
+#include "hadamard.glsl"
+
+// Pair sum_had_out for two independent outputs, with an optional narrower second output.
+// Push: u0=N, u1=M, u2=second_N, u3=first_svh_off, u4=first_out_off, u5=first_out_stride,
+//       u6=KSPLIT, u8=second_svh_off, u9=second_out_off, u10=second_out_stride.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 128) in;
+shared float sh_a[128];
+shared float sh_b[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint n = gl_WorkGroupID.x * 128u + tid;
+    uint N = p.u0, MS = p.u1, KSPLIT = p.u6;
+
+    float va = 0.0f, vb = 0.0f;
+    if (m < MS && n < N) {
+        for (uint s = 0; s < KSPLIT; ++s) {
+            va += uintBitsToFloat(b0.data[((s * MS + m) * N) + n]);
+            vb += uintBitsToFloat(b0.data[(((KSPLIT + s) * MS + m) * N) + n]);
+        }
+    }
+    HAD128_SHUF(tid, va, sh_a);
+    HAD128_SHUF(tid, vb, sh_b);
+    const float HS = 0.08838834764831845f;
+    if (m < MS && n < N) {
+        float sv = uintBitsToFloat(b1.data[p.u3 + n]);
+        b2.data[p.u4 + m * p.u5 + n] = floatBitsToUint(va * HS * sv);
+    }
+    if (m < MS && n < p.u2) {
+        float sv = uintBitsToFloat(b1.data[p.u8 + n]);
+        b3.data[p.u9 + m * p.u10 + n] = floatBitsToUint(vb * HS * sv);
+    }
+}

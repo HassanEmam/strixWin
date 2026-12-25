@@ -1,0 +1,47 @@
+#version 460
+#include "common.glsl"
+
+// Two independent FP32 dense row projections sharing one input and LDS staging.
+// Push: u0=M, u1=K, u2=N, u3=in_off, u4=first_w_off, u5=first_out_off, u6=in_stride,
+//       u7=first_out_stride, u8=w_stride, u9=second_w_off, u10=second_out_off, u11=second_out_stride.
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+
+layout(local_size_x = 128) in;
+shared float sh_x[512];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    uint K = p.u1, N = p.u2;
+    uint w_stride = p.u8 != 0u ? p.u8 : N;
+    if (m >= p.u0) return;
+    uint col = gl_WorkGroupID.x * 128u + tid;
+    float a = 0.0f, b = 0.0f;
+
+    for (uint k0 = 0; k0 < K; k0 += 512u) {
+        uint span = min(512u, K - k0);
+        for (uint i = tid; i < 512u; i += 128u) {
+            uint ridx = (i < span) ? i : (span - 1u);
+            sh_x[i] = uintBitsToFloat(b0.data[p.u3 + m * p.u6 + k0 + ridx]);
+        }
+        barrier();
+        if (col < N) {
+            uint wa = p.u4 + k0 * w_stride + col, wb = p.u9 + k0 * w_stride + col;
+            for (uint k = 0; k < span; ++k) {
+                float xv = sh_x[k];
+                a += xv * uintBitsToFloat(b1.data[wa + k * w_stride]);
+                b += xv * uintBitsToFloat(b2.data[wb + k * w_stride]);
+            }
+        }
+        barrier();
+    }
+
+    if (col < N) {
+        b3.data[p.u5 + m * p.u7 + col] = floatBitsToUint(a);
+        b4.data[p.u10 + m * p.u11 + col] = floatBitsToUint(b);
+    }
+}

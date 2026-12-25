@@ -70,6 +70,7 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).
   - `STRIXWIN_OLD_MOE_WMMA=1`: disable the six-kernel grouped MoE WMMA prefill pipeline.
   - `STRIXWIN_OLD_PF_ATTN=1`: use legacy `attn_qsa` for prefill instead of `attn_qsa_pf`.
+  - `STRIXWIN_OLD_BATCH=1`: restore barriers after every dispatch instead of coalescing independent GDN/attention projection boundaries.
   - `STRIXWIN_PRIORITY_NORMAL=1`: keep normal process priority. By default `Model::load` sets `ABOVE_NORMAL_PRIORITY_CLASS` on Windows
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).
   - `STRIXWIN_DRAFT_VOCAB` note: sibling default `65536` (`EXL3_MTP_DRAFT_VOCAB`) was A/B tested on Cyber-Frost and lowered D=2 draft
@@ -133,6 +134,10 @@ Verified results on the GPU free of external model servers:
 | Plain greedy decode (6-prompt mean, 64 tok, interleaved A/B) | 25.01 tok/s | **37.56 tok/s** | Interleaved P/D2/D3 per prompt, `avg_bg_cores=0.64` |
 | **MTP greedy decode `D=2` (6-prompt mean, 2 reps)** | 31.60 tok/s | **47.43 tok/s** (**12/12 exact vs plain**) | Same interleaved A/B run (`ab_decode 64 2000`) |
 | **MTP greedy decode `D=3` (6-prompt mean, 2 reps)** | 24.51 tok/s | **47.81 tok/s** (**12/12 exact vs plain**) | Same interleaved A/B run |
+| GDN pair-fusion decode, plain / `D=2` / `D=3` (`test_mtp 16`) | 39.25 / 50.12 / 47.74 tok/s (separate projections) | **39.80 / 50.47 / 50.05 tok/s** | **6/6 exact** on D=2 and D=3; dense `test_gdn_pair` and HTTP pass |
+| FP32 dense-workgroup router, plain / `D=2` / `D=3` (`test_mtp 16`) | 33.35 / 44.83 / 44.47 tok/s (`dense_gemv_reg`+reduce) | **37.64 / 48.30 / 46.68 tok/s** | `dense_wg` at N=256: 18.7 µs vs 24.5 µs; 6/6 exact |
+| Attention K/V pair fusion, plain / `D=2` / `D=3` (`test_mtp 16`) | 37.64 / 48.30 / 46.68 tok/s | **40.70 / 51.26 / 48.61 tok/s** | **6/6 exact**; prefill stable at 1172–1186 tok/s |
+| Q/indexer pair fusion, plain / `D=2` / `D=3` (`test_mtp 16`) | 40.70 / 51.26 / 48.61 tok/s | 39.71 / 51.33 / 48.61 tok/s (neutral within noise) | **6/6 exact** |
 | Prefill `L=512` / `L=1024` (`test_grouped`, SSD PLE default) | 195.2 / 187.9 tok/s | **397.7 / 371.6 tok/s** (grouped; `max_abs_diff = 0` on all 4 checks) | Also 419.4 / 392.8 tok/s measured with VRAM PLE earlier in pass |
 | Prefill `L=2976–2977` (`bench_prefill`, `chunk_size=4096`) | 406.9 tok/s legacy reference | **802.2 / 1189.0 / 1190.1 tok/s** on seeds 707/808/909 | Expected top-1 tokens 22/23/24; GPU mean on the two longer runs is **1189.5 tok/s** |
 | Peak GPU dedicated memory during load (`PLE` SSD vs VRAM) | 67.67 GB | **25.51 GB** | Measured via GPU Adapter Dedicated Usage counters |

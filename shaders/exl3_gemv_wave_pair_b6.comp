@@ -32,7 +32,8 @@ void main() {
     uint x_off = p.u6 + z * M * (p.u10 != 0u ? p.u10 : K);
     uint part_off = p.u7;
     uint x_stride = p.u10 != 0u ? p.u10 : K;
-    uint nt_stride = p.u9 != 0u ? p.u9 : (N / 16u);
+    uint nt0_stride = p.u9 != 0u ? p.u9 : (N / 16u);
+    uint nt_stride = (z == 0u || p.u12 == 0u) ? nt0_stride : p.u12;
     uint b = gl_WorkGroupID.x * 8u + wave;
     uint b_ld = min(b, nt_stride - 1u);
     uint W = 48u;

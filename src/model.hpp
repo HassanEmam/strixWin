@@ -201,7 +201,12 @@ private:
     void build_draft_q8_weights();
 
     void exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
-                     GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M);
+                     GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M,
+                     bool barrier_after = true);
+    bool exl3_linear_pair(const Exl3Ref& a, const Exl3Ref& b, const GpuBuffer* in_buf, uint32_t in_off,
+                          uint32_t in_stride, GpuBuffer* out_a, uint32_t out_a_off, uint32_t out_a_stride,
+                          GpuBuffer* out_b, uint32_t out_b_off, uint32_t out_b_stride, uint32_t M,
+                          bool barrier_after = true);
     void dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
                       GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M);
     void hc_mix(const HCRef& hc, uint32_t M);

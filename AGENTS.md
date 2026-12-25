@@ -58,6 +58,11 @@ Layout & pack cache:
   workgroup-wide cooperative-matrix handoffs. All cooperative-matrix pipelines require Vulkan subgroup size 32.
   `moe_part_buf_` must be `max(80 MiB, R*max(D,inter)*4)` bytes: the old fixed 80 MiB allocation overflowed above ~1250
   tokens and caused incorrect legacy-reference logits plus GPU memory faults. Large chunks submit every four blocks for TDR safety.
+  Independent GDN and attention projections coalesce barriers only at linear boundaries (`STRIXWIN_OLD_BATCH=1` restores
+  per-dispatch barriers); internal Hadamard/GEMM/reduction dependencies always retain their barriers. Decode GDN QKV+Z uses
+  `had_in_pair` + `exl3_gemv_wave_pair_b{3,4,6}` + `sum_had_pair` (independent outputs, second tile stride in `u12`), and
+  dense A/B uses `dense_wg_pair` at `M<=16` or `dense_small_pair` at `M>16` (`STRIXWIN_OLD_PAIR=1` opts out).
+  Attention K/V and Q/indexer use the same `exl3_linear_pair` helper at `M<=4`, sharing input Hadamards, pair wave GEMVs, and output reductions.
 - Latest decode defaults (all bit-exact or within ~1 ULP of previous path, tested):
   - Wave GEMVs (`exl3_gemv_wave`, `moe_expert_gemv_wave`) are now LDS-`xh`-staged (32-tile chunks, uniform workgroup barriers) with
     specialized `exl3_gemv_wave_b3/b4/b6` and `moe_expert_gemv_wave_b3/b4/b6` used when bits/uniformity match (`MoELayerTables::*_bits_u`
@@ -71,9 +76,9 @@ Layout & pack cache:
   - QSA (`STRIXWIN_OLD_QSA=1` opt out): `qsa_select_fast` (`cr==4, n_heads==4, idx_hd==128, nb_complete<=8192`) and `attn_qsa_fast` +
     `attn_qsa_merge` (`head_dim==256, M<=8, nq<=32`, using `qsa_part_buf_`, push `u13=272, u14=4`, grid `(M, nq, 4)` for partials).
     `attn_qsa_fast` stays decode-only; prefill uses `attn_qsa_pf` as described above.
-  - Dense (`STRIXWIN_OLD_DENSE=1` opt out): `dense_wg` for `M<=16, N<=64` (3.6 us at N=32 — use ONLY small N at small M); `dense_small`
-    ONLY for `M>16, N<=2048` (prefill router 0.25 ms); old `dense_gemv_reg`+reduce for `M<=16` N in `(64, 2048]` (router 24–28 us beats
-    `dense_small` 44 us). Never use `dense_small` for N<=64 at small M (43 us null).
+  - Dense (`STRIXWIN_OLD_DENSE=1` opt out): `dense_wg` for `M<=16, N<=64` (3.6 us at N=32) and `M<=4, N<=256` (18.7 us at
+    N=256 vs 24.5 us `dense_gemv_reg`+reduce and 44.4 us `dense_small`); `dense_small` ONLY for `M>16, N<=2048` (prefill router
+    0.25 ms); old `dense_gemv_reg`+reduce for other small-M cases. Never use `dense_small` for N<=64 at small M (43 us null).
   - `moe_reduce` grid `(16, M, 1)` and `gr_apply` grid `((H*D+127)/128, M, 1)` — both shaders read row `m` from `gl_WorkGroupID.y`
     (do not pass `(M,1,1)` to them).
 - Rule for running GPU tests on this machine: run ONE GPU process at a time (never parallel GPU test calls, never two model loads).
@@ -87,14 +92,16 @@ Verification gates after changes:
 1. `test_core.exe` (JSON, half roundtrip, EXL3 trellis/codebook/Hadamard, `W_eff` half2, tokenizer 17/17, chat 6/6).
 2. `test_gpu.exe` (codebooks cb 0/1/2 bit-exact, EXL3 GEMM/GEMV & MoE fast kernel vs CPU).
 3. `test_decode_kernels.exe` (`weff_gemv_b4` K=256..2048 vs CPU, `gr_tail_post` bit-exact vs `gr_tail`+`gr_post`).
-4. `test_grouped.exe` (grouped MoE prefill bit-exact vs ungrouped + prefill throughput at L=512/1024), `test_ported_kernels.exe`
+4. `test_grouped.exe` (legacy grouped MoE bit-exact vs ungrouped at L=512/1024/2048/4096, including the repaired
+   large-partial-buffer boundary, plus throughput), `test_ported_kernels.exe`
    (`gdn_recur_reg` vs `gdn_recur` at M=1..64 ± hist, int8 HC kernels vs CPU quantized-weight reference, `lmhead_q8_gemv`, `exl3_gemv_wave`
    `bits=1..8`), and `test_gemm_t64.exe` (`weff_gemm_t64` vs `weff_gemv_b4` accuracy and speed).
    Also `test_fast_decode.exe` (wave LDS/generic/specialized partials, MoE wave incl mixed bits, `dense_small`/`dense_wg`,
    `attn_qsa_fast` accuracy & bit-exact row consistency, `qsa_select_fast` exact mask match, `moe_reduce`/`gr_apply`) and
    `test_pair_fusion.exe` (pair partials bit-exact, final silu relL2 < 1e-5). `test_ple_stream.exe` A/B (`STRIXWIN_PLE_VRAM=1` vs default)
    verifies PLE SSD vs VRAM bit-exact `ple_emb` and logits. Also run `test_wmma.exe`, `test_moe_e256.exe 5 3`,
-   `test_attn_pf.exe`, and `test_gdn_chunk.exe` when changing their respective prefill kernels.
+   `test_attn_pf.exe`, and `test_gdn_chunk.exe` when changing their respective prefill kernels. Run `test_gdn_pair.exe`
+   after changing the fused GDN projection or dense-pair kernels.
 5. `test_mtp.exe 96` or `ab_decode.exe 64 2000` via `tools/bench_wrap.ps1` (plain vs MTP greedy equivalence & throughput on 6 prompts
    + background CPU report; `ab_decode` interleaves P/D2/D3 per prompt to avoid thermal-order bias).
 6. `tools/test_http.py <port>` against a running `strixwin.exe serve` instance (always stop server afterwards and verify no `strixwin.exe` process remains).

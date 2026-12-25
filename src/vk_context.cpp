@@ -713,7 +713,7 @@ void VkContext::begin_commands() {
 
 void VkContext::record_dispatch(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
                                 uint32_t gx, uint32_t gy, uint32_t gz,
-                                const std::vector<BufferBinding>& bindings) {
+                                const std::vector<BufferBinding>& bindings, bool barrier_after) {
     if (!in_command_) throw std::runtime_error("record_dispatch outside begin_commands/submit_and_wait");
     if (push_size > 256 || (push_size % 4) != 0)
         throw std::runtime_error("push_size invalid: " + std::to_string(push_size));
@@ -732,11 +732,13 @@ void VkContext::record_dispatch(const std::string& pipeline_name, const void* pu
     if (push_size > 0) vkCmdPushConstants(current_cmd_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
     vkCmdDispatch(current_cmd_, gx, gy, gz);
 
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(current_cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    if (barrier_after) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(current_cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
 }
 
 void VkContext::record_copy_batch(const std::vector<CopyRegion>& copies) {
