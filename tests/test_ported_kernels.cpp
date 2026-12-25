@@ -117,7 +117,146 @@ int main() {
         }
     }
 
-    // 2. gr_fn_q8 + gr_up_q8_gate vs CPU reference on the quantized weights
+    // 2. Fused convolution + register recurrence vs separate kernels
+    {
+        const uint32_t nk = 16, nv = 32, dk = 128, dv = 128;
+        std::mt19937 rng(321);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        ctx.gpu_timestamps_enabled = true;
+        for (uint32_t M : {1u, 3u, 4u}) {
+            std::vector<float> qkv(size_t(M) * 8192), ba(size_t(M) * nv * 2), s0(size_t(nv) * dk * dv);
+            std::vector<float> cw(8192 * 4), cs0(8192 * 3);
+            for (auto& v : qkv) v = dist(rng);
+            for (size_t i = 0; i < ba.size() / 2; ++i) {
+                ba[i] = 0.5f + 0.5f * dist(rng);
+                ba[i + size_t(M) * nv] = 0.9f + 0.05f * (dist(rng) + 1.0f);
+            }
+            for (auto& v : s0) v = 0.2f * dist(rng);
+            for (auto& v : cw) v = 0.2f * dist(rng);
+            for (auto& v : cs0) v = 0.1f * dist(rng);
+
+            auto bq0 = ctx.create_buffer(qkv.size() * 4), bq1 = ctx.create_buffer(qkv.size() * 4);
+            auto bba = ctx.create_buffer(ba.size() * 4);
+            auto bs0 = ctx.create_buffer(s0.size() * 4), bs1 = ctx.create_buffer(s0.size() * 4);
+            auto bo0 = ctx.create_buffer(size_t(M) * nv * dv * 4), bo1 = ctx.create_buffer(size_t(M) * nv * dv * 4);
+            auto bw = ctx.create_buffer(cw.size() * 4);
+            auto bc0 = ctx.create_buffer(cs0.size() * 4), bc1 = ctx.create_buffer(cs0.size() * 4);
+            auto bd = ctx.create_buffer(1024);
+            ctx.upload(*bq0, qkv.data(), qkv.size() * 4); ctx.upload(*bq1, qkv.data(), qkv.size() * 4);
+            ctx.upload(*bba, ba.data(), ba.size() * 4);
+            ctx.upload(*bs0, s0.data(), s0.size() * 4); ctx.upload(*bs1, s0.data(), s0.size() * 4);
+            ctx.upload(*bw, cw.data(), cw.size() * 4);
+            ctx.upload(*bc0, cs0.data(), cs0.size() * 4); ctx.upload(*bc1, cs0.data(), cs0.size() * 4);
+
+            P16 cv{}; cv.u[0] = 8192; cv.u[1] = M;
+            ctx.run_simple("gdn_conv", cv.u, 64, 128, 1, 1,
+                           {{bq0.get(), 0}, {bw.get(), 0}, {bc0.get(), 0}, {bd.get(), 0}});
+            P16 p{}; p.u[0] = M; p.u[1] = nk; p.u[2] = nv; p.u[3] = dk; p.u[4] = dv;
+            p.u[7] = M * nv; p.u[10] = 8192;
+            std::vector<BufferBinding> separate = {{bq0.get(), 0}, {bba.get(), 0}, {bba.get(), 0},
+                                                   {bs0.get(), 0}, {bo0.get(), 0}, {bd.get(), 0}};
+            std::vector<BufferBinding> fused = {{bq1.get(), 0}, {bba.get(), 0}, {bba.get(), 0},
+                                                {bs1.get(), 0}, {bo1.get(), 0}, {bd.get(), 0}, {bw.get(), 0}, {bc1.get(), 0}};
+            ctx.run_simple("gdn_recur_reg", p.u, 64, nv, 1, 1, separate);
+            ctx.run_simple("gdn_recur_reg_conv", p.u, 64, nv, 1, 1, fused);
+
+            std::vector<float> o1(size_t(M) * nv * dv), ss0(s0.size()), ss1(s0.size()), cc0(cs0.size()), cc1(cs0.size());
+            std::vector<float> out0(size_t(M) * nv * dv);
+            ctx.download(*bo0, out0.data(), out0.size() * 4); ctx.download(*bo1, o1.data(), o1.size() * 4);
+            ctx.download(*bs0, ss0.data(), ss0.size() * 4); ctx.download(*bs1, ss1.data(), ss1.size() * 4);
+            ctx.download(*bc0, cc0.data(), cc0.size() * 4); ctx.download(*bc1, cc1.data(), cc1.size() * 4);
+            double mo = 0.0, ms = 0.0, mc = 0.0;
+            for (size_t i = 0; i < o1.size(); ++i) mo = std::max(mo, double(std::abs(out0[i] - o1[i])));
+            for (size_t i = 0; i < ss0.size(); ++i) ms = std::max(ms, double(std::abs(ss0[i] - ss1[i])));
+            for (size_t i = 0; i < cc0.size(); ++i) mc = std::max(mc, double(std::abs(cc0[i] - cc1[i])));
+            std::printf("gdn_recur_reg_conv M=%u: out maxdiff=%.3e state maxdiff=%.3e conv maxdiff=%.3e\n", M, mo, ms, mc);
+            if (mo != 0.0 || ms != 0.0 || mc != 0.0) ok = false;
+
+            auto run_sep = [&]() {
+                ctx.begin_commands();
+                for (int i = 0; i < 40; ++i) {
+                    ctx.record_dispatch("gdn_conv", cv.u, 64, 128, 1, 1,
+                                        {{bq0.get(), 0}, {bw.get(), 0}, {bc0.get(), 0}, {bd.get(), 0}});
+                    ctx.record_dispatch("gdn_recur_reg", p.u, 64, nv, 1, 1, separate);
+                }
+                ctx.submit_and_wait();
+            };
+            auto run_fused = [&]() {
+                ctx.begin_commands();
+                for (int i = 0; i < 40; ++i) ctx.record_dispatch("gdn_recur_reg_conv", p.u, 64, nv, 1, 1, fused);
+                ctx.submit_and_wait();
+            };
+            run_sep(); run_fused();
+            double best_sep = 1e9, best_fused = 1e9;
+            for (int rep = 0; rep < 7; ++rep) {
+                run_sep(); best_sep = std::min(best_sep, ctx.last_gpu_submit_ms / 40.0);
+                run_fused(); best_fused = std::min(best_fused, ctx.last_gpu_submit_ms / 40.0);
+            }
+            std::printf("  separate=%.3f ms fused=%.3f ms (%+.1f%%)\n",
+                        best_sep, best_fused, (best_fused / best_sep - 1.0) * 100.0);
+        }
+    }
+
+    // 3. Fused residual apply + HC normalization
+    {
+        const uint32_t D = 2048, H = 4, HD = D * H;
+        std::mt19937 rng(654);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (uint32_t M : {1u, 3u, 4u}) {
+            std::vector<float> streams(size_t(M) * HD), y(size_t(M) * D), post(size_t(M) * H), weights(HD);
+            for (auto& v : streams) v = dist(rng);
+            for (auto& v : y) v = dist(rng);
+            for (auto& v : post) v = dist(rng);
+            for (auto& v : weights) v = 0.1f * dist(rng);
+            auto bs0 = ctx.create_buffer(streams.size() * 4), bs1 = ctx.create_buffer(streams.size() * 4);
+            auto by = ctx.create_buffer(y.size() * 4), bp = ctx.create_buffer(post.size() * 4), bw = ctx.create_buffer(weights.size() * 4);
+            auto bo0 = ctx.create_buffer(streams.size() * 4), bo1 = ctx.create_buffer(streams.size() * 4);
+            ctx.upload(*bs0, streams.data(), streams.size() * 4); ctx.upload(*bs1, streams.data(), streams.size() * 4);
+            ctx.upload(*by, y.data(), y.size() * 4); ctx.upload(*bp, post.data(), post.size() * 4);
+            ctx.upload(*bw, weights.data(), weights.size() * 4);
+            P16 pa{}; pa.u[0] = M; pa.u[1] = D; pa.u[2] = H; pa.u[6] = D;
+            P16 gn{}; gn.u[0] = D; gn.u[1] = H; gn.u[2] = M; gn.u[6] = HD; gn.u[7] = HD; gn.u[8] = 1; gn.u[9] = 0x358637bd;
+            P16 pf{}; pf.u[0] = M; pf.u[1] = D; pf.u[2] = H; pf.u[6] = D; pf.u[9] = 0x358637bd;
+            std::vector<BufferBinding> apply = {{bs0.get(), 0}, {by.get(), 0}, {bp.get(), 0}};
+            std::vector<BufferBinding> norm = {{bs0.get(), 0}, {bw.get(), 0}, {bo0.get(), 0}};
+            std::vector<BufferBinding> fused = {{bs1.get(), 0}, {by.get(), 0}, {bp.get(), 0}, {bw.get(), 0}, {bo1.get(), 0}};
+            ctx.run_simple("gr_apply", pa.u, 64, HD / 128u, M, 1, apply);
+            ctx.run_simple("gr_norm", gn.u, 64, M, H, 1, norm);
+            ctx.run_simple("gr_apply_norm", pf.u, 64, M, H, 1, fused);
+            std::vector<float> st0(streams.size()), st1(streams.size()), o0(streams.size()), o1(streams.size());
+            ctx.download(*bs0, st0.data(), st0.size() * 4); ctx.download(*bs1, st1.data(), st1.size() * 4);
+            ctx.download(*bo0, o0.data(), o0.size() * 4); ctx.download(*bo1, o1.data(), o1.size() * 4);
+            uint32_t stream_diffs = 0, out_diffs = 0;
+            for (size_t i = 0; i < st0.size(); ++i) stream_diffs += st0[i] != st1[i];
+            for (size_t i = 0; i < o0.size(); ++i) out_diffs += o0[i] != o1[i];
+            std::printf("gr_apply_norm M=%u: stream_diffs=%u out_diffs=%u\n", M, stream_diffs, out_diffs);
+            if (stream_diffs || out_diffs) ok = false;
+
+            auto run_sep = [&]() {
+                ctx.begin_commands();
+                for (int i = 0; i < 40; ++i) {
+                    ctx.record_dispatch("gr_apply", pa.u, 64, HD / 128u, M, 1, apply);
+                    ctx.record_dispatch("gr_norm", gn.u, 64, M, H, 1, norm);
+                }
+                ctx.submit_and_wait();
+            };
+            auto run_fused = [&]() {
+                ctx.begin_commands();
+                for (int i = 0; i < 40; ++i) ctx.record_dispatch("gr_apply_norm", pf.u, 64, M, H, 1, fused);
+                ctx.submit_and_wait();
+            };
+            run_sep(); run_fused();
+            double best_sep = 1e9, best_fused = 1e9;
+            for (int rep = 0; rep < 7; ++rep) {
+                run_sep(); best_sep = std::min(best_sep, ctx.last_gpu_submit_ms / 40.0);
+                run_fused(); best_fused = std::min(best_fused, ctx.last_gpu_submit_ms / 40.0);
+            }
+            std::printf("  separate=%.4f ms fused=%.4f ms (%+.1f%%)\n",
+                        best_sep, best_fused, (best_fused / best_sep - 1.0) * 100.0);
+        }
+    }
+
+    // 4. gr_fn_q8 + gr_up_q8_gate vs CPU reference on the quantized weights
     {
         const uint32_t D = 2048, H = 4, rank = 256, K = H * D;
         std::mt19937 rng(77);
@@ -211,7 +350,7 @@ int main() {
         }
     }
 
-    // 3. lmhead_q8_gemv vs CPU reference on quantized rows (with nonzero x offset)
+    // 5. lmhead_q8_gemv vs CPU reference on quantized rows (with nonzero x offset)
     {
         const uint32_t N = 500, K = 2048;
         std::mt19937 rng(99);
@@ -255,7 +394,7 @@ int main() {
         if (rel_l2(got, ref) > 1e-4f) ok = false;
     }
 
-    // 4. exl3_gemv_wave vs exl3_gemv_fast partials across all bit widths 1..8 and M=1,2,3,4
+    // 6. exl3_gemv_wave vs exl3_gemv_fast partials across all bit widths 1..8 and M=1,2,3,4
     {
         std::mt19937 rng(2024);
         for (uint32_t bits = 1; bits <= 8; ++bits) {

@@ -1,0 +1,337 @@
+#version 460
+#include "common.glsl"
+
+// Register-resident GDN recurrence with fused causal convolution for non-history decode.
+// Additional push fields: u12 = conv weight offset, u13 = convolution state offset.
+// Additional bindings: 6 = convolution weights, 7 = convolution state.
+// Workgroup = 512 threads (4 k-slices x 128 v-columns), grid = (nv, 1, 1).
+// Each thread holds 32 state rows st0..st31 in registers across the chunk; global state read once and written once.
+// Push layout identical to gdn_recur.
+
+DECL_RW_BUF(0, b0); // mixed_qkv after conv
+DECL_RW_BUF(1, b1); // beta
+DECL_RW_BUF(2, b2); // exp(g)
+DECL_RW_BUF(3, b3); // recurrent state [nv][128][128]
+DECL_RW_BUF(4, b4); // core_attn_out [seq][nv][128]
+DECL_RW_BUF(5, b_hist);
+DECL_RW_BUF(6, b_conv_w);
+DECL_RW_BUF(7, b_conv_state);
+
+layout(local_size_x = 512) in;
+shared float sh_rq[512];
+shared float sh_rk[512];
+shared float sh_kn[128];
+shared float sh_qn[128];
+shared float sh_d1[512];
+shared float sh_d2[512];
+shared float sh_v[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint v = tid & 127u;
+    uint bt = tid >> 7u;
+    uint kb = bt * 32u;
+    uint head = gl_WorkGroupID.x;
+    uint nk = p.u1, nv = p.u2, dk = p.u3, dv = p.u4;
+    uint group = nv / nk;
+    uint kh = head / group;
+    uint sbase = p.u8 + head * dk * dv + kb * dv + v;
+    uint seq = p.u0;
+    uint qkv_off = p.u5, beta_off = p.u6, expg_off = p.u7, out_off = p.u9;
+    uint qkv_stride = p.u10;
+    uint hstride = nv * dk * dv;
+    float scale = inversesqrt(float(dk));
+
+    uint cq = kh * dk + v;
+    uint ck = (nk + kh) * dk + v;
+    uint cv = 2u * nk * dk + head * dv + v;
+    float wq0, wq1, wq2, wq3, wk0, wk1, wk2, wk3, wv0, wv1, wv2, wv3;
+    float qh0, qh1, qh2, kh0, kh1, kh2, vh0, vh1, vh2;
+    if (tid < 128u) {
+        wq0 = uintBitsToFloat(b_conv_w.data[p.u12 + cq * 4u + 0u]);
+        wq1 = uintBitsToFloat(b_conv_w.data[p.u12 + cq * 4u + 1u]);
+        wq2 = uintBitsToFloat(b_conv_w.data[p.u12 + cq * 4u + 2u]);
+        wq3 = uintBitsToFloat(b_conv_w.data[p.u12 + cq * 4u + 3u]);
+        wk0 = uintBitsToFloat(b_conv_w.data[p.u12 + ck * 4u + 0u]);
+        wk1 = uintBitsToFloat(b_conv_w.data[p.u12 + ck * 4u + 1u]);
+        wk2 = uintBitsToFloat(b_conv_w.data[p.u12 + ck * 4u + 2u]);
+        wk3 = uintBitsToFloat(b_conv_w.data[p.u12 + ck * 4u + 3u]);
+        wv0 = uintBitsToFloat(b_conv_w.data[p.u12 + cv * 4u + 0u]);
+        wv1 = uintBitsToFloat(b_conv_w.data[p.u12 + cv * 4u + 1u]);
+        wv2 = uintBitsToFloat(b_conv_w.data[p.u12 + cv * 4u + 2u]);
+        wv3 = uintBitsToFloat(b_conv_w.data[p.u12 + cv * 4u + 3u]);
+        qh0 = uintBitsToFloat(b_conv_state.data[p.u13 + cq * 3u + 0u]);
+        qh1 = uintBitsToFloat(b_conv_state.data[p.u13 + cq * 3u + 1u]);
+        qh2 = uintBitsToFloat(b_conv_state.data[p.u13 + cq * 3u + 2u]);
+        kh0 = uintBitsToFloat(b_conv_state.data[p.u13 + ck * 3u + 0u]);
+        kh1 = uintBitsToFloat(b_conv_state.data[p.u13 + ck * 3u + 1u]);
+        kh2 = uintBitsToFloat(b_conv_state.data[p.u13 + ck * 3u + 2u]);
+        vh0 = uintBitsToFloat(b_conv_state.data[p.u13 + cv * 3u + 0u]);
+        vh1 = uintBitsToFloat(b_conv_state.data[p.u13 + cv * 3u + 1u]);
+        vh2 = uintBitsToFloat(b_conv_state.data[p.u13 + cv * 3u + 2u]);
+    }
+
+    float st0 = uintBitsToFloat(b3.data[sbase + 0u * dv]);
+    float st1 = uintBitsToFloat(b3.data[sbase + 1u * dv]);
+    float st2 = uintBitsToFloat(b3.data[sbase + 2u * dv]);
+    float st3 = uintBitsToFloat(b3.data[sbase + 3u * dv]);
+    float st4 = uintBitsToFloat(b3.data[sbase + 4u * dv]);
+    float st5 = uintBitsToFloat(b3.data[sbase + 5u * dv]);
+    float st6 = uintBitsToFloat(b3.data[sbase + 6u * dv]);
+    float st7 = uintBitsToFloat(b3.data[sbase + 7u * dv]);
+    float st8 = uintBitsToFloat(b3.data[sbase + 8u * dv]);
+    float st9 = uintBitsToFloat(b3.data[sbase + 9u * dv]);
+    float st10 = uintBitsToFloat(b3.data[sbase + 10u * dv]);
+    float st11 = uintBitsToFloat(b3.data[sbase + 11u * dv]);
+    float st12 = uintBitsToFloat(b3.data[sbase + 12u * dv]);
+    float st13 = uintBitsToFloat(b3.data[sbase + 13u * dv]);
+    float st14 = uintBitsToFloat(b3.data[sbase + 14u * dv]);
+    float st15 = uintBitsToFloat(b3.data[sbase + 15u * dv]);
+    float st16 = uintBitsToFloat(b3.data[sbase + 16u * dv]);
+    float st17 = uintBitsToFloat(b3.data[sbase + 17u * dv]);
+    float st18 = uintBitsToFloat(b3.data[sbase + 18u * dv]);
+    float st19 = uintBitsToFloat(b3.data[sbase + 19u * dv]);
+    float st20 = uintBitsToFloat(b3.data[sbase + 20u * dv]);
+    float st21 = uintBitsToFloat(b3.data[sbase + 21u * dv]);
+    float st22 = uintBitsToFloat(b3.data[sbase + 22u * dv]);
+    float st23 = uintBitsToFloat(b3.data[sbase + 23u * dv]);
+    float st24 = uintBitsToFloat(b3.data[sbase + 24u * dv]);
+    float st25 = uintBitsToFloat(b3.data[sbase + 25u * dv]);
+    float st26 = uintBitsToFloat(b3.data[sbase + 26u * dv]);
+    float st27 = uintBitsToFloat(b3.data[sbase + 27u * dv]);
+    float st28 = uintBitsToFloat(b3.data[sbase + 28u * dv]);
+    float st29 = uintBitsToFloat(b3.data[sbase + 29u * dv]);
+    float st30 = uintBitsToFloat(b3.data[sbase + 30u * dv]);
+    float st31 = uintBitsToFloat(b3.data[sbase + 31u * dv]);
+
+    for (uint t = 0; t < seq; ++t) {
+        uint row_base = qkv_off + t * qkv_stride;
+        if (tid < 128u) {
+            float q_raw = uintBitsToFloat(b0.data[row_base + cq]);
+            float k_raw = uintBitsToFloat(b0.data[row_base + ck]);
+            float v_raw = uintBitsToFloat(b0.data[row_base + cv]);
+            float q_conv = wq0 * qh0 + wq1 * qh1 + wq2 * qh2 + wq3 * q_raw;
+            float k_conv = wk0 * kh0 + wk1 * kh1 + wk2 * kh2 + wk3 * k_raw;
+            float v_conv = wv0 * vh0 + wv1 * vh1 + wv2 * vh2 + wv3 * v_raw;
+            qh0 = qh1; qh1 = qh2; qh2 = q_raw;
+            kh0 = kh1; kh1 = kh2; kh2 = k_raw;
+            vh0 = vh1; vh1 = vh2; vh2 = v_raw;
+            sh_qn[v] = silu_f(q_conv);
+            sh_kn[v] = silu_f(k_conv);
+            sh_v[v] = silu_f(v_conv);
+        }
+        barrier();
+        float qv = sh_qn[v];
+        float kv = sh_kn[v];
+        sh_rq[tid] = qv * qv;
+        sh_rk[tid] = kv * kv;
+        barrier();
+        for (uint off = 256u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                sh_rq[tid] += sh_rq[tid + off];
+                sh_rk[tid] += sh_rk[tid + off];
+            }
+            barrier();
+        }
+        float iq = inversesqrt(sh_rq[0] * 0.25f + 1e-6f);
+        float ik = inversesqrt(sh_rk[0] * 0.25f + 1e-6f);
+        if (tid < 128u) {
+            sh_kn[v] = kv * ik;
+            sh_qn[v] = qv * iq;
+        }
+        barrier();
+
+        float beta = uintBitsToFloat(b1.data[beta_off + t * nv + head]);
+        float eg = uintBitsToFloat(b2.data[expg_off + t * nv + head]);
+        float vv = sh_v[v];
+
+        float dot1_part = st0 * sh_kn[kb + 0u];
+        dot1_part += st1 * sh_kn[kb + 1u];
+        dot1_part += st2 * sh_kn[kb + 2u];
+        dot1_part += st3 * sh_kn[kb + 3u];
+        dot1_part += st4 * sh_kn[kb + 4u];
+        dot1_part += st5 * sh_kn[kb + 5u];
+        dot1_part += st6 * sh_kn[kb + 6u];
+        dot1_part += st7 * sh_kn[kb + 7u];
+        dot1_part += st8 * sh_kn[kb + 8u];
+        dot1_part += st9 * sh_kn[kb + 9u];
+        dot1_part += st10 * sh_kn[kb + 10u];
+        dot1_part += st11 * sh_kn[kb + 11u];
+        dot1_part += st12 * sh_kn[kb + 12u];
+        dot1_part += st13 * sh_kn[kb + 13u];
+        dot1_part += st14 * sh_kn[kb + 14u];
+        dot1_part += st15 * sh_kn[kb + 15u];
+        dot1_part += st16 * sh_kn[kb + 16u];
+        dot1_part += st17 * sh_kn[kb + 17u];
+        dot1_part += st18 * sh_kn[kb + 18u];
+        dot1_part += st19 * sh_kn[kb + 19u];
+        dot1_part += st20 * sh_kn[kb + 20u];
+        dot1_part += st21 * sh_kn[kb + 21u];
+        dot1_part += st22 * sh_kn[kb + 22u];
+        dot1_part += st23 * sh_kn[kb + 23u];
+        dot1_part += st24 * sh_kn[kb + 24u];
+        dot1_part += st25 * sh_kn[kb + 25u];
+        dot1_part += st26 * sh_kn[kb + 26u];
+        dot1_part += st27 * sh_kn[kb + 27u];
+        dot1_part += st28 * sh_kn[kb + 28u];
+        dot1_part += st29 * sh_kn[kb + 29u];
+        dot1_part += st30 * sh_kn[kb + 30u];
+        dot1_part += st31 * sh_kn[kb + 31u];
+        sh_d1[tid] = dot1_part;
+        barrier();
+        float dot1 = (sh_d1[v] + sh_d1[128u + v]) + (sh_d1[256u + v] + sh_d1[384u + v]);
+        float v_new = vv - dot1 * eg;
+
+        st0 = st0 * eg + beta * sh_kn[kb + 0u] * v_new;
+        st1 = st1 * eg + beta * sh_kn[kb + 1u] * v_new;
+        st2 = st2 * eg + beta * sh_kn[kb + 2u] * v_new;
+        st3 = st3 * eg + beta * sh_kn[kb + 3u] * v_new;
+        st4 = st4 * eg + beta * sh_kn[kb + 4u] * v_new;
+        st5 = st5 * eg + beta * sh_kn[kb + 5u] * v_new;
+        st6 = st6 * eg + beta * sh_kn[kb + 6u] * v_new;
+        st7 = st7 * eg + beta * sh_kn[kb + 7u] * v_new;
+        st8 = st8 * eg + beta * sh_kn[kb + 8u] * v_new;
+        st9 = st9 * eg + beta * sh_kn[kb + 9u] * v_new;
+        st10 = st10 * eg + beta * sh_kn[kb + 10u] * v_new;
+        st11 = st11 * eg + beta * sh_kn[kb + 11u] * v_new;
+        st12 = st12 * eg + beta * sh_kn[kb + 12u] * v_new;
+        st13 = st13 * eg + beta * sh_kn[kb + 13u] * v_new;
+        st14 = st14 * eg + beta * sh_kn[kb + 14u] * v_new;
+        st15 = st15 * eg + beta * sh_kn[kb + 15u] * v_new;
+        st16 = st16 * eg + beta * sh_kn[kb + 16u] * v_new;
+        st17 = st17 * eg + beta * sh_kn[kb + 17u] * v_new;
+        st18 = st18 * eg + beta * sh_kn[kb + 18u] * v_new;
+        st19 = st19 * eg + beta * sh_kn[kb + 19u] * v_new;
+        st20 = st20 * eg + beta * sh_kn[kb + 20u] * v_new;
+        st21 = st21 * eg + beta * sh_kn[kb + 21u] * v_new;
+        st22 = st22 * eg + beta * sh_kn[kb + 22u] * v_new;
+        st23 = st23 * eg + beta * sh_kn[kb + 23u] * v_new;
+        st24 = st24 * eg + beta * sh_kn[kb + 24u] * v_new;
+        st25 = st25 * eg + beta * sh_kn[kb + 25u] * v_new;
+        st26 = st26 * eg + beta * sh_kn[kb + 26u] * v_new;
+        st27 = st27 * eg + beta * sh_kn[kb + 27u] * v_new;
+        st28 = st28 * eg + beta * sh_kn[kb + 28u] * v_new;
+        st29 = st29 * eg + beta * sh_kn[kb + 29u] * v_new;
+        st30 = st30 * eg + beta * sh_kn[kb + 30u] * v_new;
+        st31 = st31 * eg + beta * sh_kn[kb + 31u] * v_new;
+        float out_part = st0 * sh_qn[kb + 0u];
+        out_part += st1 * sh_qn[kb + 1u];
+        out_part += st2 * sh_qn[kb + 2u];
+        out_part += st3 * sh_qn[kb + 3u];
+        out_part += st4 * sh_qn[kb + 4u];
+        out_part += st5 * sh_qn[kb + 5u];
+        out_part += st6 * sh_qn[kb + 6u];
+        out_part += st7 * sh_qn[kb + 7u];
+        out_part += st8 * sh_qn[kb + 8u];
+        out_part += st9 * sh_qn[kb + 9u];
+        out_part += st10 * sh_qn[kb + 10u];
+        out_part += st11 * sh_qn[kb + 11u];
+        out_part += st12 * sh_qn[kb + 12u];
+        out_part += st13 * sh_qn[kb + 13u];
+        out_part += st14 * sh_qn[kb + 14u];
+        out_part += st15 * sh_qn[kb + 15u];
+        out_part += st16 * sh_qn[kb + 16u];
+        out_part += st17 * sh_qn[kb + 17u];
+        out_part += st18 * sh_qn[kb + 18u];
+        out_part += st19 * sh_qn[kb + 19u];
+        out_part += st20 * sh_qn[kb + 20u];
+        out_part += st21 * sh_qn[kb + 21u];
+        out_part += st22 * sh_qn[kb + 22u];
+        out_part += st23 * sh_qn[kb + 23u];
+        out_part += st24 * sh_qn[kb + 24u];
+        out_part += st25 * sh_qn[kb + 25u];
+        out_part += st26 * sh_qn[kb + 26u];
+        out_part += st27 * sh_qn[kb + 27u];
+        out_part += st28 * sh_qn[kb + 28u];
+        out_part += st29 * sh_qn[kb + 29u];
+        out_part += st30 * sh_qn[kb + 30u];
+        out_part += st31 * sh_qn[kb + 31u];
+        sh_d2[tid] = out_part;
+        barrier();
+        float out_v = (sh_d2[v] + sh_d2[128u + v]) + (sh_d2[256u + v] + sh_d2[384u + v]);
+        if (tid < 128u) {
+            b4.data[out_off + t * (nv * dv) + head * dv + v] = floatBitsToUint(out_v * scale);
+        }
+        if (p.u11 != 0u) {
+            uint hb = t * hstride + head * dk * dv + kb * dv + v;
+            b_hist.data[hb + 0u * dv] = floatBitsToUint(st0);
+            b_hist.data[hb + 1u * dv] = floatBitsToUint(st1);
+            b_hist.data[hb + 2u * dv] = floatBitsToUint(st2);
+            b_hist.data[hb + 3u * dv] = floatBitsToUint(st3);
+            b_hist.data[hb + 4u * dv] = floatBitsToUint(st4);
+            b_hist.data[hb + 5u * dv] = floatBitsToUint(st5);
+            b_hist.data[hb + 6u * dv] = floatBitsToUint(st6);
+            b_hist.data[hb + 7u * dv] = floatBitsToUint(st7);
+            b_hist.data[hb + 8u * dv] = floatBitsToUint(st8);
+            b_hist.data[hb + 9u * dv] = floatBitsToUint(st9);
+            b_hist.data[hb + 10u * dv] = floatBitsToUint(st10);
+            b_hist.data[hb + 11u * dv] = floatBitsToUint(st11);
+            b_hist.data[hb + 12u * dv] = floatBitsToUint(st12);
+            b_hist.data[hb + 13u * dv] = floatBitsToUint(st13);
+            b_hist.data[hb + 14u * dv] = floatBitsToUint(st14);
+            b_hist.data[hb + 15u * dv] = floatBitsToUint(st15);
+            b_hist.data[hb + 16u * dv] = floatBitsToUint(st16);
+            b_hist.data[hb + 17u * dv] = floatBitsToUint(st17);
+            b_hist.data[hb + 18u * dv] = floatBitsToUint(st18);
+            b_hist.data[hb + 19u * dv] = floatBitsToUint(st19);
+            b_hist.data[hb + 20u * dv] = floatBitsToUint(st20);
+            b_hist.data[hb + 21u * dv] = floatBitsToUint(st21);
+            b_hist.data[hb + 22u * dv] = floatBitsToUint(st22);
+            b_hist.data[hb + 23u * dv] = floatBitsToUint(st23);
+            b_hist.data[hb + 24u * dv] = floatBitsToUint(st24);
+            b_hist.data[hb + 25u * dv] = floatBitsToUint(st25);
+            b_hist.data[hb + 26u * dv] = floatBitsToUint(st26);
+            b_hist.data[hb + 27u * dv] = floatBitsToUint(st27);
+            b_hist.data[hb + 28u * dv] = floatBitsToUint(st28);
+            b_hist.data[hb + 29u * dv] = floatBitsToUint(st29);
+            b_hist.data[hb + 30u * dv] = floatBitsToUint(st30);
+            b_hist.data[hb + 31u * dv] = floatBitsToUint(st31);
+        }
+    }
+
+    b3.data[sbase + 0u * dv] = floatBitsToUint(st0);
+    b3.data[sbase + 1u * dv] = floatBitsToUint(st1);
+    b3.data[sbase + 2u * dv] = floatBitsToUint(st2);
+    b3.data[sbase + 3u * dv] = floatBitsToUint(st3);
+    b3.data[sbase + 4u * dv] = floatBitsToUint(st4);
+    b3.data[sbase + 5u * dv] = floatBitsToUint(st5);
+    b3.data[sbase + 6u * dv] = floatBitsToUint(st6);
+    b3.data[sbase + 7u * dv] = floatBitsToUint(st7);
+    b3.data[sbase + 8u * dv] = floatBitsToUint(st8);
+    b3.data[sbase + 9u * dv] = floatBitsToUint(st9);
+    b3.data[sbase + 10u * dv] = floatBitsToUint(st10);
+    b3.data[sbase + 11u * dv] = floatBitsToUint(st11);
+    b3.data[sbase + 12u * dv] = floatBitsToUint(st12);
+    b3.data[sbase + 13u * dv] = floatBitsToUint(st13);
+    b3.data[sbase + 14u * dv] = floatBitsToUint(st14);
+    b3.data[sbase + 15u * dv] = floatBitsToUint(st15);
+    b3.data[sbase + 16u * dv] = floatBitsToUint(st16);
+    b3.data[sbase + 17u * dv] = floatBitsToUint(st17);
+    b3.data[sbase + 18u * dv] = floatBitsToUint(st18);
+    b3.data[sbase + 19u * dv] = floatBitsToUint(st19);
+    b3.data[sbase + 20u * dv] = floatBitsToUint(st20);
+    b3.data[sbase + 21u * dv] = floatBitsToUint(st21);
+    b3.data[sbase + 22u * dv] = floatBitsToUint(st22);
+    b3.data[sbase + 23u * dv] = floatBitsToUint(st23);
+    b3.data[sbase + 24u * dv] = floatBitsToUint(st24);
+    b3.data[sbase + 25u * dv] = floatBitsToUint(st25);
+    b3.data[sbase + 26u * dv] = floatBitsToUint(st26);
+    b3.data[sbase + 27u * dv] = floatBitsToUint(st27);
+    b3.data[sbase + 28u * dv] = floatBitsToUint(st28);
+    b3.data[sbase + 29u * dv] = floatBitsToUint(st29);
+    b3.data[sbase + 30u * dv] = floatBitsToUint(st30);
+    b3.data[sbase + 31u * dv] = floatBitsToUint(st31);
+    if (tid < 128u) {
+        if (head % group == 0u) {
+            b_conv_state.data[p.u13 + cq * 3u + 0u] = floatBitsToUint(qh0);
+            b_conv_state.data[p.u13 + cq * 3u + 1u] = floatBitsToUint(qh1);
+            b_conv_state.data[p.u13 + cq * 3u + 2u] = floatBitsToUint(qh2);
+            b_conv_state.data[p.u13 + ck * 3u + 0u] = floatBitsToUint(kh0);
+            b_conv_state.data[p.u13 + ck * 3u + 1u] = floatBitsToUint(kh1);
+            b_conv_state.data[p.u13 + ck * 3u + 2u] = floatBitsToUint(kh2);
+        }
+        b_conv_state.data[p.u13 + cv * 3u + 0u] = floatBitsToUint(vh0);
+        b_conv_state.data[p.u13 + cv * 3u + 1u] = floatBitsToUint(vh1);
+        b_conv_state.data[p.u13 + cv * 3u + 2u] = floatBitsToUint(vh2);
+    }
+}

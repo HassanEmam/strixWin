@@ -28,7 +28,33 @@ while True:
 st, body, _ = req("GET", "/v1/models")
 j = json.loads(body)
 assert st == 200 and j["object"] == "list" and j["data"][0]["id"], body
-print("MODELS OK:", j["data"][0]["id"])
+model_info = j["data"][0]
+assert model_info["context_length"] > 0, model_info
+assert model_info["max_model_context_length"] >= model_info["context_length"], model_info
+assert model_info["supports_vision"] is False, model_info
+assert model_info["model_vision_capable"] is True, model_info
+assert model_info["supported_modalities"] == ["text"], model_info
+assert model_info["flash_attention"] is True, model_info
+assert model_info["attention_backend"] == "vulkan-online-softmax", model_info
+assert model_info["architecture"], model_info
+print("MODELS OK:", model_info["id"], "context=", model_info["context_length"],
+      "model_context=", model_info["max_model_context_length"], "served_modalities=", model_info["supported_modalities"])
+
+vision_payload = {
+    "model": "cyber-frost",
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe this image"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+    ]}],
+    "max_tokens": 1,
+}
+try:
+    req("POST", "/v1/chat/completions", vision_payload)
+    raise AssertionError("vision request unexpectedly succeeded")
+except urllib.error.HTTPError as e:
+    error_body = e.read().decode("utf-8")
+    assert e.code == 400 and "Vision input is not implemented" in error_body, error_body
+    print("VISION unsupported-input rejection OK")
 
 # 1. Chat non-stream, plain string content, greedy
 chat_payload = {
@@ -124,4 +150,39 @@ for t in ths: t.start()
 for t in ths: t.join()
 assert not errs, errs
 print("CONCURRENT 2-client requests OK")
+
+st, metrics_body, metrics_headers = req("GET", "/metrics")
+assert st == 200 and metrics_headers.get("Content-Type", "").startswith("text/plain"), metrics_headers
+required_metrics = [
+    "strixwin_requests_total", "strixwin_requests_in_flight",
+    "strixwin_prompt_tokens_total", "strixwin_completion_tokens_total",
+    "strixwin_prefill_seconds_total", "strixwin_decode_seconds_total",
+    "strixwin_prefill_tokens_per_second", "strixwin_decode_tokens_per_second",
+    "strixwin_last_request_prefill_tokens_per_second", "strixwin_last_request_decode_tokens_per_second",
+    "strixwin_time_to_first_token_seconds_total", "strixwin_average_time_to_first_token_seconds",
+    "strixwin_last_time_to_first_token_seconds", "strixwin_flash_attention_enabled",
+    "strixwin_context_length", "strixwin_model_context_length", "strixwin_uptime_seconds",
+]
+for name in required_metrics:
+    assert any(line.startswith(name + " ") for line in metrics_body.splitlines()), name
+
+def metric_value(name):
+    for line in metrics_body.splitlines():
+        if line.startswith(name + " "):
+            return float(line.rsplit(" ", 1)[1])
+    raise AssertionError(name)
+
+assert metric_value("strixwin_requests_total") >= 9, metrics_body
+assert metric_value("strixwin_requests_in_flight") == 0, metrics_body
+assert metric_value("strixwin_prompt_tokens_total") > 0, metrics_body
+assert metric_value("strixwin_completion_tokens_total") > 0, metrics_body
+assert metric_value("strixwin_prefill_tokens_per_second") > 0, metrics_body
+assert metric_value("strixwin_decode_tokens_per_second") > 0, metrics_body
+assert metric_value("strixwin_time_to_first_token_seconds_total") > 0, metrics_body
+assert metric_value("strixwin_last_time_to_first_token_seconds") > 0, metrics_body
+assert metric_value("strixwin_flash_attention_enabled") == 1, metrics_body
+assert metric_value("strixwin_model_context_length") == model_info["max_model_context_length"], metrics_body
+print("METRICS OK:", "requests=", metric_value("strixwin_requests_total"),
+      "prefill_tok_s=", round(metric_value("strixwin_prefill_tokens_per_second"), 2),
+      "decode_tok_s=", round(metric_value("strixwin_decode_tokens_per_second"), 2))
 print("ALL HTTP TESTS PASSED")

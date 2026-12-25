@@ -43,8 +43,8 @@ void main() {
         sh_o[r * 264u + c] = 0.0f;
     }
     if (tid < 16u) { sh_m[tid] = -1e30f; sh_l[tid] = 0.0f; }
-    for (uint i = tid; i < 1024u; i += 128u) {
-        uint r = i >> 6u, dv = (i & 63u) * 4u;
+    for (uint i = tid; i < 512u; i += 128u) {
+        uint r = i >> 5u, dv = (i & 31u) * 8u;
         uint m_load = min(m_base + r, M - 1u);
         uint qv4 = (p.u5 >> 2u) + (m_load * nq + h) * (hd >> 2u) + (dv >> 2u);
         vec4 q0 = b0.data[qv4], q1 = b0.data[qv4 + 1u];
@@ -61,8 +61,8 @@ void main() {
 
     for (uint tile = 0u; tile < ntiles; ++tile) {
         uint t_base = tile * 32u;
-        for (uint i = tid; i < 2048u; i += 128u) {
-            uint j = i >> 6u, dv = (i & 63u) * 4u;
+        for (uint i = tid; i < 1024u; i += 128u) {
+            uint j = i >> 5u, dv = (i & 31u) * 8u;
             uint t_load = min(t_base + j, total_max);
             uint kv4 = (p.u7 >> 2u) + (t_load * nk + kvh) * (hd >> 2u) + (dv >> 2u);
             uint vv4 = (p.u8 >> 2u) + (t_load * nk + kvh) * (hd >> 2u) + (dv >> 2u);

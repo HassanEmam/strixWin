@@ -1,0 +1,127 @@
+#version 460
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+DECL_RW_BUF(0, b0);
+layout(set = 0, binding = 1) buffer B1U4_t { uvec4 data[]; } b1u;
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+
+layout(local_size_x = 256) in;
+shared float sh_q[512];
+shared uint sh_tflags[256];
+shared uint sh_hist[256];
+shared uint sh_meta[3];
+shared uint sh_need[1];
+
+uint sort_u(float s) {
+    uint u = floatBitsToUint(s);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+float score_at(uint m, uint j) {
+    return uintBitsToFloat(b3.data[p.u6 + m * p.u7 + j]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint m = gl_WorkGroupID.x;
+    uint abs_pos = p.u1 + m;
+    uint nb_q = (abs_pos + 1u) / 4u;
+    uint mask_words = p.u3;
+    uint row_word_off = p.u5 + m * p.u4;
+
+    if (nb_q <= p.u2) {
+        for (uint w = tid; w < mask_words; w += 256u)
+            b2.data[row_word_off + w] = 0xffffffffu;
+        return;
+    }
+
+    for (uint w = tid; w < mask_words; w += 256u)
+        b2.data[row_word_off + w] = 0u;
+
+    uint avail = min(nb_q, p.u8);
+    uint sel_k = min(min(p.u2, nb_q), avail);
+    if (avail == 0u || sel_k == 0u) return;
+
+    for (uint i = tid; i < 512u; i += 256u)
+        sh_q[i] = uintBitsToFloat(b0.data[m * 512u + i]);
+    barrier();
+
+    float scale = 1.0f / sqrt(128.0f);
+    for (uint j = wave; j < avail; j += 8u) {
+        uvec4 kv = b1u.data[j * 32u + lane];
+        float kx = uintBitsToFloat(kv.x), ky = uintBitsToFloat(kv.y), kz = uintBitsToFloat(kv.z), kw = uintBitsToFloat(kv.w);
+        uint qb = lane * 4u;
+        float d0 = kx * sh_q[qb] + ky * sh_q[qb + 1u] + kz * sh_q[qb + 2u] + kw * sh_q[qb + 3u];
+        float d1 = kx * sh_q[128u + qb] + ky * sh_q[128u + qb + 1u] + kz * sh_q[128u + qb + 2u] + kw * sh_q[128u + qb + 3u];
+        float d2 = kx * sh_q[256u + qb] + ky * sh_q[256u + qb + 1u] + kz * sh_q[256u + qb + 2u] + kw * sh_q[256u + qb + 3u];
+        float d3 = kx * sh_q[384u + qb] + ky * sh_q[384u + qb + 1u] + kz * sh_q[384u + qb + 2u] + kw * sh_q[384u + qb + 3u];
+        d0 += subgroupShuffleXor(d0, 1u); d0 += subgroupShuffleXor(d0, 2u); d0 += subgroupShuffleXor(d0, 4u); d0 += subgroupShuffleXor(d0, 8u); d0 += subgroupShuffleXor(d0, 16u);
+        d1 += subgroupShuffleXor(d1, 1u); d1 += subgroupShuffleXor(d1, 2u); d1 += subgroupShuffleXor(d1, 4u); d1 += subgroupShuffleXor(d1, 8u); d1 += subgroupShuffleXor(d1, 16u);
+        d2 += subgroupShuffleXor(d2, 1u); d2 += subgroupShuffleXor(d2, 2u); d2 += subgroupShuffleXor(d2, 4u); d2 += subgroupShuffleXor(d2, 8u); d2 += subgroupShuffleXor(d2, 16u);
+        d3 += subgroupShuffleXor(d3, 1u); d3 += subgroupShuffleXor(d3, 2u); d3 += subgroupShuffleXor(d3, 4u); d3 += subgroupShuffleXor(d3, 8u); d3 += subgroupShuffleXor(d3, 16u);
+        if (lane == 0u) {
+            float sc = max(d0, 0.0f);
+            sc += max(d1, 0.0f);
+            sc += max(d2, 0.0f);
+            sc += max(d3, 0.0f);
+            b3.data[p.u6 + m * p.u7 + j] = floatBitsToUint(sc * scale);
+        }
+    }
+    barrier();
+
+    if (tid == 0u) { sh_meta[0] = 0u; sh_meta[1] = 0u; }
+    for (uint level = 0u; level < 4u; ++level) {
+        sh_hist[tid] = 0u;
+        barrier();
+        uint shift = 24u - level * 8u;
+        uint prefix = sh_meta[0];
+        uint prefix_mask = (level == 0u) ? 0u : (0xffffffffu << (shift + 8u));
+        for (uint j = tid; j < avail; j += 256u) {
+            uint key = sort_u(score_at(m, j));
+            if ((key & prefix_mask) == prefix) atomicAdd(sh_hist[(key >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (tid == 0u) {
+            uint byte = 0u, cumulative = sh_meta[1];
+            for (int b = 255; b >= 0; --b) {
+                cumulative += sh_hist[b];
+                if (cumulative >= sel_k) { byte = uint(b); break; }
+            }
+            sh_meta[0] = prefix | (byte << shift);
+            sh_meta[1] = cumulative - sh_hist[byte];
+        }
+        barrier();
+    }
+    uint T = sh_meta[0];
+    uint cnt_gt = sh_meta[1];
+    uint need = (cnt_gt < sel_k) ? (sel_k - cnt_gt) : 0u;
+
+    for (uint j = tid; j < avail; j += 256u) {
+        if (sort_u(score_at(m, j)) > T)
+            atomicOr(b2.data[row_word_off + (j >> 5u)], 1u << (j & 31u));
+    }
+
+    for (uint jb = 0u; jb < avail && need > 0u; jb += 256u) {
+        uint j = jb + tid;
+        sh_tflags[tid] = (j < avail && sort_u(score_at(m, j)) == T) ? 1u : 0u;
+        barrier();
+        if (tid == 0u) {
+            uint used = 0u;
+            for (uint k = 0u; k < 256u; ++k) {
+                if (sh_tflags[k] != 0u && used < need) {
+                    uint jj = jb + k;
+                    atomicOr(b2.data[row_word_off + (jj >> 5u)], 1u << (jj & 31u));
+                    ++used;
+                }
+            }
+            sh_need[0] = (used < need) ? (need - used) : 0u;
+        }
+        barrier();
+        need = sh_need[0];
+    }
+}

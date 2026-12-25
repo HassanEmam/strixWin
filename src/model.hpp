@@ -38,6 +38,9 @@ struct ModelConfig {
     float partial_rotary_factor = 0.25f;
     int vocab_size = 248320;
     int max_position_embeddings = 1048576;
+    std::string architecture;
+    bool model_vision_capable = false;
+    bool model_audio_capable = false;
     int eos_token_id = 248044;
     int ple_eos_token_id = 248044;
     int ple_layer_id_1based = 2;  // ple inserted before layer (ple_layer_id_1based - 1) = 1
@@ -211,6 +214,11 @@ private:
                       GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M);
     void hc_mix(const HCRef& hc, uint32_t M);
     void hc_apply(const HCRef& hc, const GpuBuffer* sub_out, uint32_t sub_off, uint32_t M);
+    void flush_hc_pending();
+    bool hc_pending_ = false;
+    const GpuBuffer* hc_pending_sub_out_ = nullptr;
+    uint32_t hc_pending_sub_off_ = 0;
+    uint32_t hc_pending_M_ = 0;
     void forward_block(uint32_t block_idx, uint32_t M);
     void forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M);
     void forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M);
@@ -221,7 +229,8 @@ private:
     void restore_prefix_state(uint32_t i_accepted_rows);
     uint32_t round_pos_ = 0;
     std::vector<uint32_t> round_pooled_done_;
-    void record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draft, uint32_t argmax_slot);
+    void record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draft, uint32_t argmax_slot,
+                         const GpuBuffer* th_buf = nullptr);
     bool save_hist_states_ = false;
     std::shared_ptr<GpuBuffer> gdn_hist_conv_slab_, gdn_hist_recur_slab_, ple_hist_slab_;
     // Runs MTP input combine + MTP block (+ optional mixer/lm_head/argmax on last row).
@@ -318,7 +327,8 @@ private:
     // Attention workspaces
     std::shared_ptr<GpuBuffer> qg_buf_, k_in_buf_, v_in_buf_, q_out_buf_, attn_gate_buf_;
     std::shared_ptr<GpuBuffer> attn_o_buf_, idx_qk_buf_, idx_q_buf_, block_mask_buf_, score_scratch_buf_;
-    std::shared_ptr<GpuBuffer> qsa_part_buf_;
+    std::shared_ptr<GpuBuffer> qsa_part_buf_, qsa_pf_count_buf_, qsa_pf_indices_buf_, qsa_pf_valid_buf_;
+    uint32_t qsa_pf_index_stride_ = 0;
 
     // MoE workspaces
     std::shared_ptr<GpuBuffer> moe_sorted_buf_, moe_gdesc_buf_;

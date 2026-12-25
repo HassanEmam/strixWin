@@ -466,26 +466,118 @@ std::string Tokenizer::flush_pending_bytes(std::string& pending_bytes) const {
     return out;
 }
 
+namespace {
+
+std::string render_tools_json(const Json& tools) {
+    std::string s = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const Json& tool : tools.arr) {
+        if (!tool.is_object()) throw std::runtime_error("Each tool must be a function schema object");
+        if (tool.has("type") && tool.at("type").as_string() == "function" && tool.has("function")) {
+            s += tool.dump();
+        } else if (tool.has("function")) {
+            Json wrapped = Json::make_object();
+            wrapped.obj["type"] = Json::make_string("function");
+            wrapped.obj["function"] = tool.at("function");
+            s += wrapped.dump();
+        } else {
+            Json wrapped = Json::make_object();
+            wrapped.obj["type"] = Json::make_string("function");
+            wrapped.obj["function"] = tool;
+            s += wrapped.dump();
+        }
+        s += "\n";
+    }
+    s += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+    s += "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    return s;
+}
+
+std::string render_tool_calls(const ChatMessage& message) {
+    std::string s;
+    for (const ChatToolCall& call : message.tool_calls) {
+        s += "<tool_call>\n<function=" + call.name + ">\n";
+        if (!call.arguments.is_null() && !call.arguments.is_object())
+            throw std::runtime_error("Tool call arguments must be a JSON object");
+        for (const auto& arg : call.arguments.obj) {
+            s += "<parameter=" + arg.first + ">\n";
+            s += arg.second.is_string() ? arg.second.as_string() : arg.second.dump();
+            s += "\n</parameter>\n";
+        }
+        s += "</function>\n</tool_call>";
+    }
+    return s;
+}
+
+std::vector<const ChatMessage*> ordered_chat_messages(const std::vector<ChatMessage>& messages) {
+    std::vector<const ChatMessage*> out;
+    std::vector<std::string> call_ids;
+    std::vector<std::pair<int, const ChatMessage*>> pending;
+    bool unresolved = false;
+    auto flush = [&]() {
+        if (!unresolved) {
+            std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        }
+        for (const auto& item : pending) out.push_back(item.second);
+        pending.clear();
+        unresolved = false;
+    };
+    for (const ChatMessage& message : messages) {
+        if (message.role != "tool") {
+            flush();
+            if (message.role == "assistant") {
+                call_ids.clear();
+                for (const auto& call : message.tool_calls) if (!call.id.empty()) call_ids.push_back(call.id);
+            }
+            out.push_back(&message);
+            continue;
+        }
+        int position = -1;
+        for (size_t i = 0; i < call_ids.size(); ++i) {
+            if (!message.tool_call_id.empty() && call_ids[i] == message.tool_call_id) { position = int(i); break; }
+        }
+        if (position < 0) unresolved = true;
+        pending.emplace_back(position, &message);
+    }
+    flush();
+    return out;
+}
+
+} // namespace
+
 std::string Tokenizer::render_chat_template(const std::vector<ChatMessage>& messages,
                                             bool add_generation_prompt,
                                             bool enable_thinking_set,
                                             bool enable_thinking,
                                             const std::string& reasoning_effort,
-                                            bool preserve_thinking) const {
+                                            bool preserve_thinking,
+                                            const Json* tools) const {
+    if (!reasoning_effort.empty() && reasoning_effort != "xhigh" && reasoning_effort != "high" &&
+        reasoning_effort != "low" && reasoning_effort != "off")
+        throw std::runtime_error("Unsupported reasoning effort: " + reasoning_effort);
+    if (enable_thinking_set && enable_thinking && reasoning_effort == "off")
+        throw std::runtime_error("enable_thinking=true conflicts with reasoning_effort=off");
+    if (enable_thinking_set && !enable_thinking && !reasoning_effort.empty() && reasoning_effort != "off")
+        throw std::runtime_error("enable_thinking=false requires reasoning_effort=off");
+    if (tools && !tools->is_array()) throw std::runtime_error("tools must be an array");
+
     std::string effort;
     if (!enable_thinking_set) effort = reasoning_effort.empty() ? "high" : reasoning_effort;
-    else if (enable_thinking) effort = (reasoning_effort == "off" || reasoning_effort.empty()) ? "high" : reasoning_effort;
+    else if (enable_thinking) effort = reasoning_effort.empty() ? "high" : reasoning_effort;
     else effort = "off";
 
-    std::string s = "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n";
+    std::string s = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (tools && !tools->arr.empty()) s += "\n\n" + render_tools_json(*tools);
+    s += "<|im_end|>\n";
+    std::vector<const ChatMessage*> ordered = ordered_chat_messages(messages);
     int last_user = -1;
     if (!preserve_thinking) {
-        for (size_t i = 0; i < messages.size(); ++i)
-            if (messages[i].role == "user") last_user = int(i);
+        for (size_t i = 0; i < ordered.size(); ++i)
+            if (ordered[i]->role == "user") last_user = int(i);
     }
 
-    for (size_t idx = 0; idx < messages.size(); ++idx) {
-        const ChatMessage& m = messages[idx];
+    for (size_t idx = 0; idx < ordered.size(); ++idx) {
+        const ChatMessage& m = *ordered[idx];
         std::string role = m.role == "developer" ? "system" : m.role;
         if (role == "system" || role == "user") {
             s += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
@@ -501,7 +593,7 @@ std::string Tokenizer::render_chat_template(const std::vector<ChatMessage>& mess
             } else {
                 s += reasoning + "</think>";
             }
-            s += content + "<|im_end|>\n";
+            s += content + render_tool_calls(m) + "<|im_end|>\n";
         } else if (role == "tool") {
             s += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
         } else {
@@ -521,9 +613,10 @@ std::vector<int64_t> Tokenizer::encode_chat(const std::vector<ChatMessage>& mess
                                             bool enable_thinking_set,
                                             bool enable_thinking,
                                             const std::string& reasoning_effort,
-                                            bool preserve_thinking) const {
+                                            bool preserve_thinking,
+                                            const Json* tools) const {
     std::string s = render_chat_template(messages, add_generation_prompt, enable_thinking_set,
-                                         enable_thinking, reasoning_effort, preserve_thinking);
+                                         enable_thinking, reasoning_effort, preserve_thinking, tools);
     // Structural template tokens are special token IDs; message text is tokenized with allow_special=false
     // so user text cannot inject control tokens.
     std::vector<int64_t> out;

@@ -66,8 +66,11 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_HC_MIX=1`: disable per-row int8 HC mix (`gr_fn_q8` + `gr_up_q8_gate`, default on for `M <= 4` on the 82 EXL3 combine
     sites) and skip building its ~340 MB int8 weights at load (A/B knob).
   - `STRIXWIN_OLD_GDN=1`: use legacy `gdn_recur` instead of register-resident `gdn_recur_reg` (A/B knob; default `gdn_recur_reg`).
+  - `STRIXWIN_OLD_GDN_CONV=1`: use separate `gdn_conv` + `gdn_recur_reg` instead of the default fused non-history decode path at `M <= 4`.
+  - `STRIXWIN_OLD_HC_APPLY_NORM=1`: disable deferred `gr_apply` + next `gr_norm` fusion at `M <= 4`.
   - `STRIXWIN_OLD_GDN_CHUNK=1`: use `gdn_recur_reg` for large prefill chunks instead of the default 16-token WY `gdn_chunk` path.
   - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).
+  - `STRIXWIN_OLD_WMMA_SK=1`: restore fixed split-K 4 for narrow prefill GEMMs instead of the default M-adaptive schedule.
   - `STRIXWIN_OLD_MOE_WMMA=1`: disable the six-kernel grouped MoE WMMA prefill pipeline.
   - `STRIXWIN_OLD_PF_ATTN=1`: use legacy `attn_qsa` for prefill instead of `attn_qsa_pf`.
   - `STRIXWIN_OLD_BATCH=1`: restore barriers after every dispatch instead of coalescing independent GDN/attention projection boundaries.
@@ -140,6 +143,10 @@ Verified results on the GPU free of external model servers:
 | Q/indexer pair fusion, plain / `D=2` / `D=3` (`test_mtp 16`) | 40.70 / 51.26 / 48.61 tok/s | 39.71 / 51.33 / 48.61 tok/s (neutral within noise) | **6/6 exact** |
 | Prefill `L=512` / `L=1024` (`test_grouped`, SSD PLE default) | 195.2 / 187.9 tok/s | **397.7 / 371.6 tok/s** (grouped; `max_abs_diff = 0` on all 4 checks) | Also 419.4 / 392.8 tok/s measured with VRAM PLE earlier in pass |
 | Prefill `L=2976–2977` (`bench_prefill`, `chunk_size=4096`) | 406.9 tok/s legacy reference | **802.2 / 1189.0 / 1190.1 tok/s** on seeds 707/808/909 | Expected top-1 tokens 22/23/24; GPU mean on the two longer runs is **1189.5 tok/s** |
+| Long prefill `L=35,706`, four-pass QSA histogram | 39.807 s | **34.810 s / 1025.8 tok/s** (**12.6% faster**) | Same top-1 token 22; beyond the old 32K selector limit |
+| Long MTP prefill `L=35,706`, four-pass QSA histogram | 48.815 s | **41.403 s / 862.4 tok/s** (**15.2% faster**) | Same top-1 token 22 |
+| Compact-index `qsa_pf_expand2`, `M=2987` | 0.102 ms | **0.072 ms** (**29.4% faster**) | Exact sorted indices/validity bits; full long-prefill wall time neutral within noise |
+| Narrow HC-down WMMA, `M=2987` / `M=4096` | 1.029 / 1.336 ms (fixed split-K 4) | **0.986 ms split-K 2 / 1.251 ms regular** | Interleaved rotating-weight benchmark; adaptive schedule |
 | Peak GPU dedicated memory during load (`PLE` SSD vs VRAM) | 67.67 GB | **25.51 GB** | Measured via GPU Adapter Dedicated Usage counters |
 | Pack load time (`Model::load` from cache) | 68.74 s | **33.74 s** (HTTP `/health` ready in **24.3 s**) | SSD PLE skips reading/uploading 45 GB PLE |
 | PLE SSD gather vs VRAM GPU `ple_gather` | — | **bit-exact** (`ple_emb` 32,768 values and 248,320 logits: `0` bit diffs) | `test_ple_stream` A/B in separate processes |

@@ -595,7 +595,8 @@ VkPipeline VkContext::get_pipeline(const std::string& name) {
     if (subgroup32_control &&
         (name.rfind("wgemm_wmma", 0) == 0 || name.rfind("moe_group_wmma", 0) == 0 ||
          name.rfind("moe_wmma2", 0) == 0 || name.rfind("moe_wmma5", 0) == 0 ||
-         name.rfind("attn_qsa_pf", 0) == 0 || name.rfind("gdn_chunk", 0) == 0)) {
+         name.rfind("attn_qsa_pf", 0) == 0 || name.rfind("attn_qsa_gqa", 0) == 0 ||
+         name.rfind("qsa_pf_expand", 0) == 0 || name.rfind("gdn_chunk", 0) == 0)) {
         req_ss.requiredSubgroupSize = 32u;
         cpci.stage.pNext = &req_ss;
         cpci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;

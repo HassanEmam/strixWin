@@ -51,18 +51,38 @@ Layout & pack cache:
   Host CPU-visible RAM is ~31.8 GB (rest is GPU carveout); with SSD PLE streaming cached loads take **~25–34 s** and peak GPU
   dedicated memory is **~25.5 GB** (vs ~67.7 GB and ~69 s with VRAM PLE).
 - Current prefill defaults: `chunk_size=4096`; `wgemm_wmma` for eligible non-expert GEMMs at `M>=16` with N-group swizzle 8
-  (`STRIXWIN_OLD_WMMA=1` opt out), using four-way split-K for `N<=256, K>=2048`. Grouped MoE uses the six-kernel
-  `moe_wmma5` pipeline for uniform 3/4/6-bit experts (`STRIXWIN_OLD_MOE_WMMA=1` opt out). `attn_qsa_pf` is the prefill
-  attention kernel (`STRIXWIN_OLD_PF_ATTN=1` opt out). `gdn_chunk` processes 16-token WY chunks at `M>=16` when history
+  (`STRIXWIN_OLD_WMMA=1` opt out). Narrow projections (`N<=256, K>=2048`) use split-K 4 below M=2048,
+  split-K 2 for partial tiles at M>=2048, and regular WMMA for full 128-row tiles at M>=2048;
+  `STRIXWIN_OLD_WMMA_SK=1` restores fixed split-K 4. Grouped MoE uses the six-kernel
+  `moe_wmma5` pipeline for uniform 3/4/6-bit experts (`STRIXWIN_OLD_MOE_WMMA=1` opt out). Prefill QSA defaults to
+  `qsa_pf_expand2` + `attn_qsa_gqa2_pf`: sorted two-token union indices, per-token validity bits, and eight query heads
+  per KV group. Expansion compacts four-token QSA blocks with an ordered workgroup prefix scan instead of scanning one
+  token per lane (`STRIXWIN_OLD_QSA_GQA=1` selects the non-overlapping-load `attn_qsa_pf` path; `STRIXWIN_OLD_PF_ATTN=1`
+  opts out of both). All chunks with `M>=9` use this flash/online-softmax path; smaller decode chunks use `attn_qsa_fast`.
+  `qsa_select_fast` retains exact binary-search top-k selection through 8,192 blocks; the four-pass byte histogram was
+  slower at short contexts and is used only by `qsa_select_long`. The long path handles contexts beyond 8,192 complete
+  QSA blocks using global score scratch and exact four-pass byte-histogram selection with smallest-index ties.
+  MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
+  speculative state retention. `/metrics` exposes TTFT and whether flash attention is enabled.
+  `gdn_chunk` processes 16-token WY chunks at `M>=16` when history
   checkpoints are disabled (`STRIXWIN_OLD_GDN_CHUNK=1` opt out); it clamps `log(exp(g))` input to `1e-30` and requires
   workgroup-wide cooperative-matrix handoffs. All cooperative-matrix pipelines require Vulkan subgroup size 32.
   `moe_part_buf_` must be `max(80 MiB, R*max(D,inter)*4)` bytes: the old fixed 80 MiB allocation overflowed above ~1250
   tokens and caused incorrect legacy-reference logits plus GPU memory faults. Large chunks submit every four blocks for TDR safety.
+  Latest measured nulls: paired MoE WMMA epilogue staging and conditional partial-row WMMA skipping were slower; direct
+  trellis/WMMA narrow HC-down was neutral versus FP16 `W_eff`. Four-wave split-K QK in `attn_qsa_gqa2_pf` was slower
+  (21.685 vs 21.353 ms at M=2987), and shuffle-based `gr_norm` reduction was slower at decode sizes (10.1 vs 5.2 us).
+  Byte-histogram selection in short-context `qsa_select_fast` was also slower (0.121 vs 0.103 ms at past=3000) and was reverted.
+  Do not reintroduce these without new evidence.
   Independent GDN and attention projections coalesce barriers only at linear boundaries (`STRIXWIN_OLD_BATCH=1` restores
   per-dispatch barriers); internal Hadamard/GEMM/reduction dependencies always retain their barriers. Decode GDN QKV+Z uses
   `had_in_pair` + `exl3_gemv_wave_pair_b{3,4,6}` + `sum_had_pair` (independent outputs, second tile stride in `u12`), and
   dense A/B uses `dense_wg_pair` at `M<=16` or `dense_small_pair` at `M>16` (`STRIXWIN_OLD_PAIR=1` opts out).
   Attention K/V and Q/indexer use the same `exl3_linear_pair` helper at `M<=4`, sharing input Hadamards, pair wave GEMVs, and output reductions.
+  Non-history GDN decode at `M<=4` fuses causal convolution into `gdn_recur_reg_conv` (`STRIXWIN_OLD_GDN_CONV=1` opt out),
+  preserving bit-exact output, recurrent state, and convolution state. HC residual apply is deferred into the following
+  `gr_apply_norm` at `M<=4, D=2048` (`STRIXWIN_OLD_HC_APPLY_NORM=1` opt out); pending applies flush before PLE, debug
+  stream reads, non-logits chunk completion, and non-draft MTP prefill completion.
 - Latest decode defaults (all bit-exact or within ~1 ULP of previous path, tested):
   - Wave GEMVs (`exl3_gemv_wave`, `moe_expert_gemv_wave`) are now LDS-`xh`-staged (32-tile chunks, uniform workgroup barriers) with
     specialized `exl3_gemv_wave_b3/b4/b6` and `moe_expert_gemv_wave_b3/b4/b6` used when bits/uniformity match (`MoELayerTables::*_bits_u`
@@ -87,6 +107,11 @@ Layout & pack cache:
   complete cleanly. Space short unit exes with sleeps and re-run any `-4` failure solo before diagnosing it as a kernel bug.
 - `--tokenizer_dir` defaults to `model_dir` if `tokenizer.json` exists there, else `.cyber-frost-stage` (HF snapshot of
   Cyber-Frost-EXL3 omits tokenizer files).
+- HTTP capabilities: native Qwen4 text templates support thinking options, tool schemas/calls, and resolved tool-result
+  ordering. `/v1/models` reports serving/model context lengths and distinguishes model vision capability from served
+  modalities. `/metrics` exposes Prometheus request/token/time counters and aggregate/last-request throughput. The
+  checkpoint has a vision config, but strixWin has no vision encoder or media-token pipeline; served modalities are text
+  only and image/video/audio content parts are rejected with HTTP 400.
 
 Verification gates after changes:
 1. `test_core.exe` (JSON, half roundtrip, EXL3 trellis/codebook/Hadamard, `W_eff` half2, tokenizer 17/17, chat 6/6).

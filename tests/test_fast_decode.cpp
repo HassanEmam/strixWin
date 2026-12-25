@@ -268,9 +268,9 @@ int main() try {
 
     // 5. qsa_select_fast vs qsa_select exact mask words (random + exact score ties)
     {
-        const uint32_t hd = 128, mw_max = (8192 / 4 + 2 + 31) / 32;
+        const uint32_t hd = 128, max_blocks = 65536 / 4 + 2, mw_max = (max_blocks + 31) / 32;
         for (int tie_mode = 0; tie_mode < 2; ++tie_mode) {
-            for (uint32_t past : {2044u, 2048u, 2050u, 3000u, 4096u}) {
+            for (uint32_t past : {2044u, 2048u, 2050u, 3000u, 4096u, 32770u}) {
                 uint32_t M = 2, nb = (past + M) / 4 + 4;
                 // Integer-valued inputs in [-8..7] make fp32 dot products exact for any summation order.
                 auto iq = ctx.create_buffer(size_t(M) * 4u * hd * 4ull);
@@ -287,22 +287,48 @@ int main() try {
                 }
                 auto pk = ctx.create_buffer(pk_h.size() * 4ull);
                 ctx.upload(*pk, pk_h.data(), pk_h.size() * 4ull);
-                auto m1 = bu32(size_t(M) * mw_max), m2 = bu32(size_t(M) * mw_max), ss = bu32(65536);
-                ctx.fill_zero(*m1); ctx.fill_zero(*m2);
+                auto m1 = bu32(size_t(M) * mw_max), m2 = bu32(size_t(M) * mw_max), m3 = bu32(size_t(M) * mw_max), ss = bu32(size_t(M) * max_blocks);
+                ctx.fill_zero(*m1); ctx.fill_zero(*m2); ctx.fill_zero(*m3);
                 P16 qs{};
                 qs.u[0] = M; qs.u[1] = past; qs.u[2] = 512u; qs.u[3] = mw_max; qs.u[4] = mw_max;
-                qs.u[7] = (8192u / 4u + 2u); qs.u[8] = (past + M) / 4u;
-                ctx.run_simple("qsa_select", qs.u, 64, M, 1, 1, {{iq.get(), 0}, {pk.get(), 0}, {m1.get(), 0}, {ss.get(), 0}});
-                ctx.run_simple("qsa_select_fast", qs.u, 64, M, 1, 1, {{iq.get(), 0}, {pk.get(), 0}, {m2.get(), 0}, {ss.get(), 0}});
-                auto h1 = dl(*m1, size_t(M) * mw_max), h2 = dl(*m2, size_t(M) * mw_max);
+                qs.u[7] = max_blocks; qs.u[8] = (past + M) / 4u;
+                std::printf("  qsa selector case tie_mode=%d past=%u\n", tie_mode, past);
+                bool fast_valid = qs.u[8] <= 8192u;
+                if (fast_valid) ctx.run_simple("qsa_select", qs.u, 64, M, 1, 1, {{iq.get(), 0}, {pk.get(), 0}, {m1.get(), 0}, {ss.get(), 0}});
+                if (fast_valid) ctx.run_simple("qsa_select_fast", qs.u, 64, M, 1, 1, {{iq.get(), 0}, {pk.get(), 0}, {m2.get(), 0}, {ss.get(), 0}});
+                ctx.run_simple("qsa_select_long", qs.u, 64, M, 1, 1, {{iq.get(), 0}, {pk.get(), 0}, {m3.get(), 0}, {ss.get(), 0}});
+                auto h1 = fast_valid ? dl(*m1, size_t(M) * mw_max) : std::vector<uint32_t>(size_t(M) * mw_max, 0u);
+                auto h2 = fast_valid ? dl(*m2, size_t(M) * mw_max) : h1, h3 = dl(*m3, size_t(M) * mw_max);
+                if (!fast_valid) {
+                    auto scores = dl(*ss, size_t(M) * max_blocks);
+                    for (uint32_t m = 0; m < M; ++m) {
+                        uint32_t avail = std::min((past + m + 1u) / 4u, qs.u[8]);
+                        std::vector<uint32_t> order(avail);
+                        for (uint32_t j = 0; j < avail; ++j) order[j] = j;
+                        auto key_at = [&](uint32_t j) {
+                            uint32_t u = scores[size_t(m) * max_blocks + j];
+                            return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+                        };
+                        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                            uint32_t ka = key_at(a), kb = key_at(b);
+                            return ka != kb ? ka > kb : a < b;
+                        });
+                        uint32_t sel_k = std::min(512u, avail);
+                        for (uint32_t k = 0; k < sel_k; ++k) {
+                            uint32_t j = order[k];
+                            h1[size_t(m) * mw_max + (j >> 5u)] |= 1u << (j & 31u);
+                        }
+                    }
+                    h2 = h1;
+                }
                 uint32_t diffs = 0;
                 int c1 = 0, c2 = 0;
                 for (size_t i = 0; i < h1.size(); ++i) {
-                    if (h1[i] != h2[i]) ++diffs;
+                    if (h1[i] != h2[i] || h1[i] != h3[i]) ++diffs;
                     c1 += std::popcount(uint32_t(h1[i])); c2 += std::popcount(uint32_t(h2[i]));
                 }
                 if (diffs != 0) {
-                    std::printf("FAIL qsa_select_fast tie_mode=%d past=%u word_diffs=%u popcounts=%d/%d\n", tie_mode, past, diffs, c1, c2);
+                    std::printf("FAIL qsa_select_fast/long tie_mode=%d past=%u word_diffs=%u popcounts=%d/%d\n", tie_mode, past, diffs, c1, c2);
                     ok = false;
                 }
             }

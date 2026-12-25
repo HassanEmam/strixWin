@@ -1,0 +1,88 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "common.glsl"
+
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b5);
+DECL_RW_BUF(6, b6);
+DECL_RW_BUF(7, b7);
+DECL_RW_BUF(8, b8);
+
+layout(local_size_x = 256) in;
+shared uint sh_wave_count[8];
+shared uint sh_wave_base[8];
+shared uint sh_running;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint wave = tid >> 5u;
+    uint pair = gl_WorkGroupID.x;
+    uint m0 = pair * 2u;
+    uint m1 = min(m0 + 1u, p.u0 - 1u);
+    uint abs0 = p.u4 + m0;
+    uint abs1 = p.u4 + m1;
+    uint abs_max = max(abs0, abs1);
+    uint cr = p.u13 != 0u ? p.u13 : 4u;
+    uint nb_q0 = (abs0 + 1u) / cr;
+    uint nb_q1 = (abs1 + 1u) / cr;
+    if (tid == 0u) sh_running = 0u;
+    barrier();
+
+    for (uint base = 0u; base <= abs_max / cr; base += 256u) {
+        uint blk = base + tid;
+        bool select0 = true, select1 = true;
+        if (p.u12 != 0u) {
+            if (blk < nb_q0) {
+                uint word = b5.data[p.u10 + m0 * p.u11 + (blk >> 5u)];
+                select0 = ((word >> (blk & 31u)) & 1u) != 0u;
+            }
+            if (blk < nb_q1) {
+                uint word = b5.data[p.u10 + m1 * p.u11 + (blk >> 5u)];
+                select1 = ((word >> (blk & 31u)) & 1u) != 0u;
+            }
+        }
+
+        uint count = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint t = blk * cr + k;
+            count += ((t <= abs0 && select0) || (t <= abs1 && select1)) ? 1u : 0u;
+        }
+        uint inclusive = count;
+        for (uint off = 1u; off < 32u; off <<= 1u) {
+            uint prior = subgroupShuffleUp(inclusive, off);
+            if (lane >= off) inclusive += prior;
+        }
+        if (lane == 31u) sh_wave_count[wave] = inclusive;
+        barrier();
+        if (tid == 0u) {
+            uint running = sh_running;
+            for (uint w = 0u; w < 8u; ++w) {
+                sh_wave_base[w] = running;
+                running += sh_wave_count[w];
+            }
+            sh_running = running;
+        }
+        barrier();
+
+        uint dst = pair * p.u15 + sh_wave_base[wave] + inclusive - count;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint t = blk * cr + k;
+            bool allow0 = t <= abs0 && select0;
+            bool allow1 = t <= abs1 && select1;
+            if (allow0 || allow1) {
+                b7.data[dst] = t;
+                b8.data[dst] = (allow0 ? 1u : 0u) | (allow1 ? 2u : 0u);
+                ++dst;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) b6.data[pair] = sh_running;
+}

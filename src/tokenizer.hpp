@@ -4,18 +4,28 @@
 #include <unordered_map>
 #include <vector>
 
+#include "json.hpp"
+
 namespace strixwin {
+
+struct ChatToolCall {
+    std::string id;
+    std::string name;
+    Json arguments;
+};
 
 struct ChatMessage {
     std::string role;
     std::string content;
     std::string reasoning_content;
     bool has_reasoning = false;
+    std::string tool_call_id;
+    std::vector<ChatToolCall> tool_calls;
 };
 
 class Tokenizer {
 public:
-    // dir must contain tokenizer.json. Optional chat_template.jinja path handled separately.
+    // dir must contain tokenizer.json. The native Qwen4 chat template supports text messages and tools.
     explicit Tokenizer(const std::string& dir);
 
     std::vector<int64_t> encode(const std::string& text, bool parse_special = true) const;
@@ -30,14 +40,16 @@ public:
                                      bool enable_thinking_set = false,
                                      bool enable_thinking = true,
                                      const std::string& reasoning_effort = "",
-                                     bool preserve_thinking = true) const;
+                                     bool preserve_thinking = true,
+                                     const Json* tools = nullptr) const;
 
     std::string render_chat_template(const std::vector<ChatMessage>& messages,
                                      bool add_generation_prompt = true,
                                      bool enable_thinking_set = false,
                                      bool enable_thinking = true,
                                      const std::string& reasoning_effort = "",
-                                     bool preserve_thinking = true) const;
+                                     bool preserve_thinking = true,
+                                     const Json* tools = nullptr) const;
 
     int special_token_id(const std::string& content) const;
     int eos_token_id() const { return eos_id_; }

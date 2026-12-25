@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <thread>
 #include <vector>
@@ -91,6 +92,75 @@ int main() try {
     ctx.skip_redundant_binds = true;
     bool ok = true;
     std::mt19937 rng(123);
+
+    if (std::getenv("WMMA_SK_BENCH")) {
+        const uint32_t K = 8192, N = 256;
+        const uint32_t M = std::getenv("WMMA_M") ? uint32_t(std::atoi(std::getenv("WMMA_M"))) : 2987u;
+        const uint32_t copies = 16, w_words = K * N / 2u;
+        std::vector<uint32_t> wh(size_t(w_words) * copies);
+        for (uint32_t i = 0; i < w_words; ++i) {
+            uint16_t a = float_to_half(float(int(rng() % 2000) - 1000) * 0.0005f);
+            uint16_t b = float_to_half(float(int(rng() % 2000) - 1000) * 0.0005f);
+            wh[i] = uint32_t(a) | (uint32_t(b) << 16u);
+        }
+        for (uint32_t c = 1; c < copies; ++c)
+            std::memcpy(wh.data() + size_t(c) * w_words, wh.data(), size_t(w_words) * 4);
+        auto bw = ctx.create_buffer(wh.size() * 4ull);
+        ctx.upload(*bw, wh.data(), wh.size() * 4ull);
+        std::vector<uint16_t> xh(size_t(M) * K);
+        for (auto& v : xh) v = float_to_half(float(int(rng() % 2000) - 1000) * 0.002f);
+        auto bx = ctx.create_buffer(xh.size() * 2ull);
+        ctx.upload(*bx, xh.data(), xh.size() * 2ull);
+        auto bp = ctx.create_buffer(size_t(16) * M * N * 4ull);
+        auto bo = ctx.create_buffer(size_t(M) * N * 4ull);
+        const std::vector<uint32_t> configs = {0u, 1u, 2u, 4u, 8u, 16u};
+        std::vector<double> best(configs.size(), 1e9);
+        std::vector<float> ref;
+
+        auto record = [&](uint32_t ks, uint32_t off) {
+            P16 p{}; p.u[0] = M; p.u[1] = K; p.u[2] = N; p.u[5] = N;
+            p.u[6] = off; p.u[7] = K; p.u[8] = 8u; p.u[9] = ks;
+            if (ks == 0u) {
+                ctx.record_dispatch("wgemm_wmma", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, 1,
+                                    {{bx.get(), 0}, {bw.get(), 0}, {bo.get(), 0}, {bo.get(), 0}, {bo.get(), 0}});
+            } else {
+                ctx.record_dispatch("wgemm_wmma_sk", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, ks,
+                                    {{bx.get(), 0}, {bw.get(), 0}, {bp.get(), 0}, {bp.get(), 0}, {bp.get(), 0}});
+                P16 dr{}; dr.u[0] = N; dr.u[1] = M; dr.u[4] = N; dr.u[5] = ks;
+                ctx.record_dispatch("dense_part_reduce", dr.u, 64, (N + 63u) / 64u, M, 1,
+                                    {{bp.get(), 0}, {bo.get(), 0}});
+            }
+        };
+        for (size_t ci = 0; ci < configs.size(); ++ci) {
+            uint32_t ks = configs[ci];
+            ctx.begin_commands(); record(ks, 0); ctx.submit_and_wait();
+            std::vector<float> got(size_t(M) * N);
+            ctx.download(*bo, got.data(), got.size() * 4ull);
+            if (ci == 0u) ref = got;
+            if (!ref.empty()) {
+                double rl = rel_l2(ref, got);
+                if (!(rl < 2e-3)) { std::printf("FAIL split-K=%u relL2=%.3e\n", ks, rl); ok = false; }
+            }
+        }
+        for (int rep = 0; rep < 7; ++rep) {
+            for (size_t ci = 0; ci < configs.size(); ++ci) {
+                uint32_t ks = configs[ci];
+                ctx.begin_commands();
+                for (uint32_t i = 0; i < 5; ++i) record(ks, ((i + rep) % copies) * w_words);
+                ctx.submit_and_wait();
+                best[ci] = std::min(best[ci], ctx.last_gpu_submit_ms / 5.0);
+            }
+        }
+        for (size_t ci = 0; ci < configs.size(); ++ci) {
+            uint32_t ks = configs[ci];
+            double tf = 2.0 * M * K * N / (best[ci] * 1e-3) / 1e12;
+            if (ks == 0u) std::printf("HC-down M=%u regular: %.3f ms (%.2f TF/s)\n", M, best[ci], tf);
+            else std::printf("HC-down M=%u split-K=%u: %.3f ms (%.2f TF/s)\n", M, ks, best[ci], tf);
+        }
+        std::printf("WMMA split-K bench: %s\n", ok ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        std::_Exit(ok ? 0 : 1);
+    }
 
     {
         struct S { uint32_t K, N, M; };

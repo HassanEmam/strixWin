@@ -44,6 +44,10 @@ ModelConfig ModelConfig::from_dir(const std::string& dir) {
     Json root = parse_json_file(join_path(dir, "config.json"));
     Json tc = root.at("text_config");
     ModelConfig c;
+    if (root.has("architectures") && root.at("architectures").is_array() && !root.at("architectures").arr.empty())
+        c.architecture = root.at("architectures").at(0).as_string();
+    c.model_vision_capable = root.has("vision_config") && root.at("vision_config").is_object();
+    c.model_audio_capable = root.has("audio_config") && root.at("audio_config").is_object();
     c.hidden_size = tc.at("hidden_size").as_int();
     c.num_hidden_layers = tc.at("num_hidden_layers").as_int();
     c.hc_mult = tc.value_or_int("hc_count", 4);
@@ -756,6 +760,12 @@ void Model::allocate_runtime_buffers() {
     block_mask_buf_ = ctx_.create_buffer(size_t(M) * mask_words * 4);
     score_scratch_buf_ = ctx_.create_buffer(size_t(M) * max_blocks * 4);
     qsa_part_buf_ = ctx_.create_buffer(size_t(16) * 32 * 4 * 272 * 4);
+    qsa_pf_index_stride_ = std::max(M + uint32_t(cfg.indexer_compress_ratio),
+                                    2u * uint32_t(cfg.indexer_budget) + uint32_t(cfg.indexer_compress_ratio));
+    size_t qsa_pf_pairs = (size_t(M) + 1u) / 2u;
+    qsa_pf_count_buf_ = ctx_.create_buffer(qsa_pf_pairs * 4);
+    qsa_pf_indices_buf_ = ctx_.create_buffer(qsa_pf_pairs * qsa_pf_index_stride_ * 4);
+    qsa_pf_valid_buf_ = ctx_.create_buffer(qsa_pf_pairs * qsa_pf_index_stride_ * 4);
 
     moe_sorted_buf_ = ctx_.create_buffer(size_t(R) * 4 + 256);
     {
@@ -864,6 +874,8 @@ void Model::reset_state() {
     mtp_kv_synced_pos_ = 0;
     last_trunk_stacks_.clear();
     last_trunk_stack_base_ = 0;
+    hc_pending_ = false;
+    hc_pending_sub_out_ = nullptr;
     mtp_stats = MtpStats{};
     gpu_ms_accum = 0.0;
     wall_ms_accum = 0.0;
@@ -895,6 +907,8 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
     if (!old_wmma && !ne_fp16 && M >= 16u && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u && r.N % 16u == 0u &&
         in_stride % 8u == 0u && in_stride <= uint32_t(cfg.hc_mult * cfg.hidden_size)) {
         const bool narrow_sk = r.N <= 256u && r.K >= 2048u && r.K % 128u == 0u;
+        static const bool old_wmma_sk = std::getenv("STRIXWIN_OLD_WMMA_SK") != nullptr;
+        const bool regular_narrow = narrow_sk && !old_wmma_sk && M >= 2048u && M % 128u == 0u;
         P16 cv{};
         cv.u[0] = M; cv.u[1] = r.K; cv.u[2] = in_off; cv.u[3] = in_stride; cv.u[4] = in_stride;
         ctx_.record_dispatch("f32_to_f16", cv.u, sizeof(cv.u), (r.K + 1023u) / 1024u, M, 1,
@@ -903,8 +917,8 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N;
         p.u[3] = 0; p.u[4] = out_off; p.u[5] = out_stride;
         p.u[6] = r.weff_u32_off; p.u[7] = in_stride; p.u[8] = 8u;
-        if (narrow_sk) {
-            const uint32_t ksplit = 4u;
+        if (narrow_sk && !regular_narrow) {
+            const uint32_t ksplit = (!old_wmma_sk && M >= 2048u) ? 2u : 4u;
             p.u[4] = 0; p.u[5] = r.N; p.u[9] = ksplit;
             ctx_.record_dispatch("wgemm_wmma_sk", p.u, sizeof(p.u), (r.N + 127u) / 128u, (M + 127u) / 128u, ksplit,
                                  {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0},
@@ -1257,11 +1271,29 @@ void Model::build_draft_q8_weights() {
 void Model::hc_mix(const HCRef& hc, uint32_t M) {
     prof_section(hc.is_exl3 ? "hc_mix_exl3" : "hc_mix_dense", [&]() {
     const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+    bool fused_norm = false;
+    static const bool fuse_apply_norm = std::getenv("STRIXWIN_OLD_HC_APPLY_NORM") == nullptr;
+    if (hc_pending_) {
+        if (fuse_apply_norm && hc_pending_M_ == M && D == 2048u) {
+            P16 ap{};
+            ap.u[0] = M; ap.u[1] = D; ap.u[2] = H; ap.u[4] = hc_pending_sub_off_;
+            ap.u[6] = D; ap.u[7] = hc.norm_w_off; ap.u[9] = f_to_u(cfg.rms_norm_eps);
+            ctx_.record_dispatch("gr_apply_norm", ap.u, sizeof(ap.u), M, H, 1,
+                                 {{streams_buf_.get(), 0}, {hc_pending_sub_out_, 0}, {gr_post_buf_.get(), 0},
+                                  {vec_buf_.get(), 0}, {gr_normed_buf_.get(), 0}});
+            hc_pending_ = false;
+            hc_pending_sub_out_ = nullptr;
+            fused_norm = true;
+        } else {
+            flush_hc_pending();
+        }
+    }
     P16 gn{};
     gn.u[0] = D; gn.u[1] = H; gn.u[2] = M; gn.u[3] = 0; gn.u[4] = hc.norm_w_off; gn.u[5] = 0;
     gn.u[6] = H * D; gn.u[7] = H * D; gn.u[8] = 1; gn.u[9] = f_to_u(cfg.rms_norm_eps);
-    ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
-                         {{streams_buf_.get(), 0}, {vec_buf_.get(), 0}, {gr_normed_buf_.get(), 0}});
+    if (!fused_norm)
+        ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
+                             {{streams_buf_.get(), 0}, {vec_buf_.get(), 0}, {gr_normed_buf_.get(), 0}});
 
     static const bool old_hc_mix = std::getenv("STRIXWIN_OLD_HC_MIX") != nullptr;
     if (hc.q8_ready && !old_hc_mix && M <= 4u) {
@@ -1319,12 +1351,34 @@ void Model::hc_mix(const HCRef& hc, uint32_t M) {
 }
 
 void Model::hc_apply(const HCRef& hc, const GpuBuffer* sub_out, uint32_t sub_off, uint32_t M) {
+    (void)hc;
+    static const bool fuse_apply_norm = std::getenv("STRIXWIN_OLD_HC_APPLY_NORM") == nullptr;
+    if (hc_pending_) flush_hc_pending();
+    if (fuse_apply_norm && M <= 4u && cfg.hidden_size == 2048) {
+        hc_pending_ = true;
+        hc_pending_sub_out_ = sub_out;
+        hc_pending_sub_off_ = sub_off;
+        hc_pending_M_ = M;
+        return;
+    }
     P16 p{};
     p.u[0] = M; p.u[1] = uint32_t(cfg.hidden_size); p.u[2] = uint32_t(cfg.hc_mult);
     p.u[3] = 0; p.u[4] = sub_off; p.u[5] = 0; p.u[6] = uint32_t(cfg.hidden_size);
     uint32_t hdim = uint32_t(cfg.hidden_size) * uint32_t(cfg.hc_mult);
     ctx_.record_dispatch("gr_apply", p.u, sizeof(p.u), (hdim + 127u) / 128u, M, 1,
                          {{streams_buf_.get(), 0}, {sub_out, 0}, {gr_post_buf_.get(), 0}});
+}
+
+void Model::flush_hc_pending() {
+    if (!hc_pending_) return;
+    uint32_t M = hc_pending_M_, D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+    P16 p{};
+    p.u[0] = M; p.u[1] = D; p.u[2] = H;
+    p.u[4] = hc_pending_sub_off_; p.u[6] = D;
+    ctx_.record_dispatch("gr_apply", p.u, sizeof(p.u), (H * D + 127u) / 128u, M, 1,
+                         {{streams_buf_.get(), 0}, {hc_pending_sub_out_, 0}, {gr_post_buf_.get(), 0}});
+    hc_pending_ = false;
+    hc_pending_sub_out_ = nullptr;
 }
 
 void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
@@ -1362,26 +1416,33 @@ void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
                          {{b_in_buf_.get(), 0}, {a_in_buf_.get(), 0}, {vec_buf_.get(), 0},
                           {vec_buf_.get(), 0}, {ba_out_buf_.get(), 0}});
 
+    static const bool old_gdn = std::getenv("STRIXWIN_OLD_GDN") != nullptr;
+    static const bool fuse_gdn_conv_env = std::getenv("STRIXWIN_OLD_GDN_CONV") == nullptr;
+    bool fuse_gdn_conv = fuse_gdn_conv_env && !old_gdn && !save_hist_states_ && M <= 4u &&
+                         cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128;
     P16 cv{};
     cv.u[0] = 8192; cv.u[1] = M; cv.u[2] = 0; cv.u[3] = w.conv_w_off; cv.u[4] = 0;
     cv.u[5] = save_hist_states_ ? 1u : 0u;
     uint32_t conv_f = 8192u * uint32_t(cfg.linear_conv_kernel - 1);
     uint64_t conv_boff = save_hist_states_ ? uint64_t(gdn_slot) * 16ull * conv_f * 4ull : 0ull;
     const GpuBuffer* conv_hist_b = (save_hist_states_ && gdn_hist_conv_slab_) ? gdn_hist_conv_slab_.get() : dummy_buf_.get();
-    ctx_.record_dispatch("gdn_conv", cv.u, sizeof(cv.u), (8192 + 63u) / 64u, 1, 1,
-                         {{qkv_buf_.get(), 0}, {vec_buf_.get(), 0}, {gdn_states_[gdn_slot].conv_state.get(), 0},
-                          {conv_hist_b, conv_boff}});
+    if (!fuse_gdn_conv) {
+        ctx_.record_dispatch("gdn_conv", cv.u, sizeof(cv.u), (8192 + 63u) / 64u, 1, 1,
+                             {{qkv_buf_.get(), 0}, {vec_buf_.get(), 0}, {gdn_states_[gdn_slot].conv_state.get(), 0},
+                              {conv_hist_b, conv_boff}});
+    }
 
     P16 rr{};
     rr.u[0] = M; rr.u[1] = uint32_t(cfg.linear_num_key_heads); rr.u[2] = nv;
     rr.u[3] = uint32_t(cfg.linear_key_head_dim); rr.u[4] = uint32_t(cfg.linear_value_head_dim);
     rr.u[5] = 0; rr.u[6] = 0; rr.u[7] = M * nv; rr.u[8] = 0; rr.u[9] = 0; rr.u[10] = 8192;
     rr.u[11] = save_hist_states_ ? 1u : 0u;
+    rr.u[12] = w.conv_w_off;
+    rr.u[13] = 0;
     uint32_t rec_f = uint32_t(cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim);
     uint64_t rec_boff = save_hist_states_ ? uint64_t(gdn_slot) * 16ull * rec_f * 4ull : 0ull;
     const GpuBuffer* rec_hist_b = (save_hist_states_ && gdn_hist_recur_slab_) ? gdn_hist_recur_slab_.get() : dummy_buf_.get();
-    static const bool old_gdn = std::getenv("STRIXWIN_OLD_GDN") != nullptr;
-    const bool old_gdn_chunk = std::getenv("STRIXWIN_OLD_GDN_CHUNK") != nullptr;
+    static const bool old_gdn_chunk = std::getenv("STRIXWIN_OLD_GDN_CHUNK") != nullptr;
     bool use_gdn_chunk = !old_gdn && !old_gdn_chunk && M >= 16u && !save_hist_states_ &&
                          cfg.linear_key_head_dim == 128 && cfg.linear_value_head_dim == 128;
     if (use_gdn_chunk) {
@@ -1389,6 +1450,12 @@ void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
                              {{qkv_buf_.get(), 0}, {ba_out_buf_.get(), 0}, {ba_out_buf_.get(), 0},
                               {gdn_states_[gdn_slot].recur_state.get(), 0}, {gdn_core_buf_.get(), 0},
                               {rec_hist_b, rec_boff}});
+    } else if (fuse_gdn_conv) {
+        ctx_.record_dispatch("gdn_recur_reg_conv", rr.u, sizeof(rr.u), nv, 1, 1,
+                             {{qkv_buf_.get(), 0}, {ba_out_buf_.get(), 0}, {ba_out_buf_.get(), 0},
+                              {gdn_states_[gdn_slot].recur_state.get(), 0}, {gdn_core_buf_.get(), 0},
+                              {rec_hist_b, rec_boff}, {vec_buf_.get(), 0},
+                              {gdn_states_[gdn_slot].conv_state.get(), 0}});
     } else {
         ctx_.record_dispatch(old_gdn ? "gdn_recur" : "gdn_recur_reg", rr.u, sizeof(rr.u), nv, 1, 1,
                              {{qkv_buf_.get(), 0}, {ba_out_buf_.get(), 0}, {ba_out_buf_.get(), 0},
@@ -1465,12 +1532,14 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     uint32_t mask_words = (max_blocks + 31u) / 32u;
     uint32_t block_topk = uint32_t(cfg.indexer_budget) / cr;
     static const bool old_qsa = std::getenv("STRIXWIN_OLD_QSA") != nullptr;
-    bool fast_qsa = !old_qsa && cfg.indexer_compress_ratio == 4 && cfg.indexer_n_heads == 4 &&
-                    cfg.indexer_head_dim == 128 && nb_complete <= 8192u;
+    bool qsa_fast_cfg = !old_qsa && cfg.indexer_compress_ratio == 4 && cfg.indexer_n_heads == 4 && cfg.indexer_head_dim == 128;
+    bool fast_qsa = qsa_fast_cfg && nb_complete <= 8192u;
+    static const bool old_qsa_long = std::getenv("STRIXWIN_OLD_QSA_LONG") != nullptr;
+    bool long_qsa = qsa_fast_cfg && nb_complete > 8192u && !old_qsa_long;
     P16 qs{};
     qs.u[0] = M; qs.u[1] = past_len; qs.u[2] = block_topk; qs.u[3] = mask_words;
     qs.u[4] = mask_words; qs.u[5] = 0; qs.u[6] = 0; qs.u[7] = max_blocks; qs.u[8] = nb_complete;
-    ctx_.record_dispatch(fast_qsa ? "qsa_select_fast" : "qsa_select", qs.u, sizeof(qs.u), M, 1, 1,
+    ctx_.record_dispatch(long_qsa ? "qsa_select_long" : (fast_qsa ? "qsa_select_fast" : "qsa_select"), qs.u, sizeof(qs.u), M, 1, 1,
                          {{idx_q_buf_.get(), 0}, {st.pooled_keys.get(), 0},
                           {block_mask_buf_.get(), 0}, {score_scratch_buf_.get(), 0}});
 
@@ -1479,11 +1548,26 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     at.u[4] = past_len; at.u[5] = 0; at.u[6] = 0; at.u[7] = 0; at.u[8] = 0; at.u[9] = 0;
     at.u[10] = 0; at.u[11] = mask_words; at.u[12] = 1;
     static const bool old_pf_attn = std::getenv("STRIXWIN_OLD_PF_ATTN") != nullptr;
-    if (!old_qsa && !old_pf_attn && M >= 16u && cfg.head_dim == 256u && cfg.indexer_compress_ratio == 4) {
+    static const bool old_qsa_gqa = std::getenv("STRIXWIN_OLD_QSA_GQA") != nullptr;
+    if (!old_qsa && !old_pf_attn && M >= 9u && cfg.head_dim == 256u && cfg.indexer_compress_ratio == 4) {
         at.u[13] = uint32_t(cfg.indexer_compress_ratio);
-        ctx_.record_dispatch("attn_qsa_pf", at.u, sizeof(at.u), (M + 15u) / 16u, uint32_t(cfg.num_q_heads), 1,
-                             {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
-                              {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0}});
+        if (!old_qsa_gqa && uint32_t(cfg.num_q_heads) == 8u * uint32_t(cfg.num_kv_heads)) {
+            uint32_t pairs = (M + 1u) / 2u;
+            at.u[15] = qsa_pf_index_stride_;
+            ctx_.record_dispatch("qsa_pf_expand2", at.u, sizeof(at.u), pairs, 1, 1,
+                                 {{block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0},
+                                  {block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0},
+                                  {qsa_pf_count_buf_.get(), 0}, {qsa_pf_indices_buf_.get(), 0}, {qsa_pf_valid_buf_.get(), 0}});
+            ctx_.record_dispatch("attn_qsa_gqa2_pf", at.u, sizeof(at.u), pairs, uint32_t(cfg.num_kv_heads), 1,
+                                 {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
+                                  {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0},
+                                  {qsa_pf_count_buf_.get(), 0}, {qsa_pf_indices_buf_.get(), 0}, {qsa_pf_valid_buf_.get(), 0},
+                                  {dummy_buf_.get(), 0}, {dummy_buf_.get(), 0}});
+        } else {
+            ctx_.record_dispatch("attn_qsa_pf", at.u, sizeof(at.u), (M + 15u) / 16u, uint32_t(cfg.num_q_heads), 1,
+                                 {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
+                                  {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0}});
+        }
     } else if (!old_qsa && cfg.head_dim == 256 && M <= 8u && cfg.num_q_heads <= 32u) {
         at.u[13] = 272u; at.u[14] = 4u;
         ctx_.record_dispatch("attn_qsa_fast", at.u, sizeof(at.u), M, uint32_t(cfg.num_q_heads), 4u,
@@ -1571,30 +1655,42 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         E_exp <= 256u && D % 128u == 0u && inter % 128u == 0u && top_k <= 8u) {
         const uint32_t MT = 128u;
         uint32_t max_groups = R / MT + E_exp + 2u;
+        prof_section("moe_wm_group_build", [&]() {
         P16 gb{}; gb.u[0] = R; gb.u[1] = E_exp; gb.u[2] = MT;
         ctx_.record_dispatch("moe_wm_group_build", gb.u, sizeof(gb.u), 1, 1, 1,
                              {{router_sel_buf_.get(), 0}, {moe_wgdesc_buf_.get(), 0}, {moe_ord_buf_.get(), 0}, {moe_inv_buf_.get(), 0}});
+        });
+        prof_section("moe_pf_gather_had", [&]() {
         P16 gh{}; gh.u[0] = R; gh.u[1] = D; gh.u[3] = mt.gate_suh_off; gh.u[5] = D; gh.u[6] = top_k; gh.u[8] = mt.up_suh_off;
         uint32_t gj = R * (D / 128u);
         ctx_.record_dispatch("moe_pf_gather_had", gh.u, sizeof(gh.u), (gj + 7u) / 8u, 1, 1,
                              {{gr_mixed_buf_.get(), 0}, {moe_suh_buf_.get(), 0}, {moe_gu_had_buf_.get(), 0}, {moe_ord_buf_.get(), 0}, {router_sel_buf_.get(), 0}});
+        });
+        prof_section("moe_wm_gate_up", [&]() {
         P16 mg{}; mg.u[0] = R; mg.u[1] = D; mg.u[2] = inter; mg.u[3] = D / 8u; mg.u[4] = R * (D / 8u); mg.u[5] = R * inter; mg.u[6] = mt.cb;
         ctx_.record_dispatch("moe_wmma5_b" + std::to_string(mt.gate_bits_u), mg.u, sizeof(mg.u), (inter + 127u) / 128u, max_groups, 2,
                              {{mt.trellis_slab.get(), 0}, {meta_u32_buf_.get(), uint64_t(mt.gate_off_tab_off) * 4ull}, {moe_wgdesc_buf_.get(), 0},
                               {moe_gu_had_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}, {moe_gu_out_h_buf_.get(), 0}, {meta_u32_buf_.get(), uint64_t(mt.up_off_tab_off) * 4ull}});
+        });
+        prof_section("moe_pf_act", [&]() {
         P16 ac{}; ac.u[0] = R; ac.u[1] = inter; ac.u[2] = mt.gate_svh_off; ac.u[3] = mt.up_svh_off; ac.u[4] = mt.dn_suh_off; ac.u[5] = 0;
         uint32_t aj = R * (inter / 128u);
         ctx_.record_dispatch("moe_pf_act", ac.u, sizeof(ac.u), (aj + 7u) / 8u, 1, 1,
                              {{moe_gu_out_h_buf_.get(), 0}, {moe_svh_buf_.get(), 0}, {moe_suh_buf_.get(), 0}, {moe_ord_buf_.get(), 0}, {router_sel_buf_.get(), 0}});
+        });
+        prof_section("moe_wm_down", [&]() {
         P16 md{}; md.u[0] = R; md.u[1] = inter; md.u[2] = D; md.u[3] = inter / 8u; md.u[4] = 0; md.u[5] = 0; md.u[6] = mt.cb;
         ctx_.record_dispatch("moe_wmma5_b" + std::to_string(mt.dn_bits_u), md.u, sizeof(md.u), (D + 127u) / 128u, max_groups, 1,
                              {{mt.trellis_slab.get(), 0}, {meta_u32_buf_.get(), uint64_t(mt.dn_off_tab_off) * 4ull}, {moe_wgdesc_buf_.get(), 0},
                               {moe_gu_out_h_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}, {moe_down_h_buf_.get(), 0}, {meta_u32_buf_.get(), 0}});
+        });
+        prof_section("moe_pf_reduce_had", [&]() {
         P16 rd{}; rd.u[0] = M; rd.u[1] = D; rd.u[2] = top_k; rd.u[3] = mt.dn_svh_off; rd.u[4] = 0; rd.u[5] = 0; rd.u[6] = 0; rd.u[7] = 0; rd.u[8] = 1;
         uint32_t rj = M * (D / 128u);
         ctx_.record_dispatch("moe_pf_reduce_had", rd.u, sizeof(rd.u), (rj + 7u) / 8u, 1, 1,
                              {{moe_down_h_buf_.get(), 0}, {router_sel_buf_.get(), 0}, {router_w_buf_.get(), 0}, {moe_inv_buf_.get(), 0},
                               {moe_svh_buf_.get(), 0}, {moe_out_buf_.get(), 0}, {sh_down_buf_.get(), 0}, {sh_logit_buf_.get(), 0}});
+        });
         return;
     }
     const char* ge = std::getenv("STRIXWIN_MOE_GROUPED");
@@ -1891,9 +1987,10 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
     double seg_gpu_ms = 0.0;
     uint32_t seg_blocks = 0;
     for (uint32_t blk = 0; blk < max_blk; ++blk) {
-        if (has_ple_ && blk == ple_layer_before_block_) { forward_ple(M); if (debug_stop_after_ple) break; }
+        if (has_ple_ && blk == ple_layer_before_block_) { flush_hc_pending(); forward_ple(M); if (debug_stop_after_ple) break; }
         forward_block(blk, M);
         if (debug_collect_streams) {
+            flush_hc_pending();
             ctx_.submit_and_wait();
             ctx_.begin_commands();
             auto rows = all_streams_rows(M);
@@ -1906,6 +2003,7 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
         }
     }
 
+    if (!compute_logits) flush_hc_pending();
     if (compute_logits) {
         hc_mix(final_mixer_, M);
         uint32_t last_off = all_logits_rows ? 0u : (M - 1u) * D;
@@ -2095,7 +2193,8 @@ int64_t Model::mtp_run(const std::vector<int64_t>& tok_ids, const std::vector<fl
     return -1;
 }
 
-void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draft, uint32_t argmax_slot) {
+void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draft, uint32_t argmax_slot,
+                            const GpuBuffer* th_buf) {
     const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
 
     P16 em{};
@@ -2107,7 +2206,7 @@ void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draf
     gn.u[0] = D; gn.u[1] = H; gn.u[2] = M; gn.u[3] = 0; gn.u[4] = mtp_norm_hid_w_off_; gn.u[5] = 0;
     gn.u[6] = H * D; gn.u[7] = H * D; gn.u[8] = 1; gn.u[9] = f_to_u(cfg.rms_norm_eps);
     ctx_.record_dispatch("gr_norm", gn.u, sizeof(gn.u), M, H, 1,
-                         {{mtp_th_buf_.get(), 0}, {vec_buf_.get(), 0}, {mtp_normed_h_buf_.get(), 0}});
+                         {{th_buf ? th_buf : mtp_th_buf_.get(), 0}, {vec_buf_.get(), 0}, {mtp_normed_h_buf_.get(), 0}});
 
     dense_linear(mtp_fc_hid_, mtp_normed_h_buf_.get(), 0, D, mtp_h_out_buf_.get(), 0, D, M * H);
 
@@ -2170,6 +2269,8 @@ void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draf
         am.u[0] = V; am.u[1] = 0; am.u[2] = argmax_slot;
         ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
                              {{draft_logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+    } else {
+        flush_hc_pending();
     }
 }
 
@@ -2322,12 +2423,18 @@ void Model::prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
         std::vector<int64_t> sub(prompt_ids.begin() + std::ptrdiff_t(done), prompt_ids.begin() + std::ptrdiff_t(done + n));
         bool last = (done + n == prompt_ids.size());
         run_one_chunk(sub, last, false);
-        std::vector<float> st = all_streams_rows(uint32_t(n));
         uint32_t base_pos = pos_ - uint32_t(n);
-        if (st.size() >= size_t(n) * cfg.hc_mult * cfg.hidden_size)
-            mtp_run(sub, st, base_pos, false, nullptr);
-        last_trunk_stacks_ = st;
-        last_trunk_stack_base_ = base_pos;
+        std::vector<float> final_stacks;
+        if (last) final_stacks = all_streams_rows(uint32_t(n));
+        ctx_.begin_commands();
+        record_mtp_pass(uint32_t(n), base_pos, false, 0, streams_buf_.get());
+        ctx_.submit_and_wait();
+        if (last) {
+            if (final_stacks.size() < size_t(n) * cfg.hc_mult * cfg.hidden_size)
+                throw std::runtime_error("Failed to retain final trunk states for MTP prefill");
+            last_trunk_stacks_ = std::move(final_stacks);
+            last_trunk_stack_base_ = base_pos;
+        }
         mtp_kv_synced_pos_ = pos_;
         done += n;
     }

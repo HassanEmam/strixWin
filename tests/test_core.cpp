@@ -193,6 +193,28 @@ int main(int argc, char** argv) {
         }
         std::cout << "Chat rendered encode exact-match: " << cpass << "/" << ctotal << "\n";
         check(cpass == ctotal, "All chat rendered tokenization fixtures exact");
+
+        Json tools = parse_json("[{\"type\":\"function\",\"function\":{\"name\":\"add\",\"description\":\"Add integers\",\"parameters\":{\"type\":\"object\"}}}]");
+        std::vector<ChatMessage> tool_msgs;
+        tool_msgs.push_back({"user", "Use the tools.", "", false});
+        ChatMessage assistant{"assistant", "", "", false};
+        assistant.tool_calls.push_back({"call_a", "add", parse_json("{\"a\":1,\"b\":2}")});
+        assistant.tool_calls.push_back({"call_b", "add", parse_json("{\"a\":3,\"b\":4}")});
+        tool_msgs.push_back(assistant);
+        tool_msgs.push_back({"tool", "second", "", false, "call_b"});
+        tool_msgs.push_back({"tool", "first", "", false, "call_a"});
+        tool_msgs.push_back({"user", "Continue", "", false});
+        std::string tool_render = tok.render_chat_template(tool_msgs, true, true, false, "", true, &tools);
+        check(tool_render.find("# Tools") != std::string::npos && tool_render.find("<function=add>") != std::string::npos &&
+              tool_render.find("<parameter=a>") != std::string::npos, "Chat template renders tools and calls");
+        size_t first_tool = tool_render.find("<|im_start|>tool\nfirst");
+        size_t second_tool = tool_render.find("<|im_start|>tool\nsecond");
+        check(first_tool != std::string::npos && second_tool != std::string::npos && first_tool < second_tool,
+              "Chat template orders resolved tool results");
+        bool thinking_conflict = false;
+        try { (void)tok.render_chat_template(tool_msgs, true, true, true, "off"); }
+        catch (const std::exception&) { thinking_conflict = true; }
+        check(thinking_conflict, "Chat template rejects conflicting thinking options");
     } catch (const std::exception& e) {
         std::cerr << "Tokenizer test exception: " << e.what() << "\n";
         ++failures;

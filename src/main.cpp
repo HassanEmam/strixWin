@@ -9,6 +9,7 @@
 #include <csignal>
 #include <fstream>
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -112,6 +113,14 @@ struct Engine {
     Args args;
     std::mutex mtx;
     std::mt19937_64 rng;
+    std::mutex metrics_mtx;
+    uint64_t metrics_requests = 0, metrics_errors = 0, metrics_in_flight = 0;
+    uint64_t metrics_finish_stop = 0, metrics_finish_length = 0, metrics_finish_cancelled = 0;
+    uint64_t metrics_prompt_tokens = 0, metrics_completion_tokens = 0;
+    double metrics_prefill_s = 0.0, metrics_decode_s = 0.0, metrics_ttft_s = 0.0;
+    double metrics_last_prefill_s = 0.0, metrics_last_decode_s = 0.0, metrics_last_ttft_s = 0.0;
+    int metrics_last_prompt_tokens = 0, metrics_last_completion_tokens = 0;
+    std::chrono::steady_clock::time_point metrics_started = std::chrono::steady_clock::now();
 
     explicit Engine(const Args& a) : args(a), rng(a.seed_set ? a.seed : std::random_device{}()) {}
 
@@ -121,8 +130,97 @@ struct Engine {
         std::string finish_reason = "length";
         int prompt_tokens = 0;
         int completion_tokens = 0;
-        double prefill_s = 0, gen_s = 0;
+        double prefill_s = 0, gen_s = 0, ttft_s = 0;
     };
+
+    struct InFlightGuard {
+        Engine& engine;
+        bool completed = false;
+        explicit InFlightGuard(Engine& e) : engine(e) {
+            std::lock_guard<std::mutex> lk(engine.metrics_mtx);
+            ++engine.metrics_in_flight;
+        }
+        ~InFlightGuard() {
+            std::lock_guard<std::mutex> lk(engine.metrics_mtx);
+            --engine.metrics_in_flight;
+            if (!completed) ++engine.metrics_errors;
+        }
+    };
+
+    void record_metrics(const GenResult& r) {
+        std::lock_guard<std::mutex> lk(metrics_mtx);
+        ++metrics_requests;
+        if (r.finish_reason == "stop") ++metrics_finish_stop;
+        else if (r.finish_reason == "cancelled") ++metrics_finish_cancelled;
+        else ++metrics_finish_length;
+        metrics_prompt_tokens += uint64_t(std::max(0, r.prompt_tokens));
+        metrics_completion_tokens += uint64_t(std::max(0, r.completion_tokens));
+        metrics_prefill_s += std::max(0.0, r.prefill_s);
+        metrics_decode_s += std::max(0.0, r.gen_s);
+        metrics_ttft_s += std::max(0.0, r.ttft_s);
+        metrics_last_prompt_tokens = r.prompt_tokens;
+        metrics_last_completion_tokens = r.completion_tokens;
+        metrics_last_prefill_s = r.prefill_s;
+        metrics_last_decode_s = r.gen_s;
+        metrics_last_ttft_s = r.ttft_s;
+    }
+
+    std::string metrics_text() {
+        std::lock_guard<std::mutex> lk(metrics_mtx);
+        double uptime = std::chrono::duration<double>(std::chrono::steady_clock::now() - metrics_started).count();
+        double prefill_rate = metrics_prefill_s > 0.0 ? metrics_prompt_tokens / metrics_prefill_s : 0.0;
+        double decode_rate = metrics_decode_s > 0.0 ? metrics_completion_tokens / metrics_decode_s : 0.0;
+        double last_prefill_rate = metrics_last_prefill_s > 0.0 ? metrics_last_prompt_tokens / metrics_last_prefill_s : 0.0;
+        double last_decode_rate = metrics_last_decode_s > 0.0 ? metrics_last_completion_tokens / metrics_last_decode_s : 0.0;
+        double average_ttft = metrics_requests > 0 ? metrics_ttft_s / metrics_requests : 0.0;
+        bool flash_enabled = !std::getenv("STRIXWIN_OLD_QSA") && !std::getenv("STRIXWIN_OLD_PF_ATTN");
+        std::ostringstream s;
+        s << std::setprecision(8);
+        s << "# HELP strixwin_info Build and model information.\n# TYPE strixwin_info gauge\n"
+          << "strixwin_info{model=\"" << Json::escape_string(args.served_name)
+          << "\",engine=\"strixwin-vulkan\",supports_vision=\"false\"} 1\n"
+          << "# HELP strixwin_requests_total Completed inference requests.\n# TYPE strixwin_requests_total counter\n"
+          << "strixwin_requests_total " << metrics_requests << "\n"
+          << "# HELP strixwin_request_errors_total Inference requests ending with an error.\n# TYPE strixwin_request_errors_total counter\n"
+          << "strixwin_request_errors_total " << metrics_errors << "\n"
+          << "# HELP strixwin_requests_in_flight Requests currently being processed.\n# TYPE strixwin_requests_in_flight gauge\n"
+          << "strixwin_requests_in_flight " << metrics_in_flight << "\n"
+          << "# HELP strixwin_request_finish_total Completed requests by finish reason.\n# TYPE strixwin_request_finish_total counter\n"
+          << "strixwin_request_finish_total{reason=\"stop\"} " << metrics_finish_stop << "\n"
+          << "strixwin_request_finish_total{reason=\"length\"} " << metrics_finish_length << "\n"
+          << "strixwin_request_finish_total{reason=\"cancelled\"} " << metrics_finish_cancelled << "\n"
+          << "# HELP strixwin_prompt_tokens_total Prompt tokens processed.\n# TYPE strixwin_prompt_tokens_total counter\n"
+          << "strixwin_prompt_tokens_total " << metrics_prompt_tokens << "\n"
+          << "# HELP strixwin_completion_tokens_total Completion tokens generated.\n# TYPE strixwin_completion_tokens_total counter\n"
+          << "strixwin_completion_tokens_total " << metrics_completion_tokens << "\n"
+          << "# HELP strixwin_prefill_seconds_total Time spent in prefill.\n# TYPE strixwin_prefill_seconds_total counter\n"
+          << "strixwin_prefill_seconds_total " << metrics_prefill_s << "\n"
+          << "# HELP strixwin_decode_seconds_total Time spent in decode.\n# TYPE strixwin_decode_seconds_total counter\n"
+          << "strixwin_decode_seconds_total " << metrics_decode_s << "\n"
+          << "# HELP strixwin_prefill_tokens_per_second Aggregate prompt tokens per second.\n# TYPE strixwin_prefill_tokens_per_second gauge\n"
+          << "strixwin_prefill_tokens_per_second " << prefill_rate << "\n"
+          << "# HELP strixwin_decode_tokens_per_second Aggregate completion tokens per second.\n# TYPE strixwin_decode_tokens_per_second gauge\n"
+          << "strixwin_decode_tokens_per_second " << decode_rate << "\n"
+          << "# HELP strixwin_last_request_prefill_tokens_per_second Prefill rate of the last completed request.\n# TYPE strixwin_last_request_prefill_tokens_per_second gauge\n"
+          << "strixwin_last_request_prefill_tokens_per_second " << last_prefill_rate << "\n"
+          << "# HELP strixwin_last_request_decode_tokens_per_second Decode rate of the last completed request.\n# TYPE strixwin_last_request_decode_tokens_per_second gauge\n"
+          << "strixwin_last_request_decode_tokens_per_second " << last_decode_rate << "\n"
+          << "# HELP strixwin_time_to_first_token_seconds_total Cumulative time to the first generated token.\n# TYPE strixwin_time_to_first_token_seconds_total counter\n"
+          << "strixwin_time_to_first_token_seconds_total " << metrics_ttft_s << "\n"
+          << "# HELP strixwin_average_time_to_first_token_seconds Average time to the first generated token.\n# TYPE strixwin_average_time_to_first_token_seconds gauge\n"
+          << "strixwin_average_time_to_first_token_seconds " << average_ttft << "\n"
+          << "# HELP strixwin_last_time_to_first_token_seconds Time to the first token for the last completed request.\n# TYPE strixwin_last_time_to_first_token_seconds gauge\n"
+          << "strixwin_last_time_to_first_token_seconds " << metrics_last_ttft_s << "\n"
+          << "# HELP strixwin_flash_attention_enabled Whether online-softmax Vulkan attention is enabled.\n# TYPE strixwin_flash_attention_enabled gauge\n"
+          << "strixwin_flash_attention_enabled " << (flash_enabled ? 1 : 0) << "\n"
+          << "# HELP strixwin_context_length Configured serving context length.\n# TYPE strixwin_context_length gauge\n"
+          << "strixwin_context_length " << args.max_ctx << "\n"
+          << "# HELP strixwin_model_context_length Model maximum context length.\n# TYPE strixwin_model_context_length gauge\n"
+          << "strixwin_model_context_length " << model.cfg.max_position_embeddings << "\n"
+          << "# HELP strixwin_uptime_seconds Server uptime.\n# TYPE strixwin_uptime_seconds gauge\n"
+          << "strixwin_uptime_seconds " << uptime << "\n";
+        return s.str();
+    }
 
     static std::vector<std::string> parse_stop(const Json& body) {
         std::vector<std::string> out;
@@ -140,6 +238,7 @@ struct Engine {
                   bool stream, const std::function<bool(const std::string& content, const std::string& reasoning)>& emit_delta,
                   GenResult& out, std::optional<uint64_t> seed_opt = std::nullopt) {
         (void)stream;
+        InFlightGuard metrics_guard(*this);
         std::lock_guard<std::mutex> lk(mtx);
         std::mt19937_64 local_rng(0);
         std::mt19937_64& active_rng = seed_opt.has_value() ? (local_rng.seed(*seed_opt), local_rng) : rng;
@@ -147,6 +246,7 @@ struct Engine {
 
         bool use_mtp_greedy = (scfg.temperature <= 1e-5 && args.num_draft_tokens > 0 && model.mtp_available());
         auto t0 = std::chrono::steady_clock::now();
+        bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
         if (use_mtp_greedy) {
             model.prepare_mtp_prefill(prompt_ids);
@@ -169,6 +269,10 @@ struct Engine {
         std::string pending_content_bytes, pending_reason_bytes;
 
         auto handle_tok = [&](int64_t tok) -> bool {
+            if (!ttft_recorded) {
+                out.ttft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                ttft_recorded = true;
+            }
             if (is_stop_id(tok)) { out.finish_reason = "stop"; return false; }
             out.completion_tokens++;
             bool cur_is_reasoning = in_reasoning;
@@ -235,6 +339,8 @@ struct Engine {
         if (!tail_r.empty()) { out.reasoning += tail_r; if (emit_delta) emit_delta("", tail_r); }
         if (!tail_c.empty()) { out.content += tail_c; if (emit_delta) emit_delta(tail_c, ""); }
         out.gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        record_metrics(out);
+        metrics_guard.completed = true;
     }
 };
 
@@ -248,11 +354,22 @@ std::vector<ChatMessage> parse_messages(const Json& arr) {
             if (c.is_string()) cm.content = c.as_string();
             else if (c.is_array()) {
                 for (const auto& part : c.arr) {
-                    if (part.is_string()) cm.content += part.as_string();
-                    else if (part.is_object() && part.has("type") && part.at("type").is_string() &&
-                             part.at("type").as_string() == "text" && part.has("text") && part.at("text").is_string())
+                    if (part.is_string()) { cm.content += part.as_string(); continue; }
+                    if (!part.is_object() || !part.has("type") || !part.at("type").is_string())
+                        throw std::runtime_error("Each content part must be a string or an object with a type");
+                    std::string type = part.at("type").as_string();
+                    if (type == "text" && part.has("text") && part.at("text").is_string()) {
                         cm.content += part.at("text").as_string();
+                    } else if (type == "image" || type == "image_url" || type == "video" || type == "video_url") {
+                        throw std::runtime_error("Vision input is not implemented in this strixWin server; send text-only content");
+                    } else if (type == "audio" || type == "audio_url") {
+                        throw std::runtime_error("Audio input is not implemented in this strixWin server; send text-only content");
+                    } else {
+                        throw std::runtime_error("Unsupported content part type: " + type);
+                    }
                 }
+            } else {
+                throw std::runtime_error("Message content must be a string or an array of content parts");
             }
         }
         if (m.has("reasoning_content") && m.at("reasoning_content").is_string()) {
@@ -262,7 +379,23 @@ std::vector<ChatMessage> parse_messages(const Json& arr) {
             cm.reasoning_content = m.at("reasoning").as_string();
             cm.has_reasoning = true;
         }
-        out.push_back(cm);
+        if (m.has("tool_call_id") && m.at("tool_call_id").is_string()) cm.tool_call_id = m.at("tool_call_id").as_string();
+        if (m.has("tool_calls")) {
+            const Json& calls = m.at("tool_calls");
+            if (!calls.is_array()) throw std::runtime_error("tool_calls must be an array");
+            for (const Json& call : calls.arr) {
+                ChatToolCall tc;
+                if (call.has("id") && call.at("id").is_string()) tc.id = call.at("id").as_string();
+                const Json& fn = call.has("function") ? call.at("function") : call;
+                if (fn.has("name") && fn.at("name").is_string()) tc.name = fn.at("name").as_string();
+                if (fn.has("arguments")) {
+                    const Json& arguments = fn.at("arguments");
+                    tc.arguments = arguments.is_string() ? parse_json(arguments.as_string()) : arguments;
+                }
+                cm.tool_calls.push_back(std::move(tc));
+            }
+        }
+        out.push_back(std::move(cm));
     }
     return out;
 }
@@ -349,9 +482,26 @@ int main(int argc, char** argv) {
                     resp.body = "{\"status\":\"ok\",\"model\":\"" + Json::escape_string(args.served_name) + "\",\"engine\":\"strixwin-vulkan\"}";
                     return;
                 }
+                if (req.method == "GET" && req.path == "/metrics") {
+                    resp.content_type = "text/plain; version=0.0.4; charset=utf-8";
+                    resp.body = engine.metrics_text();
+                    return;
+                }
                 if (req.method == "GET" && req.path == "/v1/models") {
-                    resp.body = "{\"object\":\"list\",\"data\":[{\"id\":\"" + Json::escape_string(args.served_name) +
-                                "\",\"object\":\"model\",\"created\":" + std::to_string(epoch_now()) + ",\"owned_by\":\"strixwin\"}]}";
+                    std::ostringstream body_json;
+                    body_json << "{\"object\":\"list\",\"data\":[{\"id\":\"" << Json::escape_string(args.served_name)
+                              << "\",\"object\":\"model\",\"created\":" << epoch_now()
+                              << ",\"owned_by\":\"strixwin\",\"architecture\":\"" << Json::escape_string(model.cfg.architecture)
+                              << "\",\"context_length\":" << args.max_ctx
+                              << ",\"max_model_context_length\":" << model.cfg.max_position_embeddings
+                              << ",\"supports_vision\":false"
+                              << ",\"model_vision_capable\":" << (model.cfg.model_vision_capable ? "true" : "false")
+                              << ",\"model_audio_capable\":" << (model.cfg.model_audio_capable ? "true" : "false")
+                              << ",\"supported_modalities\":[\"text\"]"
+                              << ",\"chat_template\":\"qwen4\""
+                              << ",\"flash_attention\":" << ((!std::getenv("STRIXWIN_OLD_QSA") && !std::getenv("STRIXWIN_OLD_PF_ATTN")) ? "true" : "false")
+                              << ",\"attention_backend\":\"vulkan-online-softmax\"}]}";
+                    resp.body = body_json.str();
                     return;
                 }
                 if (req.method != "POST" || (req.path != "/v1/chat/completions" && req.path != "/v1/completions")) {
@@ -368,14 +518,19 @@ int main(int argc, char** argv) {
                     std::vector<ChatMessage> msgs = parse_messages(body.at("messages"));
                     bool et_set = args.enable_thinking || body.has("enable_thinking");
                     bool et = body.has("enable_thinking") ? body.at("enable_thinking").as_bool() : args.enable_thinking;
+                    bool add_generation_prompt = body.has("add_generation_prompt") ? body.at("add_generation_prompt").as_bool() : true;
+                    bool preserve_thinking = body.has("preserve_thinking") ? body.at("preserve_thinking").as_bool() : true;
                     std::string effort = args.reasoning_effort;
                     if (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").is_object()) {
                         const Json& k = body.at("chat_template_kwargs");
                         if (k.has("enable_thinking")) { et_set = true; et = k.at("enable_thinking").as_bool(); }
                         if (k.has("reasoning_effort")) effort = k.at("reasoning_effort").as_string();
+                        if (k.has("preserve_thinking")) preserve_thinking = k.at("preserve_thinking").as_bool();
+                        if (k.has("add_generation_prompt")) add_generation_prompt = k.at("add_generation_prompt").as_bool();
                     }
                     if (body.has("reasoning_effort")) effort = body.at("reasoning_effort").as_string();
-                    prompt_ids = engine.model.tokenizer().encode_chat(msgs, true, et_set, et, effort, true);
+                    const Json* tools = body.has("tools") ? &body.at("tools") : nullptr;
+                    prompt_ids = engine.model.tokenizer().encode_chat(msgs, add_generation_prompt, et_set, et, effort, preserve_thinking, tools);
                     expect_think = (et || (!et_set && effort != "off")) && effort != "off";
                     if (effort == "off" || (et_set && !et)) expect_think = false;
                 } else {
@@ -402,6 +557,7 @@ int main(int argc, char** argv) {
                     engine.generate(prompt_ids, max_new, scfg, stops, expect_think, false,
                                     nullptr, r, seed_opt);
                     std::cout << "[strixwin] req prompt_tokens=" << r.prompt_tokens << " completion_tokens=" << r.completion_tokens
+                              << " ttft_s=" << r.ttft_s
                               << " prefill_tok_s=" << (r.prefill_s > 0 ? double(r.prompt_tokens) / r.prefill_s : 0.0)
                               << " decode_tok_s=" << (r.gen_s > 0 ? double(r.completion_tokens) / r.gen_s : 0.0)
                               << " finish=" << r.finish_reason << "\n" << std::flush;
@@ -464,6 +620,7 @@ int main(int argc, char** argv) {
                     Engine::GenResult r;
                     engine.generate(prompt_ids, max_new, scfg, stops, expect_think, true, emit_delta, r, seed_opt);
                     std::cout << "[strixwin] stream req prompt_tokens=" << r.prompt_tokens << " completion_tokens=" << r.completion_tokens
+                              << " ttft_s=" << r.ttft_s
                               << " prefill_tok_s=" << (r.prefill_s > 0 ? double(r.prompt_tokens) / r.prefill_s : 0.0)
                               << " decode_tok_s=" << (r.gen_s > 0 ? double(r.completion_tokens) / r.gen_s : 0.0)
                               << " finish=" << r.finish_reason << "\n" << std::flush;

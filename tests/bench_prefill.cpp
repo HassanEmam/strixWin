@@ -40,7 +40,8 @@ int main(int argc, char** argv) {
     try {
         Model model;
         auto t0 = std::chrono::steady_clock::now();
-        model.load(model_dir, tok_dir, pack_dir, 32768, chunk_size, -1);
+        int max_ctx = std::getenv("BENCH_MAX_CTX") ? std::atoi(std::getenv("BENCH_MAX_CTX")) : 32768;
+        model.load(model_dir, tok_dir, pack_dir, max_ctx, chunk_size, -1);
         auto t1 = std::chrono::steady_clock::now();
         std::cout << "[bench_prefill] loaded in " << std::chrono::duration<double>(t1 - t0).count()
                   << " s, chunk_size=" << chunk_size << "\n";
@@ -63,7 +64,8 @@ int main(int argc, char** argv) {
                 model.profile_next_chunk();
             }
             auto tp0 = std::chrono::steady_clock::now();
-            model.forward_chunk(ids, true);
+            if (std::getenv("USE_MTP")) (void)model.generate_greedy(ids, 1, 2);
+            else model.forward_chunk(ids, true);
             auto tp1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(tp1 - tp0).count();
             double toks = double(ids.size()) / sec;
