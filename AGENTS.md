@@ -71,7 +71,9 @@ Layout & pack cache:
   checkpoint default of 2,048; decode is unchanged. This is approximate and off unless explicitly set.
   Sparse selectors at `M>=1024` clear only active history mask words rather than the full configured-context row;
   dense selectors at the same batch threshold likewise fill only active words. Smaller batches retain full-row writes
-  and `STRIXWIN_OLD_QSA_MASK_CLEAR=1` restores the old behavior everywhere.
+  and `STRIXWIN_OLD_QSA_MASK_CLEAR=1` restores the old behavior everywhere. Histogram tie selection uses an ordered
+  subgroup/workgroup prefix scan for `M=64..1023`, or `M>=1024` at 4,096+ blocks; `STRIXWIN_OLD_QSA_TIE_SCAN=1`
+  restores the serial tie loop. Smallest-index tie order and masks are exact.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
   speculative state retention. `/metrics` exposes live active-request and aggregate prefill/decode time, token counts, rates,
   TTFT, and whether flash attention is enabled. The HTTP server uses a
@@ -103,7 +105,9 @@ Layout & pack cache:
   (21.685 vs 21.353 ms at M=2987), and shuffle-based `gr_norm` reduction was slower at decode sizes (10.1 vs 5.2 us).
   Byte-histogram selection in short-context `qsa_select_fast` was slower at small M (0.121 vs 0.103 ms at past=3000),
   so small-M selection retains binary search. Two/four-query histogram scoring, four-token union attention, and deferred
-  final-chunk MTP prefill were also slower and were removed after exactness/performance probes.
+  final-chunk MTP prefill were also slower and were removed after exactness/performance probes. Shared-memory histogram
+  scores were exact but 2.4–4.0x slower at large batches because the 32 KiB score array reduced occupancy. Parallel
+  attention row-max was bit-exact and won isolated timings but regressed 35K MTP end to end and was removed.
   Inline-Hadamard K6 wave GEMV was bit-exact but slower at production K=2048 shapes (+46.4% at N=512, +28.7% at N=8192)
   because every output/K-split workgroup recomputes the transform; its K=256 win has no relevant non-expert consumer.
   The same inline-transform approach at MoE down K=512 was bit-exact but 4.9% slower. Sharing one FP16 conversion across

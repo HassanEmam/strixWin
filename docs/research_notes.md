@@ -387,3 +387,19 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Extended item 39 so large-batch dense selectors also fill only active history words. Small-M direct selector tests retain full-row behavior, and benchmark mask comparison now checks every readable word rather than unused configured-context tail words.
     - Interleaved old/new M=4,096 timing with 4,098-word rows measured **1.110 vs 0.950 ms at 2K**, **1.108 vs 0.905 at 3K**, **1.171 vs 0.996 at 4K**, and **3.939 vs 3.722 at 8K** (16.9%, 22.5%, 17.5%, and 5.8% old/new ratios respectively). SixteenK/32K were neutral. Readable mask differences were zero.
     - A cooled 35,034-token MTP run improved from the sparse-only mask version **35.219 s / 994.8 tok/s** to **33.581 s / 1,043.3 tok/s** (+4.9%), despite **0.61 versus 0.49** average background cores. Top-1 logit remained **18.4748** exactly. This complements the exact early-histogram and reduced-work sustained-prefill changes.
+
+
+41. **Shared-memory histogram score probe (2026-12-26, rejected)**:
+    - `qsa_select_hist_shared` kept the exact FP32 score arithmetic and four-pass histogram but replaced global score scratch with a 32 KiB workgroup array. Readable masks matched exactly. At M=256 it was **2.1–2.4x slower** than global scores across 3K–32K.
+    - At M=4,096, shared/global score time ratios were **3.95x at 2K**, **3.37x at 3K**, **2.69x at 4K**, **3.12x at 8K**, **2.49x at 16K**, and **2.41x at 32K**. Occupancy loss outweighed saved global traffic. The shader and benchmark variant were removed; production remains unchanged.
+
+
+42. **Parallel attention row-max probe (2026-12-26, rejected end to end)**:
+    - An eight-lane-per-row maximum reduction preserved every output bit. Isolated interleaved FP16 attention measured **64.096 vs 61.275 ms average** at 28K history (4.6% faster) and **22.807 vs 22.191 ms** without history (2.8% faster); best-time gains were smaller.
+    - The isolated win did not transfer to production. On the same 35,034-token MTP prompt, pmax measured **34.376 s**, while its matched opt-out measured **33.743 s** with nearly identical background cores (**0.44/0.42**). The serial-max version was also 1.9% faster end to end. The pmax branch, production knob, and benchmark variant were removed.
+
+
+43. **Ordered histogram tie scan (2026-12-26, retained exact kernel win)**:
+    - The serial 256-entry tie loop was replaced by a workgroup-ordered subgroup prefix scan. An initial subgroup-ballot rank implementation missed ties deterministically and was corrected using the same `subgroupShuffleUp` prefix primitive as compact-index expansion. Final random and heavy-integer cases match all readable mask words.
+    - At M=256, prefix tie selection was **12–31% faster** on random scores and **9.6–36% faster** on heavy ties. At M=4,096 it was **5–7% faster at 16K–32K**, but **5% slower at 8K**; smaller batches won throughout. Production enables it for M=64..1023 and for larger batches only at 4,096+ blocks. `STRIXWIN_OLD_QSA_TIE_SCAN=1` opts out.
+    - Matched 35K MTP A/B measured **33.480 s with scan versus 33.539 s without**, with identical logit **18.4748**. This 0.2% difference is noise, so only the exact isolated selector win is claimed, not an end-to-end improvement. `QSA_TIES=1` retains the heavy-tie benchmark mode.
