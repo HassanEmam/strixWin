@@ -68,9 +68,11 @@ Layout & pack cache:
   GDN/PLE state, used attention ranges, logits, and MTP stacks, then prefill only the suffix. Cache mode must match MTP use.
   Attention cache buffers grow with used length and caching is skipped above 16 GiB of attention state to protect large
   contexts from OOM. Request logs and `/metrics` report prefix hits and reused token counts.
-  Small-M non-expert projections at `M=5..15` use `wgemm_wmma_m16` for `K<=512` or narrow `N<=640, K>=2048`: split-K 1/2
-  for K=256/512, split-K 16 for N<=256, and split-K 8 for other narrow shapes. The full-vocabulary head at these M uses
-  `weff_gemv_b8`; other projections retain four-row GEMV. `STRIXWIN_OLD_SMALL_M=1` restores the previous small-M paths.
+  Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16` and `wgemm_wmma_m32` at `M=17..32` for `K<=512`,
+  narrow `N<=640, K>=2048`, or medium `M>=16, K>=4096, N<=2048` shapes. Short/narrow split-K uses 1/2 for K=256/512,
+  16 for N<=256, and 8 for other narrow shapes; medium shapes use regular WMMA. The full-vocabulary head at `M=5..15`
+  uses `weff_gemv_b8`; wide K=2048 and full-vocabulary shapes at M>=16 retain the 128-row WMMA tile. Other M=5..15
+  projections retain four-row GEMV. `STRIXWIN_OLD_SMALL_M=1` restores the previous small-M paths.
   `gdn_chunk` processes 16-token WY chunks at `M>=16` when history
   checkpoints are disabled (`STRIXWIN_OLD_GDN_CHUNK=1` opt out); it clamps `log(exp(g))` input to `1e-30` and requires
   workgroup-wide cooperative-matrix handoffs. All cooperative-matrix pipelines require Vulkan subgroup size 32.
@@ -85,6 +87,7 @@ Layout & pack cache:
   The same inline-transform approach at MoE down K=512 was bit-exact but 4.9% slower. Sharing one FP16 conversion across
   paired prefill projections was neutral (1211.45 vs 1211.81 tok/s) and was removed rather than retained as complexity.
   Direct-global-B 16-row WMMA and broad eight-row GEMV were also slower; eight-row GEMV is retained only for the full-vocabulary head.
+  M=16 wide K=2048 four-row GEMV was slower end to end despite isolated timings and remains on the 128-row WMMA tile.
   Do not reintroduce these without new evidence.
   Independent GDN and attention projections coalesce barriers only at linear boundaries (`STRIXWIN_OLD_BATCH=1` restores
   per-dispatch barriers); internal Hadamard/GEMM/reduction dependencies always retain their barriers. Decode GDN QKV+Z uses

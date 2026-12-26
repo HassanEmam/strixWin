@@ -905,9 +905,12 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
     static const bool old_prefill_gemv = std::getenv("STRIXWIN_OLD_PREFILL_GEMV") != nullptr;
     const bool old_wmma = std::getenv("STRIXWIN_OLD_WMMA") != nullptr;
     const bool old_small = std::getenv("STRIXWIN_OLD_SMALL_M") != nullptr;
-    const bool small_m16 = !old_small && M >= 5u && M < 16u &&
-        (r.K <= 512u || (r.N <= 640u && r.K >= 2048u));
-    if (!old_wmma && !ne_fp16 && (M >= 16u || small_m16) && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u && r.N % 16u == 0u &&
+    const bool small_short = r.K <= 512u || (r.N <= 640u && r.K >= 2048u);
+    const bool small_medium = M >= 16u && M <= 32u && r.K >= 4096u && r.N <= 2048u;
+    const bool small_m16 = !old_small && M >= 5u && M <= 16u && (small_short || small_medium);
+    const bool small_m32 = !old_small && M > 16u && M <= 32u && (small_short || small_medium);
+    const bool small_tile = small_m16 || small_m32;
+    if (!old_wmma && !ne_fp16 && (M >= 16u || small_tile) && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u && r.N % 16u == 0u &&
         in_stride % 8u == 0u && in_stride <= uint32_t(cfg.hc_mult * cfg.hidden_size)) {
         const bool narrow_sk = r.N <= 256u && r.K >= 2048u && r.K % 128u == 0u;
         static const bool old_wmma_sk = std::getenv("STRIXWIN_OLD_WMMA_SK") != nullptr;
@@ -920,13 +923,14 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N;
         p.u[3] = 0; p.u[4] = out_off; p.u[5] = out_stride;
         p.u[6] = r.weff_u32_off; p.u[7] = in_stride; p.u[8] = 8u;
-        if (small_m16) {
-            uint32_t ksplit = r.K <= 256u ? 1u : (r.K <= 512u ? 2u : (r.N <= 256u ? 16u : 8u));
+        if (small_tile) {
+            uint32_t ksplit = !small_short ? 1u : (r.K <= 256u ? 1u : (r.K <= 512u ? 2u : (r.N <= 256u ? 16u : 8u)));
             while (ksplit > 1u && (r.K % ksplit != 0u || (r.K / ksplit) % 32u != 0u)) ksplit >>= 1u;
+            const std::string tile_pipe = small_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16";
             p.u[8] = 0; p.u[9] = ksplit;
             if (ksplit > 1u) {
                 p.u[4] = 0; p.u[5] = r.N;
-                ctx_.record_dispatch("wgemm_wmma_m16", p.u, sizeof(p.u), (r.N + 127u) / 128u, 1, ksplit,
+                ctx_.record_dispatch(tile_pipe, p.u, sizeof(p.u), (r.N + 127u) / 128u, 1, ksplit,
                                      {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0},
                                       {part_scratch_buf_.get(), 0}, {part_scratch_buf_.get(), 0}, {part_scratch_buf_.get(), 0}});
                 P16 dr{};
@@ -934,7 +938,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
                 ctx_.record_dispatch("dense_part_reduce", dr.u, sizeof(dr.u), (r.N + 63u) / 64u, M, 1,
                                      {{part_scratch_buf_.get(), 0}, {out_buf, 0}}, barrier_after);
             } else {
-                ctx_.record_dispatch("wgemm_wmma_m16", p.u, sizeof(p.u), (r.N + 127u) / 128u, 1, 1,
+                ctx_.record_dispatch(tile_pipe, p.u, sizeof(p.u), (r.N + 127u) / 128u, 1, 1,
                                      {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}, {out_buf, 0}, {out_buf, 0}}, barrier_after);
             }
             return;

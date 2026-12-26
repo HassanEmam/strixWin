@@ -20,10 +20,10 @@ int main() try {
     for (uint64_t off = 0; off < maxb; off += fill.size() * 2)
         ctx.upload(*b_w, fill.data(), fill.size() * 2, off);
 
-    auto b_x = ctx.create_buffer(16 * 8192 * 4);
-    std::vector<float> xf(16 * 8192, 0.01f);
+    auto b_x = ctx.create_buffer(32 * 8192 * 4);
+    std::vector<float> xf(32 * 8192, 0.01f);
     ctx.upload(*b_x, xf.data(), xf.size() * 4);
-    auto b_y = ctx.create_buffer(16 * 1024 * 1024);
+    auto b_y = ctx.create_buffer(32 * 1024 * 1024);
 
     // Correctness check on K=2048 N=512 M=3
     {
@@ -68,7 +68,9 @@ int main() try {
         uint32_t mat_u32 = K * N / 2;
         uint32_t ncopy = uint32_t(std::min<uint64_t>(512, (maxb / 4 - mat_u32 - 64) / mat_u32));
         if (ncopy == 0) ncopy = 1;
-        for (uint32_t m : {1u, 2u, 4u, 8u, 12u, 16u}) {
+        std::vector<uint32_t> row_counts = {1u, 2u, 4u, 8u, 12u, 16u};
+        if (std::getenv("WEFF_MID")) row_counts = {16u, 24u, 32u};
+        for (uint32_t m : row_counts) {
             auto one = [&](uint32_t off) {
                 for (uint32_t mb = 0; mb < m; mb += batch) {
                     uint32_t ms = std::min(batch, m - mb);

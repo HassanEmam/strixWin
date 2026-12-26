@@ -98,7 +98,12 @@ int main() try {
         const uint32_t N = std::getenv("WMMA_N") ? uint32_t(std::atoi(std::getenv("WMMA_N"))) : 256u;
         const uint32_t M = std::getenv("WMMA_M") ? uint32_t(std::atoi(std::getenv("WMMA_M"))) : 2987u;
         const bool use_m16 = std::getenv("WMMA_NEW") != nullptr;
-        const uint32_t copies = 16, w_words = K * N / 2u;
+        const bool use_m32 = std::getenv("WMMA_NEW32") != nullptr;
+        const bool use_small = use_m16 || use_m32;
+        const char* m16_name = use_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16";
+        const char* bench_name = use_m32 ? "m32" : (use_m16 ? "m16" : "HC-down");
+        const uint32_t copies = std::max(1u, std::min(16u, uint32_t((256ull * 1024 * 1024) / (uint64_t(K) * N * 2ull))));
+        const uint32_t w_words = K * N / 2u;
         std::vector<uint32_t> wh(size_t(w_words) * copies);
         for (uint32_t i = 0; i < w_words; ++i) {
             uint16_t a = float_to_half(float(int(rng() % 2000) - 1000) * 0.0005f);
@@ -115,7 +120,9 @@ int main() try {
         ctx.upload(*bx, xh.data(), xh.size() * 2ull);
         auto bp = ctx.create_buffer(size_t(16) * M * N * 4ull);
         auto bo = ctx.create_buffer(size_t(M) * N * 4ull);
-        const std::vector<uint32_t> configs = {0u, 1u, 2u, 4u, 8u, 16u};
+        const std::vector<uint32_t> configs = std::getenv("WMMA_CONFIG")
+            ? std::vector<uint32_t>{uint32_t(std::atoi(std::getenv("WMMA_CONFIG")))}
+            : std::vector<uint32_t>{0u, 1u, 2u, 4u, 8u, 16u};
         std::vector<double> best(configs.size(), 1e9);
         std::vector<float> ref;
         auto valid_config = [&](uint32_t ks) { return ks <= 1u || (K % ks == 0u && (K / ks) % 32u == 0u); };
@@ -124,10 +131,10 @@ int main() try {
             P16 p{}; p.u[0] = M; p.u[1] = K; p.u[2] = N; p.u[5] = N;
             p.u[6] = off; p.u[7] = K; p.u[8] = 8u; p.u[9] = ks;
             if (ks == 0u) {
-                ctx.record_dispatch(use_m16 ? "wgemm_wmma_m16" : "wgemm_wmma", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, 1,
+                ctx.record_dispatch(use_small ? m16_name : "wgemm_wmma", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, 1,
                                     {{bx.get(), 0}, {bw.get(), 0}, {bo.get(), 0}, {bo.get(), 0}, {bo.get(), 0}});
             } else {
-                ctx.record_dispatch(use_m16 ? "wgemm_wmma_m16" : "wgemm_wmma_sk", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, ks,
+                ctx.record_dispatch(use_small ? m16_name : "wgemm_wmma_sk", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, ks,
                                     {{bx.get(), 0}, {bw.get(), 0}, {bp.get(), 0}, {bp.get(), 0}, {bp.get(), 0}});
                 P16 dr{}; dr.u[0] = N; dr.u[1] = M; dr.u[4] = N; dr.u[5] = ks;
                 ctx.record_dispatch("dense_part_reduce", dr.u, 64, (N + 63u) / 64u, M, 1,
@@ -160,8 +167,8 @@ int main() try {
             uint32_t ks = configs[ci];
             if (!valid_config(ks)) continue;
             double tf = 2.0 * M * K * N / (best[ci] * 1e-3) / 1e12;
-            if (ks == 0u) std::printf("%s M=%u K=%u N=%u regular: %.3f ms (%.2f TF/s)\n", use_m16 ? "m16" : "HC-down", M, K, N, best[ci], tf);
-            else std::printf("%s M=%u K=%u N=%u split-K=%u: %.3f ms (%.2f TF/s)\n", use_m16 ? "m16" : "HC-down", M, K, N, ks, best[ci], tf);
+            if (ks == 0u) std::printf("%s M=%u K=%u N=%u regular: %.3f ms (%.2f TF/s)\n", bench_name, M, K, N, best[ci], tf);
+            else std::printf("%s M=%u K=%u N=%u split-K=%u: %.3f ms (%.2f TF/s)\n", bench_name, M, K, N, ks, best[ci], tf);
         }
         std::printf("WMMA split-K bench: %s\n", ok ? "PASS" : "FAIL");
         std::fflush(stdout);
@@ -179,16 +186,23 @@ int main() try {
             {2048, 8192, 8}, {2048, 4096, 8}, {4096, 2048, 8}, {2048, 640, 8},
             {512, 2048, 8}, {8192, 256, 8}, {256, 8192, 8},
         };
+        if (std::getenv("WMMA_M32")) shapes = {
+            {2048, 512, 17}, {2048, 512, 24}, {2048, 512, 31}, {2048, 512, 32},
+            {2048, 8192, 24}, {2048, 4096, 24}, {4096, 2048, 24}, {2048, 640, 24},
+            {512, 2048, 24}, {8192, 256, 24}, {256, 8192, 24},
+        };
         auto bx = ctx.create_buffer(3000ull * 8192 * 4);
         auto bo = ctx.create_buffer(3000ull * 24832 * 4);
         struct VCfg { const char* name; uint32_t u8; bool fp16a; };
-        std::vector<VCfg> vc = {{"wgemm_wmma", 0, true}, {"wgemm_wmma", 1, true}, {"wgemm_wmma", 2, true}, {"wgemm_wmma", 4, true}, {"wgemm_wmma", 8, true}, {"wgemm_wmma_m16", 0, true}};
+        std::vector<VCfg> vc = {{"wgemm_wmma", 0, true}, {"wgemm_wmma", 1, true}, {"wgemm_wmma", 2, true}, {"wgemm_wmma", 4, true}, {"wgemm_wmma", 8, true}, {"wgemm_wmma_m16", 0, true}, {"wgemm_wmma_m32", 0, true}};
         for (auto& cfg : vc) {
           const char* gname = cfg.name;
           if (std::getenv("WMMA_ONLY_M16") && std::strstr(gname, "wgemm_wmma_m16") != gname) continue;
+          if (std::getenv("WMMA_ONLY_M32") && std::strcmp(gname, "wgemm_wmma_m32") != 0) continue;
           const char* gname_disp = gname;
         for (auto& s : shapes) {
             if (s.M > 16u && std::strstr(gname, "wgemm_wmma_m16") == gname) continue;
+            if (s.M > 32u && std::strcmp(gname, "wgemm_wmma_m32") == 0) continue;
             uint32_t w_words_per = (s.K * s.N) / 2u;
             uint32_t copies = std::max(1u, std::min(4u, uint32_t((256ull * 1024 * 1024) / std::max<uint32_t>(1u, s.K * s.N * 2ull))));
             std::vector<uint32_t> wh(size_t(w_words_per) * copies);
