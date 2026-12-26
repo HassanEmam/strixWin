@@ -68,8 +68,8 @@ Layout & pack cache:
   GDN/PLE state, used attention ranges, logits, and MTP stacks, then prefill only the suffix. Cache mode must match MTP use.
   Attention cache buffers grow with used length and caching is skipped above 16 GiB of attention state to protect large
   contexts from OOM. Request logs and `/metrics` report prefix hits and reused token counts.
-  Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16` and `wgemm_wmma_m32` at `M=17..32` for `K<=512`,
-  narrow `N<=640, K>=2048`, or medium `M>=16, K>=4096, N<=2048` shapes. Short/narrow split-K uses 1/2 for K=256/512,
+  Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16`, `wgemm_wmma_m32` at `M=17..32`, and
+  `wgemm_wmma_m64` at `M=33..64` for `K<=512`, narrow `N<=640, K>=2048`, or medium `M>=16, K>=4096, N<=2048` shapes. Short/narrow split-K uses 1/2 for K=256/512,
   16 for N<=256, and 8 for other narrow shapes; medium shapes use regular WMMA. The full-vocabulary head at `M=5..15`
   uses `weff_gemv_b8`; wide K=2048 and full-vocabulary shapes at M>=16 retain the 128-row WMMA tile. Other M=5..15
   projections retain four-row GEMV. `STRIXWIN_OLD_SMALL_M=1` restores the previous small-M paths.

@@ -99,9 +99,10 @@ int main() try {
         const uint32_t M = std::getenv("WMMA_M") ? uint32_t(std::atoi(std::getenv("WMMA_M"))) : 2987u;
         const bool use_m16 = std::getenv("WMMA_NEW") != nullptr;
         const bool use_m32 = std::getenv("WMMA_NEW32") != nullptr;
-        const bool use_small = use_m16 || use_m32;
-        const char* m16_name = use_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16";
-        const char* bench_name = use_m32 ? "m32" : (use_m16 ? "m16" : "HC-down");
+        const bool use_m64 = std::getenv("WMMA_NEW64") != nullptr;
+        const bool use_small = use_m16 || use_m32 || use_m64;
+        const char* m16_name = use_m64 ? "wgemm_wmma_m64" : (use_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16");
+        const char* bench_name = use_m64 ? "m64" : (use_m32 ? "m32" : (use_m16 ? "m16" : "HC-down"));
         const uint32_t copies = std::max(1u, std::min(16u, uint32_t((256ull * 1024 * 1024) / (uint64_t(K) * N * 2ull))));
         const uint32_t w_words = K * N / 2u;
         std::vector<uint32_t> wh(size_t(w_words) * copies);
@@ -191,18 +192,26 @@ int main() try {
             {2048, 8192, 24}, {2048, 4096, 24}, {4096, 2048, 24}, {2048, 640, 24},
             {512, 2048, 24}, {8192, 256, 24}, {256, 8192, 24},
         };
+        if (std::getenv("WMMA_M64")) shapes = {
+            {2048, 512, 33}, {2048, 512, 48}, {2048, 512, 63}, {2048, 512, 64},
+            {2048, 8192, 48}, {2048, 4096, 48}, {4096, 2048, 48}, {2048, 640, 48},
+            {512, 2048, 48}, {8192, 256, 48}, {256, 8192, 48},
+        };
         auto bx = ctx.create_buffer(3000ull * 8192 * 4);
         auto bo = ctx.create_buffer(3000ull * 24832 * 4);
         struct VCfg { const char* name; uint32_t u8; bool fp16a; };
-        std::vector<VCfg> vc = {{"wgemm_wmma", 0, true}, {"wgemm_wmma", 1, true}, {"wgemm_wmma", 2, true}, {"wgemm_wmma", 4, true}, {"wgemm_wmma", 8, true}, {"wgemm_wmma_m16", 0, true}, {"wgemm_wmma_m32", 0, true}};
+        std::vector<VCfg> vc = {{"wgemm_wmma", 0, true}, {"wgemm_wmma", 1, true}, {"wgemm_wmma", 2, true}, {"wgemm_wmma", 4, true}, {"wgemm_wmma", 8, true}, {"wgemm_wmma_m16", 0, true}, {"wgemm_wmma_m32", 0, true}, {"wgemm_wmma_m64", 0, true}};
         for (auto& cfg : vc) {
           const char* gname = cfg.name;
           if (std::getenv("WMMA_ONLY_M16") && std::strstr(gname, "wgemm_wmma_m16") != gname) continue;
           if (std::getenv("WMMA_ONLY_M32") && std::strcmp(gname, "wgemm_wmma_m32") != 0) continue;
+          if (std::getenv("WMMA_ONLY_M64") && std::strcmp(gname, "wgemm_wmma_m64") != 0) continue;
+          if (std::getenv("WMMA_ONLY_OLD") && std::strstr(gname, "wgemm_wmma_m") == gname) continue;
           const char* gname_disp = gname;
         for (auto& s : shapes) {
             if (s.M > 16u && std::strstr(gname, "wgemm_wmma_m16") == gname) continue;
             if (s.M > 32u && std::strcmp(gname, "wgemm_wmma_m32") == 0) continue;
+            if (s.M > 64u && std::strcmp(gname, "wgemm_wmma_m64") == 0) continue;
             uint32_t w_words_per = (s.K * s.N) / 2u;
             uint32_t copies = std::max(1u, std::min(4u, uint32_t((256ull * 1024 * 1024) / std::max<uint32_t>(1u, s.K * s.N * 2ull))));
             std::vector<uint32_t> wh(size_t(w_words_per) * copies);

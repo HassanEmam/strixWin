@@ -321,3 +321,9 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - The M=16 path now uses the existing 16-row tile for short-K, narrow, and K>=4096/N<=2048 shapes. M=17..32 uses the 32-row tile for the same regions. Wide K=2048 projections and the full-vocabulary head retain the 128-row tile at M>=16; at M=24 the vocabulary head measured **20.497 ms on the 128-row tile versus 26.109 ms on m32**.
     - An M=16 wide-K=2048 four-row GEMV experiment was rejected despite isolated kernel timings: warm 16-token TTFT regressed to **0.598 s versus 0.269 s baseline**. The rule was removed and the final server was rebuilt and retested.
     - Final matched warm-request TTFT means (optimized versus `STRIXWIN_OLD_SMALL_M=1`): M=16 **0.2139 vs 0.2695 s**, M=24 **0.2592 vs 0.2961 s**, and M=31 **0.2265 vs 0.3251 s**. Generated tokens matched exactly in all cases. The full HTTP suite passed on the retained build.
+
+
+31. **64-row WMMA coverage through M=64 (2026-12-26)**:
+    - `wgemm_wmma_m64` uses eight waves to compute a 64x128 tile, halving per-wave row work versus the 128-row kernel. CPU-relative tests passed at M=33/48/63/64 and all production shapes. At M=48, regular shared gate improved **0.077 to 0.041 ms**, split-K shared gate reached **0.017 ms**, narrow HC-down reached **0.031 ms versus 0.319 ms**, and K=4096/N=2048 improved **0.511 to 0.463 ms**.
+    - Host dispatch retains the 128-row tile for wide K=2048 and full-vocabulary projections; the isolated wide-K m64 margin was too small to adopt without end-to-end evidence. Short/narrow and K>=4096/N<=2048 shapes use m64 at M=33..64.
+    - Two optimized TTFT runs gave warm M=35/M=48/M=63 means of **0.2743/0.2798/0.2921 s** and **0.2488/0.2267/0.2694 s**. Their two-run averages were **6.3%/6.9%/9.6% faster** than the respective 0.2790/0.2721/0.3105 s baseline means. Generated tokens matched exactly in every request. The full HTTP suite passed on the repeated optimized run.

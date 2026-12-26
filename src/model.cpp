@@ -906,10 +906,11 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
     const bool old_wmma = std::getenv("STRIXWIN_OLD_WMMA") != nullptr;
     const bool old_small = std::getenv("STRIXWIN_OLD_SMALL_M") != nullptr;
     const bool small_short = r.K <= 512u || (r.N <= 640u && r.K >= 2048u);
-    const bool small_medium = M >= 16u && M <= 32u && r.K >= 4096u && r.N <= 2048u;
+    const bool small_medium = M >= 16u && M <= 64u && r.K >= 4096u && r.N <= 2048u;
     const bool small_m16 = !old_small && M >= 5u && M <= 16u && (small_short || small_medium);
     const bool small_m32 = !old_small && M > 16u && M <= 32u && (small_short || small_medium);
-    const bool small_tile = small_m16 || small_m32;
+    const bool small_m64 = !old_small && M > 32u && M <= 64u && (small_short || small_medium);
+    const bool small_tile = small_m16 || small_m32 || small_m64;
     if (!old_wmma && !ne_fp16 && (M >= 16u || small_tile) && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u && r.N % 16u == 0u &&
         in_stride % 8u == 0u && in_stride <= uint32_t(cfg.hc_mult * cfg.hidden_size)) {
         const bool narrow_sk = r.N <= 256u && r.K >= 2048u && r.K % 128u == 0u;
@@ -926,7 +927,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         if (small_tile) {
             uint32_t ksplit = !small_short ? 1u : (r.K <= 256u ? 1u : (r.K <= 512u ? 2u : (r.N <= 256u ? 16u : 8u)));
             while (ksplit > 1u && (r.K % ksplit != 0u || (r.K / ksplit) % 32u != 0u)) ksplit >>= 1u;
-            const std::string tile_pipe = small_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16";
+            const std::string tile_pipe = small_m64 ? "wgemm_wmma_m64" : (small_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16");
             p.u[8] = 0; p.u[9] = ksplit;
             if (ksplit > 1u) {
                 p.u[4] = 0; p.u[5] = r.N;

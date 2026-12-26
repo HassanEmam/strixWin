@@ -71,7 +71,7 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_NO_PREFIX_CACHE=1`: disable the default one-entry post-prefill prompt-prefix cache.
   - `STRIXWIN_OLD_GDN_CHUNK=1`: use `gdn_recur_reg` for large prefill chunks instead of the default 16-token WY `gdn_chunk` path.
   - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).
-  - `STRIXWIN_OLD_SMALL_M=1`: disable the `M=5–32` shape-selective 16/32-row WMMA paths and the `M=5–15` eight-row vocabulary-head GEMV.
+  - `STRIXWIN_OLD_SMALL_M=1`: disable the `M=5–64` shape-selective 16/32/64-row WMMA paths and the `M=5–15` eight-row vocabulary-head GEMV.
   - `STRIXWIN_OLD_WMMA_SK=1`: restore fixed split-K 4 for narrow prefill GEMMs instead of the default M-adaptive schedule.
   - `STRIXWIN_OLD_MOE_WMMA=1`: disable the six-kernel grouped MoE WMMA prefill pipeline.
   - `STRIXWIN_OLD_PF_ATTN=1`: use legacy `attn_qsa` for prefill instead of `attn_qsa_pf`.
