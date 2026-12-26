@@ -37,7 +37,8 @@ void main() {
     uint row_word_off = p.u5 + m * p.u4;
 
     if (nb_q <= p.u2) {
-        for (uint w = tid; w < mask_words; w += 256u)
+        uint dense_words = (p.u9 == 0u && p.u0 >= 1024u) ? active_words : mask_words;
+        for (uint w = tid; w < dense_words; w += 256u)
             b2.data[row_word_off + w] = 0xffffffffu;
         return;
     }

@@ -105,9 +105,13 @@ int main() try {
             auto ms = dl(*masks[2], size_t(M) * mw), mo = dl(*masks[3], size_t(M) * mw);
             uint32_t long_diffs = 0;
             uint64_t reference_bits = 0, shared_bits = 0, intersection_bits = 0;
-            for (size_t i = 0; i < mf.size(); ++i) if (mf[i] != ml[i] || ml[i] != mo[i]) ++long_diffs;
             for (uint32_t m = 0; m < M; ++m) {
                 uint32_t avail = std::min((past + m + 1u) / 4u, nb);
+                uint32_t active_words = (avail + 31u) / 32u;
+                for (uint32_t w = 0; w < active_words; ++w) {
+                    size_t i = size_t(m) * mw + w;
+                    if (mf[i] != ml[i] || ml[i] != mo[i]) ++long_diffs;
+                }
                 for (uint32_t j = 0; j < avail; ++j) {
                     bool a = ((mf[size_t(m) * mw + (j >> 5u)] >> (j & 31u)) & 1u) != 0;
                     bool b = ((ms[size_t(m) * mw + (j >> 5u)] >> (j & 31u)) & 1u) != 0;
