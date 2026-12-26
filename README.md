@@ -76,6 +76,7 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_WMMA_SK=1`: restore fixed split-K 4 for narrow prefill GEMMs instead of the default M-adaptive schedule.
   - `STRIXWIN_OLD_MOE_WMMA=1`: disable the six-kernel grouped MoE WMMA prefill pipeline.
   - `STRIXWIN_OLD_PF_ATTN=1`: use legacy `attn_qsa` for prefill instead of `attn_qsa_pf`.
+  - `STRIXWIN_OLD_QSA_H16=1`: disable FP16 K/V mirrors for compact-index prefill attention and restore FP32 gathers. Decode always uses the FP32 cache path.
   - `STRIXWIN_OLD_BATCH=1`: restore barriers after every dispatch instead of coalescing independent GDN/attention projection boundaries.
   - `STRIXWIN_PRIORITY_NORMAL=1`: keep normal process priority. By default `Model::load` sets `ABOVE_NORMAL_PRIORITY_CLASS` on Windows
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).
@@ -149,6 +150,7 @@ Verified results on the GPU free of external model servers:
 | Long prefill `L=35,706`, four-pass QSA histogram | 39.807 s | **34.810 s / 1025.8 tok/s** (**12.6% faster**) | Same top-1 token 22; beyond the old 32K selector limit |
 | Long MTP prefill `L=35,706`, four-pass QSA histogram | 48.815 s | **41.403 s / 862.4 tok/s** (**15.2% faster**) | Same top-1 token 22 |
 | Compact-index `qsa_pf_expand2`, `M=2987` | 0.102 ms | **0.072 ms** (**29.4% faster**) | Exact sorted indices/validity bits; full long-prefill wall time neutral within noise |
+| FP16 K/V compact-index attention, `M=2987`, 28K history | 148.333 ms | **75.919 ms** (**48.8% faster**) | Bit-exact output; short-history kernel **37.985 → 28.420 ms** |
 | Narrow HC-down WMMA, `M=2987` / `M=4096` | 1.029 / 1.336 ms (fixed split-K 4) | **0.986 ms split-K 2 / 1.251 ms regular** | Interleaved rotating-weight benchmark; adaptive schedule |
 | HTTP prefix cache, exact 3,746-token repeat (MTP) | 4.148 s TTFT | **0.0231 s TTFT** | Identical output; 3,759-token prefix+suffix: **4.097 → 0.169 s** |
 | HTTP prefix cache, exact 3,506-token repeat (plain) | 3.927 s TTFT | **0.00559 s TTFT** | Identical output; 3,515-token prefix+suffix: **2.749 → 0.115 s** |

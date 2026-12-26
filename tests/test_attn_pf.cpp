@@ -139,20 +139,27 @@ int main() try {
     for (auto cfg : {std::pair<uint32_t, uint32_t>{1u, 0u}, {2u, 3u}, {33u, 37u}, {129u, 0u}, {256u, 512u}})
         ok = check_case(ctx, cfg.first, cfg.second, rng) && ok;
 
-    uint32_t M = 2987, total = M, pairs = (M+1)/2, mw = (M/CR + 63u)/32u, index_stride = 2u*512u*CR+CR;
+    uint32_t M = 2987, past = std::getenv("ATTN_BENCH_PAST") ? uint32_t(std::atoi(std::getenv("ATTN_BENCH_PAST"))) : 0u;
+    uint32_t total = past + M, pairs = (M+1)/2, mw = (total/CR + 63u)/32u, index_stride = 2u*512u*CR+CR;
     std::vector<uint32_t> q(size_t(M)*NQ*HD), g(size_t(M)*NQ*HD), kc(size_t(total)*NK*HD), vc(size_t(total)*NK*HD), mask(size_t(M)*mw, 0);
     for (auto* v : {&q, &g, &kc, &vc}) for (auto& x : *v) x = fbits(float(int(rng()%2000)-1000)*0.001f);
     for (uint32_t m = 0; m < M; ++m) {
-        uint32_t nbq = (m+1)/CR;
+        uint32_t nbq = (past+m+1)/CR;
         for (uint32_t b = 0; b < 512u && b < nbq; ++b) { uint32_t blk = (b*7919u + m*13u) % nbq; mask[size_t(m)*mw + blk/32u] |= 1u << (blk&31u); }
     }
     auto bq = ctx.create_buffer(q.size()*4), bg = ctx.create_buffer(g.size()*4), bk = ctx.create_buffer(kc.size()*4), bv = ctx.create_buffer(vc.size()*4), bm = ctx.create_buffer(mask.size()*4);
     auto bo_pf = ctx.create_buffer(size_t(M)*NQ*HD*4), bo_new = ctx.create_buffer(size_t(M)*NQ*HD*4);
+    auto bo_h16 = ctx.create_buffer(size_t(M)*NQ*HD*4);
     auto bc = ctx.create_buffer(size_t(pairs)*4), bi = ctx.create_buffer(size_t(pairs)*index_stride*4), bvalid = ctx.create_buffer(size_t(pairs)*index_stride*4);
     auto bd0 = ctx.create_buffer(16), bd1 = ctx.create_buffer(16);
     ctx.upload(*bq, q.data(), q.size()*4); ctx.upload(*bg, g.data(), g.size()*4);
     ctx.upload(*bk, kc.data(), kc.size()*4); ctx.upload(*bv, vc.data(), vc.size()*4); ctx.upload(*bm, mask.data(), mask.size()*4);
-    P16 p{}; p.u[0]=M; p.u[1]=NQ; p.u[2]=NK; p.u[3]=HD; p.u[4]=0; p.u[11]=mw; p.u[12]=1; p.u[13]=CR; p.u[15]=index_stride;
+    std::vector<uint16_t> kc_h(kc.size()), vc_h(vc.size());
+    for (size_t i = 0; i < kc.size(); ++i) kc_h[i] = float_to_half(ufloat(kc[i]));
+    for (size_t i = 0; i < vc.size(); ++i) vc_h[i] = float_to_half(ufloat(vc[i]));
+    auto bkh = ctx.create_buffer(kc_h.size()*2), bvh = ctx.create_buffer(vc_h.size()*2);
+    ctx.upload(*bkh, kc_h.data(), kc_h.size()*2); ctx.upload(*bvh, vc_h.data(), vc_h.size()*2);
+    P16 p{}; p.u[0]=M; p.u[1]=NQ; p.u[2]=NK; p.u[3]=HD; p.u[4]=past; p.u[11]=mw; p.u[12]=1; p.u[13]=CR; p.u[15]=index_stride;
     double best_expand = 1e9;
     for (int t = 0; t < 5; ++t) {
         ctx.run_simple("qsa_pf_expand2", p.u, 64, pairs, 1, 1, {{bm.get(),0},{bm.get(),0},{bm.get(),0},{bm.get(),0},{bm.get(),0},{bm.get(),0},{bc.get(),0},{bi.get(),0},{bvalid.get(),0}});
@@ -165,6 +172,13 @@ int main() try {
         ctx.submit_and_wait();
         best_new = std::min(best_new, ctx.last_gpu_submit_ms/5.0);
     }
+    double best_h16 = 1e9;
+    for (int t = 0; t < 5; ++t) {
+        ctx.begin_commands();
+        for (int i = 0; i < 5; ++i) ctx.record_dispatch("attn_qsa_gqa2_h16_pf", p.u, 64, pairs, NK, 1, {{bq.get(),0},{bg.get(),0},{bkh.get(),0},{bvh.get(),0},{bo_h16.get(),0},{bm.get(),0},{bc.get(),0},{bi.get(),0},{bvalid.get(),0},{bd0.get(),0},{bd1.get(),0}});
+        ctx.submit_and_wait();
+        best_h16 = std::min(best_h16, ctx.last_gpu_submit_ms/5.0);
+    }
     double best_pf = 1e9;
     for (int t = 0; t < 5; ++t) {
         ctx.begin_commands();
@@ -172,12 +186,13 @@ int main() try {
         ctx.submit_and_wait();
         best_pf = std::min(best_pf, ctx.last_gpu_submit_ms/5.0);
     }
-    std::vector<float> pf(size_t(M)*NQ*HD), out(size_t(M)*NQ*HD);
-    ctx.download(*bo_pf, pf.data(), pf.size()*4); ctx.download(*bo_new, out.data(), out.size()*4);
+    std::vector<float> pf(size_t(M)*NQ*HD), out(size_t(M)*NQ*HD), h16out(size_t(M)*NQ*HD);
+    ctx.download(*bo_pf, pf.data(), pf.size()*4); ctx.download(*bo_new, out.data(), out.size()*4); ctx.download(*bo_h16, h16out.data(), h16out.size()*4);
     double out_rel = rel_l2(pf, out);
-    std::printf("M=%u speed: attn_qsa_pf=%.3f ms expand2=%.3f ms attn_qsa_gqa2_pf=%.3f ms (x%.2f, x%.2f with expand) out_rel=%.3e\n",
-                M, best_pf, best_expand, best_new, best_pf/best_new, best_pf/(best_new+best_expand), out_rel);
-    ok = ok && out_rel < 4e-4;
+    bool h16_exact = std::memcmp(out.data(), h16out.data(), out.size()*4) == 0;
+    std::printf("M=%u past=%u speed: attn_qsa_pf=%.3f ms expand2=%.3f ms attn_qsa_gqa2_pf=%.3f ms h16=%.3f ms (x%.2f, x%.2f with expand) out_rel=%.3e h16_bit_exact=%d\n",
+                M, past, best_pf, best_expand, best_new, best_h16, best_pf/best_new, best_pf/(best_new+best_expand), out_rel, h16_exact ? 1 : 0);
+    ok = ok && out_rel < 4e-4 && h16_exact;
     std::printf("test_attn_pf: %s\n", ok ? "PASS" : "FAIL");
     std::fflush(stdout);
     std::_Exit(ok ? 0 : 1);

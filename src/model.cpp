@@ -855,6 +855,10 @@ void Model::allocate_runtime_buffers() {
     for (size_t i = 0; i < num_attn; ++i) {
         attn_states_[i].k_cache = ctx_.create_buffer(size_t(max_ctx_) * cfg.num_kv_heads * cfg.head_dim * 4);
         attn_states_[i].v_cache = ctx_.create_buffer(size_t(max_ctx_) * cfg.num_kv_heads * cfg.head_dim * 4);
+        if (!std::getenv("STRIXWIN_OLD_QSA_H16")) {
+            attn_states_[i].k_cache_h = ctx_.create_buffer(size_t(max_ctx_) * cfg.num_kv_heads * cfg.head_dim * 2);
+            attn_states_[i].v_cache_h = ctx_.create_buffer(size_t(max_ctx_) * cfg.num_kv_heads * cfg.head_dim * 2);
+        }
         attn_states_[i].idx_raw_k = ctx_.create_buffer(size_t(max_ctx_) * cfg.indexer_head_dim * 4);
         attn_states_[i].pooled_keys = ctx_.create_buffer(size_t(max_blocks) * cfg.indexer_head_dim * 4);
         attn_states_[i].pooled_done = 0;
@@ -1518,6 +1522,8 @@ void Model::forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M) {
 void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) {
     const uint32_t D = uint32_t(cfg.hidden_size);
     AttnState& st = attn_states_[attn_slot];
+    static const bool old_pf_attn = std::getenv("STRIXWIN_OLD_PF_ATTN") != nullptr;
+    static const bool old_qsa_gqa = std::getenv("STRIXWIN_OLD_QSA_GQA") != nullptr;
     uint32_t past_len = chunk_past_len_;
     uint32_t total_len = past_len + M;
 
@@ -1548,6 +1554,22 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
                           {vec_buf_.get(), 0}, {vec_buf_.get(), 0}, {q_out_buf_.get(), 0},
                           {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0}, {st.v_cache.get(), 0}});
 
+    static const bool old_qsa = std::getenv("STRIXWIN_OLD_QSA") != nullptr;
+    const bool make_h16 = st.k_cache_h && !old_qsa && !old_pf_attn && !old_qsa_gqa && M >= 9u &&
+                          cfg.head_dim == 256u && cfg.indexer_compress_ratio == 4u &&
+                          uint32_t(cfg.num_q_heads) == 8u * uint32_t(cfg.num_kv_heads);
+    if (make_h16) {
+        P16 hc{};
+        hc.u[0] = M * uint32_t(cfg.num_kv_heads); hc.u[1] = uint32_t(cfg.head_dim);
+        hc.u[2] = past_len * uint32_t(cfg.num_kv_heads) * uint32_t(cfg.head_dim);
+        hc.u[3] = uint32_t(cfg.head_dim); hc.u[4] = uint32_t(cfg.head_dim);
+        uint64_t out_off = uint64_t(past_len) * cfg.num_kv_heads * cfg.head_dim * 2ull;
+        ctx_.record_dispatch("f32_to_f16", hc.u, sizeof(hc.u), 1, hc.u[0], 1,
+                             {{st.k_cache.get(), 0}, {st.k_cache_h.get(), out_off}});
+        ctx_.record_dispatch("f32_to_f16", hc.u, sizeof(hc.u), 1, hc.u[0], 1,
+                             {{st.v_cache.get(), 0}, {st.v_cache_h.get(), out_off}});
+    }
+
     P16 ip{};
     ip.u[0] = M; ip.u[1] = past_len; ip.u[2] = 0; ip.u[3] = w.idx_q_ln_w_off; ip.u[4] = 0;
     ip.u[5] = 0; ip.u[6] = f_to_u(cfg.rms_norm_eps); ip.u[7] = f_to_u(cfg.rope_theta);
@@ -1570,7 +1592,6 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     uint32_t max_blocks = uint32_t(max_ctx_) / cr + 2u;
     uint32_t mask_words = (max_blocks + 31u) / 32u;
     uint32_t block_topk = uint32_t(cfg.indexer_budget) / cr;
-    static const bool old_qsa = std::getenv("STRIXWIN_OLD_QSA") != nullptr;
     bool qsa_fast_cfg = !old_qsa && cfg.indexer_compress_ratio == 4 && cfg.indexer_n_heads == 4 && cfg.indexer_head_dim == 128;
     bool fast_qsa = qsa_fast_cfg && nb_complete <= 8192u;
     static const bool old_qsa_long = std::getenv("STRIXWIN_OLD_QSA_LONG") != nullptr;
@@ -1578,30 +1599,34 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     P16 qs{};
     qs.u[0] = M; qs.u[1] = past_len; qs.u[2] = block_topk; qs.u[3] = mask_words;
     qs.u[4] = mask_words; qs.u[5] = 0; qs.u[6] = 0; qs.u[7] = max_blocks; qs.u[8] = nb_complete;
+    prof_section("qsa_select", [&]() {
     ctx_.record_dispatch(long_qsa ? "qsa_select_long" : (fast_qsa ? "qsa_select_fast" : "qsa_select"), qs.u, sizeof(qs.u), M, 1, 1,
                          {{idx_q_buf_.get(), 0}, {st.pooled_keys.get(), 0},
                           {block_mask_buf_.get(), 0}, {score_scratch_buf_.get(), 0}});
+    });
 
     P16 at{};
     at.u[0] = M; at.u[1] = uint32_t(cfg.num_q_heads); at.u[2] = uint32_t(cfg.num_kv_heads); at.u[3] = uint32_t(cfg.head_dim);
     at.u[4] = past_len; at.u[5] = 0; at.u[6] = 0; at.u[7] = 0; at.u[8] = 0; at.u[9] = 0;
     at.u[10] = 0; at.u[11] = mask_words; at.u[12] = 1;
-    static const bool old_pf_attn = std::getenv("STRIXWIN_OLD_PF_ATTN") != nullptr;
-    static const bool old_qsa_gqa = std::getenv("STRIXWIN_OLD_QSA_GQA") != nullptr;
     if (!old_qsa && !old_pf_attn && M >= 9u && cfg.head_dim == 256u && cfg.indexer_compress_ratio == 4) {
         at.u[13] = uint32_t(cfg.indexer_compress_ratio);
         if (!old_qsa_gqa && uint32_t(cfg.num_q_heads) == 8u * uint32_t(cfg.num_kv_heads)) {
             uint32_t pairs = (M + 1u) / 2u;
             at.u[15] = qsa_pf_index_stride_;
+            prof_section("qsa_expand", [&]() {
             ctx_.record_dispatch("qsa_pf_expand2", at.u, sizeof(at.u), pairs, 1, 1,
                                  {{block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0},
                                   {block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0}, {block_mask_buf_.get(), 0},
                                   {qsa_pf_count_buf_.get(), 0}, {qsa_pf_indices_buf_.get(), 0}, {qsa_pf_valid_buf_.get(), 0}});
-            ctx_.record_dispatch("attn_qsa_gqa2_pf", at.u, sizeof(at.u), pairs, uint32_t(cfg.num_kv_heads), 1,
-                                 {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
-                                  {st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0},
+            });
+            prof_section("qsa_attention", [&]() {
+            ctx_.record_dispatch(make_h16 ? "attn_qsa_gqa2_h16_pf" : "attn_qsa_gqa2_pf", at.u, sizeof(at.u), pairs, uint32_t(cfg.num_kv_heads), 1,
+                                 {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {make_h16 ? st.k_cache_h.get() : st.k_cache.get(), 0},
+                                  {make_h16 ? st.v_cache_h.get() : st.v_cache.get(), 0}, {attn_o_buf_.get(), 0}, {block_mask_buf_.get(), 0},
                                   {qsa_pf_count_buf_.get(), 0}, {qsa_pf_indices_buf_.get(), 0}, {qsa_pf_valid_buf_.get(), 0},
                                   {dummy_buf_.get(), 0}, {dummy_buf_.get(), 0}});
+            });
         } else {
             ctx_.record_dispatch("attn_qsa_pf", at.u, sizeof(at.u), (M + 15u) / 16u, uint32_t(cfg.num_q_heads), 1,
                                  {{q_out_buf_.get(), 0}, {attn_gate_buf_.get(), 0}, {st.k_cache.get(), 0},
@@ -2520,6 +2545,7 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     uint64_t attention_bytes = 0;
     for (const auto& st : attn_states_) {
         attention_bytes += 2ull * pos_ * kv_row_bytes + uint64_t(pos_) * idx_row_bytes;
+        if (st.k_cache_h) attention_bytes += 2ull * pos_ * (kv_row_bytes / 2ull);
         attention_bytes += uint64_t(st.pooled_done) * idx_row_bytes;
     }
     if (attention_bytes > 16ull * 1024ull * 1024ull * 1024ull) {
@@ -2542,6 +2568,10 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     for (size_t i = 0; i < attn_states_.size(); ++i) {
         alloc_attention(prompt_cache_.attn_states[i].k_cache, attn_states_[i].k_cache, uint64_t(pos_) * kv_row_bytes);
         alloc_attention(prompt_cache_.attn_states[i].v_cache, attn_states_[i].v_cache, uint64_t(pos_) * kv_row_bytes);
+        if (attn_states_[i].k_cache_h) {
+            alloc_attention(prompt_cache_.attn_states[i].k_cache_h, attn_states_[i].k_cache_h, uint64_t(pos_) * (kv_row_bytes / 2ull));
+            alloc_attention(prompt_cache_.attn_states[i].v_cache_h, attn_states_[i].v_cache_h, uint64_t(pos_) * (kv_row_bytes / 2ull));
+        }
         alloc_attention(prompt_cache_.attn_states[i].idx_raw_k, attn_states_[i].idx_raw_k, uint64_t(pos_) * idx_row_bytes);
         alloc_attention(prompt_cache_.attn_states[i].pooled_keys, attn_states_[i].pooled_keys,
                         uint64_t(attn_states_[i].pooled_done) * idx_row_bytes);
@@ -2596,7 +2626,7 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
 void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
     PromptCacheState& prompt_cache_ = cache;
     std::vector<VkContext::CopyRegion> copies;
-    copies.reserve(gdn_states_.size() * 2 + attn_states_.size() * 4 + 2);
+    copies.reserve(gdn_states_.size() * 2 + attn_states_.size() * 6 + 2);
     auto add = [&](const std::shared_ptr<GpuBuffer>& live, const std::shared_ptr<GpuBuffer>& cached, uint64_t bytes) {
         if (bytes == 0) return;
         copies.push_back(save ? VkContext::CopyRegion{live.get(), cached.get(), bytes, 0, 0}
@@ -2612,6 +2642,10 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
     for (size_t i = 0; i < attn_states_.size(); ++i) {
         add(attn_states_[i].k_cache, prompt_cache_.attn_states[i].k_cache, len * kv_row_bytes);
         add(attn_states_[i].v_cache, prompt_cache_.attn_states[i].v_cache, len * kv_row_bytes);
+        if (attn_states_[i].k_cache_h) {
+            add(attn_states_[i].k_cache_h, prompt_cache_.attn_states[i].k_cache_h, len * (kv_row_bytes / 2ull));
+            add(attn_states_[i].v_cache_h, prompt_cache_.attn_states[i].v_cache_h, len * (kv_row_bytes / 2ull));
+        }
         add(attn_states_[i].idx_raw_k, prompt_cache_.attn_states[i].idx_raw_k, len * idx_row_bytes);
         uint32_t pooled = save ? attn_states_[i].pooled_done : prompt_cache_.attn_states[i].pooled_done;
         add(attn_states_[i].pooled_keys, prompt_cache_.attn_states[i].pooled_keys, uint64_t(pooled) * idx_row_bytes);

@@ -260,6 +260,8 @@ private:
     struct AttnState {
         std::shared_ptr<GpuBuffer> k_cache;        // [max_ctx * 2 * 256] float
         std::shared_ptr<GpuBuffer> v_cache;
+        std::shared_ptr<GpuBuffer> k_cache_h;      // [max_ctx * 2 * 256] float16 for prefill
+        std::shared_ptr<GpuBuffer> v_cache_h;
         std::shared_ptr<GpuBuffer> idx_raw_k;      // [max_ctx * 128] float
         std::shared_ptr<GpuBuffer> pooled_keys;    // [(max_ctx/4) * 128] float
         uint32_t pooled_done = 0;

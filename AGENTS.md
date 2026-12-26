@@ -58,7 +58,10 @@ Layout & pack cache:
   `qsa_pf_expand2` + `attn_qsa_gqa2_pf`: sorted two-token union indices, per-token validity bits, and eight query heads
   per KV group. Expansion compacts four-token QSA blocks with an ordered workgroup prefix scan instead of scanning one
   token per lane (`STRIXWIN_OLD_QSA_GQA=1` selects the non-overlapping-load `attn_qsa_pf` path; `STRIXWIN_OLD_PF_ATTN=1`
-  opts out of both). All chunks with `M>=9` use this flash/online-softmax path; smaller decode chunks use `attn_qsa_fast`.
+  opts out of both). GQA2 prefill uses FP16 mirrors of the FP32 K/V caches (`attn_qsa_gqa2_h16_pf`) to halve gathered
+  cache traffic with bit-exact output; `STRIXWIN_OLD_QSA_H16=1` restores FP32 gathers and skips the mirrors. The mirrors
+  are included in prompt-prefix save/restore. All chunks with `M>=9` use this flash/online-softmax path; smaller decode
+  chunks use `attn_qsa_fast` and the FP32 caches.
   `qsa_select_fast` retains exact binary-search top-k selection through 8,192 blocks; the four-pass byte histogram was
   slower at short contexts and is used only by `qsa_select_long`. The long path handles contexts beyond 8,192 complete
   QSA blocks using global score scratch and exact four-pass byte-histogram selection with smallest-index ties.
