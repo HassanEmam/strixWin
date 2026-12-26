@@ -69,6 +69,8 @@ Layout & pack cache:
   and reuses its mask for the group; it is not output-equivalent and remains off by default.
   `STRIXWIN_QSA_PREFILL_BUDGET=N` optionally lowers the attention token budget for prefill chunks (`M>=9`) from the
   checkpoint default of 2,048; decode is unchanged. This is approximate and off unless explicitly set.
+  Sparse selectors at `M>=1024` clear only active history mask words rather than the full configured-context row;
+  smaller batches retain full clearing and `STRIXWIN_OLD_QSA_MASK_CLEAR=1` restores the old behavior everywhere.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
   speculative state retention. `/metrics` exposes live active-request and aggregate prefill/decode time, token counts, rates,
   TTFT, and whether flash attention is enabled. The HTTP server uses a

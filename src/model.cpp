@@ -1603,10 +1603,12 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     bool early_hist = M >= 64u && nb_complete > 512u && !old_qsa_early_hist;
     bool long_qsa = qsa_fast_cfg && (nb_complete > 8192u || early_hist) && !old_qsa_long;
     static const bool qsa_share4_env = std::getenv("STRIXWIN_QSA_SHARE4") != nullptr;
+    static const bool old_qsa_mask_clear = std::getenv("STRIXWIN_OLD_QSA_MASK_CLEAR") != nullptr;
     bool share4_qsa = qsa_share4_env && long_qsa && M >= 64u;
     P16 qs{};
     qs.u[0] = M; qs.u[1] = past_len; qs.u[2] = block_topk; qs.u[3] = mask_words;
     qs.u[4] = mask_words; qs.u[5] = 0; qs.u[6] = 0; qs.u[7] = max_blocks; qs.u[8] = nb_complete;
+    qs.u[9] = (old_qsa_mask_clear || M < 1024u) ? 1u : 0u;
     prof_section("qsa_select", [&]() {
     ctx_.record_dispatch(share4_qsa ? "qsa_select_long_share4" : (long_qsa ? "qsa_select_long" : (fast_qsa ? "qsa_select_fast" : "qsa_select")),
                          qs.u, sizeof(qs.u), share4_qsa ? (M + 3u) / 4u : M, 1, 1,

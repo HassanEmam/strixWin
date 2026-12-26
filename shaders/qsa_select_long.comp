@@ -31,6 +31,8 @@ void main() {
     uint m = gl_WorkGroupID.x;
     uint abs_pos = p.u1 + m;
     uint nb_q = (abs_pos + 1u) / 4u;
+    uint avail = min(nb_q, p.u8);
+    uint active_words = (avail + 31u) / 32u;
     uint mask_words = p.u3;
     uint row_word_off = p.u5 + m * p.u4;
 
@@ -40,10 +42,9 @@ void main() {
         return;
     }
 
-    for (uint w = tid; w < mask_words; w += 256u)
+    for (uint w = tid; w < (p.u9 != 0u ? mask_words : active_words); w += 256u)
         b2.data[row_word_off + w] = 0u;
 
-    uint avail = min(nb_q, p.u8);
     uint sel_k = min(min(p.u2, nb_q), avail);
     if (avail == 0u || sel_k == 0u) return;
 
