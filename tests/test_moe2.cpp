@@ -95,7 +95,10 @@ int main() try {
     std::mt19937 rng(321);
 
     const uint32_t D = 2048, K = 2048, inter = 512, top_k = 8;
+    const bool bench_only = std::getenv("MOE_BENCH_ONLY") != nullptr;
+    const uint32_t bench_m = std::getenv("MOE_BENCH_M") ? uint32_t(std::atoi(std::getenv("MOE_BENCH_M"))) : 0u;
     for (uint32_t E : {64u, 256u}) {
+        if (bench_only && E != 256u) continue;
         bool is_bench = (E == 256u);
         std::vector<Exl3Matrix> gm(E), um(E), dm(E);
         std::vector<uint32_t> slab_u32, meta_h(65536, 0);
@@ -199,6 +202,7 @@ int main() try {
         } else {
             for (uint32_t MT : {128u}) {
                 for (uint32_t M : {2987u, 4096u}) {
+                    if (bench_m != 0u && M != bench_m) continue;
                     uint32_t R = M * top_k;
                     auto x = ctx.create_buffer(size_t(M) * D * 4);
                     std::vector<float> xh(size_t(M) * D, 0.001f);

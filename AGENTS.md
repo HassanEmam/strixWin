@@ -88,7 +88,8 @@ Layout & pack cache:
   paired prefill projections was neutral (1211.45 vs 1211.81 tok/s) and was removed rather than retained as complexity.
   Direct-global-B 16-row WMMA and broad eight-row GEMV were also slower; eight-row GEMV is retained only for the full-vocabulary head.
   M=16 wide K=2048 four-row GEMV was slower end to end despite isolated timings and remains on the 128-row WMMA tile.
-  Do not reintroduce these without new evidence.
+  Wave-local MoE epilogue drains, double-buffered MoE A tiles, padded 20-half MoE B tiles, native-FP16 MoE A staging,
+  and QSA exponential reuse were also slower or neutral; none are retained. Do not reintroduce these without new evidence.
   Independent GDN and attention projections coalesce barriers only at linear boundaries (`STRIXWIN_OLD_BATCH=1` restores
   per-dispatch barriers); internal Hadamard/GEMM/reduction dependencies always retain their barriers. Decode GDN QKV+Z uses
   `had_in_pair` + `exl3_gemv_wave_pair_b{3,4,6}` + `sum_had_pair` (independent outputs, second tile stride in `u12`), and
