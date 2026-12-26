@@ -409,3 +409,9 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Extended item 43's validated prefix scan to `qsa_select_long_share4`. Old/new shared masks match exactly in every readable word, so the approximation itself is unchanged.
     - At M=256, shared-mask selector time improved **28–42%** across 3K–32K. At M=4,096 it improved **12.8% at 2K**, **11% at 3K**, **8.4% at 8K**, and **8% at 32K**; 4K was neutral and 16K was mixed. Shared-mask production scanning starts at 2,048 blocks, versus 4,096 for the exact selector.
     - Combined share4/budget-1024 MTP output retained top-1 logit **18.013**. Timing runs were **34.528 s at 0.54 background cores** and **58.541 s at 1.35 cores** with the scan disabled; the second run's contamination makes the end-to-end comparison inconclusive. Only the interleaved kernel win is claimed.
+
+
+45. **Binary-selector and small-M tie scan (2026-12-27, retained exact kernel win)**:
+    - Extended the ordered prefix scan to `qsa_select_fast`. Old/new binary and histogram masks match exactly in random and heavy-tie benchmarks.
+    - Binary-selector timing improved **15–40% at M=1**, **35–44% at M=16**, and **27–42% at M=64**. Small-M long-histogram cases also improved throughout, so binary selection now enables the scan at every eligible M, and long selection enables it for all M<1,024. Existing large-M context thresholds remain unchanged.
+    - The production opt-out is still `STRIXWIN_OLD_QSA_TIE_SCAN=1`. This is claimed as an isolated exact selector improvement; no long-decode throughput gain is quoted without a separate sustained long-context decode A/B.

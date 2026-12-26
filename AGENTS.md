@@ -71,10 +71,10 @@ Layout & pack cache:
   checkpoint default of 2,048; decode is unchanged. This is approximate and off unless explicitly set.
   Sparse selectors at `M>=1024` clear only active history mask words rather than the full configured-context row;
   dense selectors at the same batch threshold likewise fill only active words. Smaller batches retain full-row writes
-  and `STRIXWIN_OLD_QSA_MASK_CLEAR=1` restores the old behavior everywhere. Histogram tie selection uses an ordered
-  subgroup/workgroup prefix scan for `M=64..1023`, or `M>=1024` at 4,096+ blocks (2,048+ blocks for the optional
-  shared-mask selector); `STRIXWIN_OLD_QSA_TIE_SCAN=1` restores the serial tie loop. Smallest-index tie order and masks
-  are exact.
+  and `STRIXWIN_OLD_QSA_MASK_CLEAR=1` restores the old behavior everywhere. Binary and histogram tie selection use an
+  ordered subgroup/workgroup prefix scan. Binary selection enables it at every eligible batch size; histogram selection
+  uses it for `M<1024`, or `M>=1024` at 4,096+ blocks (2,048+ for the optional shared-mask selector).
+  `STRIXWIN_OLD_QSA_TIE_SCAN=1` restores serial tie loops. Smallest-index tie order and masks are exact.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
   speculative state retention. `/metrics` exposes live active-request and aggregate prefill/decode time, token counts, rates,
   TTFT, and whether flash attention is enabled. The HTTP server uses a

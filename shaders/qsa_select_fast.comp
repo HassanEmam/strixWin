@@ -2,6 +2,7 @@
 #include "common.glsl"
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 
 // QSA block top-k selection for indexer_n_heads=4, indexer_head_dim=128, compress_ratio=4.
 // Coalesced uvec4 pooled-key loads (wave per block) + exact binary-search top-k with smallest-index tie-break.
@@ -17,6 +18,9 @@ shared float sh_sc[8192];
 shared uint sh_red[2][8];
 shared uint sh_tflags[256];
 shared uint sh_need[1];
+shared uint sh_wave_count[8];
+shared uint sh_wave_base[8];
+shared uint sh_scan_total[1];
 
 uint sort_u(float s) {
     uint u = floatBitsToUint(s);
@@ -114,22 +118,49 @@ void main() {
             atomicOr(b2.data[row_word_off + (j >> 5u)], 1u << (j & 31u));
     }
 
-    for (uint jb = 0u; jb < avail && need > 0u; jb += 256u) {
-        uint j = jb + tid;
-        sh_tflags[tid] = (j < avail && sort_u(sh_sc[j]) == T) ? 1u : 0u;
-        barrier();
-        if (tid == 0u) {
-            uint used = 0u;
-            for (uint k = 0u; k < 256u; ++k) {
-                if (sh_tflags[k] != 0u && used < need) {
-                    uint jj = jb + k;
-                    atomicOr(b2.data[row_word_off + (jj >> 5u)], 1u << (jj & 31u));
-                    ++used;
-                }
+    if (p.u10 != 0u) {
+        for (uint jb = 0u; jb < avail && need > 0u; jb += 256u) {
+            uint j = jb + tid;
+            bool flag = j < avail && sort_u(sh_sc[j]) == T;
+            uint inclusive = flag ? 1u : 0u;
+            for (uint off = 1u; off < 32u; off <<= 1u) {
+                uint prior = subgroupShuffleUp(inclusive, off);
+                if (lane >= off) inclusive += prior;
             }
-            sh_need[0] = (used < need) ? (need - used) : 0u;
+            if (lane == 31u) sh_wave_count[wave] = inclusive;
+            barrier();
+            if (tid == 0u) {
+                uint running = 0u;
+                for (uint w = 0u; w < 8u; ++w) {
+                    sh_wave_base[w] = running;
+                    running += sh_wave_count[w];
+                }
+                sh_scan_total[0] = running;
+            }
+            barrier();
+            if (flag && sh_wave_base[wave] + inclusive - 1u < need)
+                atomicOr(b2.data[row_word_off + (j >> 5u)], 1u << (j & 31u));
+            need = need > sh_scan_total[0] ? need - sh_scan_total[0] : 0u;
+            barrier();
         }
-        barrier();
-        need = sh_need[0];
+    } else {
+        for (uint jb = 0u; jb < avail && need > 0u; jb += 256u) {
+            uint j = jb + tid;
+            sh_tflags[tid] = (j < avail && sort_u(sh_sc[j]) == T) ? 1u : 0u;
+            barrier();
+            if (tid == 0u) {
+                uint used = 0u;
+                for (uint k = 0u; k < 256u; ++k) {
+                    if (sh_tflags[k] != 0u && used < need) {
+                        uint jj = jb + k;
+                        atomicOr(b2.data[row_word_off + (jj >> 5u)], 1u << (jj & 31u));
+                        ++used;
+                    }
+                }
+                sh_need[0] = (used < need) ? (need - used) : 0u;
+            }
+            barrier();
+            need = sh_need[0];
+        }
     }
 }
