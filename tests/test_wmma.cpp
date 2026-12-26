@@ -94,8 +94,10 @@ int main() try {
     std::mt19937 rng(123);
 
     if (std::getenv("WMMA_SK_BENCH")) {
-        const uint32_t K = 8192, N = 256;
+        const uint32_t K = std::getenv("WMMA_K") ? uint32_t(std::atoi(std::getenv("WMMA_K"))) : 8192u;
+        const uint32_t N = std::getenv("WMMA_N") ? uint32_t(std::atoi(std::getenv("WMMA_N"))) : 256u;
         const uint32_t M = std::getenv("WMMA_M") ? uint32_t(std::atoi(std::getenv("WMMA_M"))) : 2987u;
+        const bool use_m16 = std::getenv("WMMA_NEW") != nullptr;
         const uint32_t copies = 16, w_words = K * N / 2u;
         std::vector<uint32_t> wh(size_t(w_words) * copies);
         for (uint32_t i = 0; i < w_words; ++i) {
@@ -116,15 +118,16 @@ int main() try {
         const std::vector<uint32_t> configs = {0u, 1u, 2u, 4u, 8u, 16u};
         std::vector<double> best(configs.size(), 1e9);
         std::vector<float> ref;
+        auto valid_config = [&](uint32_t ks) { return ks <= 1u || (K % ks == 0u && (K / ks) % 32u == 0u); };
 
         auto record = [&](uint32_t ks, uint32_t off) {
             P16 p{}; p.u[0] = M; p.u[1] = K; p.u[2] = N; p.u[5] = N;
             p.u[6] = off; p.u[7] = K; p.u[8] = 8u; p.u[9] = ks;
             if (ks == 0u) {
-                ctx.record_dispatch("wgemm_wmma", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, 1,
+                ctx.record_dispatch(use_m16 ? "wgemm_wmma_m16" : "wgemm_wmma", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, 1,
                                     {{bx.get(), 0}, {bw.get(), 0}, {bo.get(), 0}, {bo.get(), 0}, {bo.get(), 0}});
             } else {
-                ctx.record_dispatch("wgemm_wmma_sk", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, ks,
+                ctx.record_dispatch(use_m16 ? "wgemm_wmma_m16" : "wgemm_wmma_sk", p.u, 64, (N + 127u) / 128u, (M + 127u) / 128u, ks,
                                     {{bx.get(), 0}, {bw.get(), 0}, {bp.get(), 0}, {bp.get(), 0}, {bp.get(), 0}});
                 P16 dr{}; dr.u[0] = N; dr.u[1] = M; dr.u[4] = N; dr.u[5] = ks;
                 ctx.record_dispatch("dense_part_reduce", dr.u, 64, (N + 63u) / 64u, M, 1,
@@ -133,6 +136,7 @@ int main() try {
         };
         for (size_t ci = 0; ci < configs.size(); ++ci) {
             uint32_t ks = configs[ci];
+            if (!valid_config(ks)) continue;
             ctx.begin_commands(); record(ks, 0); ctx.submit_and_wait();
             std::vector<float> got(size_t(M) * N);
             ctx.download(*bo, got.data(), got.size() * 4ull);
@@ -145,6 +149,7 @@ int main() try {
         for (int rep = 0; rep < 7; ++rep) {
             for (size_t ci = 0; ci < configs.size(); ++ci) {
                 uint32_t ks = configs[ci];
+            if (!valid_config(ks)) continue;
                 ctx.begin_commands();
                 for (uint32_t i = 0; i < 5; ++i) record(ks, ((i + rep) % copies) * w_words);
                 ctx.submit_and_wait();
@@ -153,9 +158,10 @@ int main() try {
         }
         for (size_t ci = 0; ci < configs.size(); ++ci) {
             uint32_t ks = configs[ci];
+            if (!valid_config(ks)) continue;
             double tf = 2.0 * M * K * N / (best[ci] * 1e-3) / 1e12;
-            if (ks == 0u) std::printf("HC-down M=%u regular: %.3f ms (%.2f TF/s)\n", M, best[ci], tf);
-            else std::printf("HC-down M=%u split-K=%u: %.3f ms (%.2f TF/s)\n", M, ks, best[ci], tf);
+            if (ks == 0u) std::printf("%s M=%u K=%u N=%u regular: %.3f ms (%.2f TF/s)\n", use_m16 ? "m16" : "HC-down", M, K, N, best[ci], tf);
+            else std::printf("%s M=%u K=%u N=%u split-K=%u: %.3f ms (%.2f TF/s)\n", use_m16 ? "m16" : "HC-down", M, K, N, ks, best[ci], tf);
         }
         std::printf("WMMA split-K bench: %s\n", ok ? "PASS" : "FAIL");
         std::fflush(stdout);
@@ -168,14 +174,21 @@ int main() try {
             {2048, 8192, 2987}, {2048, 4096, 2987}, {4096, 2048, 2987}, {2048, 512, 2987},
             {2048, 640, 2987}, {512, 2048, 2987}, {8192, 256, 2987}, {256, 8192, 2987}, {2048, 8192, 512},
         };
+        if (std::getenv("WMMA_SMALL")) shapes = {
+            {2048, 512, 5}, {2048, 512, 8}, {2048, 512, 15}, {2048, 512, 16},
+            {2048, 8192, 8}, {2048, 4096, 8}, {4096, 2048, 8}, {2048, 640, 8},
+            {512, 2048, 8}, {8192, 256, 8}, {256, 8192, 8},
+        };
         auto bx = ctx.create_buffer(3000ull * 8192 * 4);
         auto bo = ctx.create_buffer(3000ull * 24832 * 4);
         struct VCfg { const char* name; uint32_t u8; bool fp16a; };
-        std::vector<VCfg> vc = {{"wgemm_wmma", 0, true}, {"wgemm_wmma", 1, true}, {"wgemm_wmma", 2, true}, {"wgemm_wmma", 4, true}, {"wgemm_wmma", 8, true}};
+        std::vector<VCfg> vc = {{"wgemm_wmma", 0, true}, {"wgemm_wmma", 1, true}, {"wgemm_wmma", 2, true}, {"wgemm_wmma", 4, true}, {"wgemm_wmma", 8, true}, {"wgemm_wmma_m16", 0, true}};
         for (auto& cfg : vc) {
           const char* gname = cfg.name;
+          if (std::getenv("WMMA_ONLY_M16") && std::strstr(gname, "wgemm_wmma_m16") != gname) continue;
           const char* gname_disp = gname;
         for (auto& s : shapes) {
+            if (s.M > 16u && std::strstr(gname, "wgemm_wmma_m16") == gname) continue;
             uint32_t w_words_per = (s.K * s.N) / 2u;
             uint32_t copies = std::max(1u, std::min(4u, uint32_t((256ull * 1024 * 1024) / std::max<uint32_t>(1u, s.K * s.N * 2ull))));
             std::vector<uint32_t> wh(size_t(w_words_per) * copies);

@@ -161,6 +161,7 @@ required_metrics = [
     "strixwin_last_request_prefill_tokens_per_second", "strixwin_last_request_decode_tokens_per_second",
     "strixwin_time_to_first_token_seconds_total", "strixwin_average_time_to_first_token_seconds",
     "strixwin_last_time_to_first_token_seconds", "strixwin_flash_attention_enabled",
+    "strixwin_prefix_cache_hits_total", "strixwin_prefix_reused_tokens_total", "strixwin_last_prefix_reused_tokens",
     "strixwin_context_length", "strixwin_model_context_length", "strixwin_uptime_seconds",
 ]
 for name in required_metrics:
@@ -181,6 +182,8 @@ assert metric_value("strixwin_decode_tokens_per_second") > 0, metrics_body
 assert metric_value("strixwin_time_to_first_token_seconds_total") > 0, metrics_body
 assert metric_value("strixwin_last_time_to_first_token_seconds") > 0, metrics_body
 assert metric_value("strixwin_flash_attention_enabled") == 1, metrics_body
+assert metric_value("strixwin_prefix_cache_hits_total") > 0, metrics_body
+assert metric_value("strixwin_prefix_reused_tokens_total") > 0, metrics_body
 assert metric_value("strixwin_model_context_length") == model_info["max_model_context_length"], metrics_body
 print("METRICS OK:", "requests=", metric_value("strixwin_requests_total"),
       "prefill_tok_s=", round(metric_value("strixwin_prefill_tokens_per_second"), 2),

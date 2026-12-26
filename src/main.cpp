@@ -117,6 +117,8 @@ struct Engine {
     uint64_t metrics_requests = 0, metrics_errors = 0, metrics_in_flight = 0;
     uint64_t metrics_finish_stop = 0, metrics_finish_length = 0, metrics_finish_cancelled = 0;
     uint64_t metrics_prompt_tokens = 0, metrics_completion_tokens = 0;
+    uint64_t metrics_prefix_cache_hits = 0, metrics_prefix_reused_tokens = 0;
+    uint32_t metrics_last_prefix_reused_tokens = 0;
     double metrics_prefill_s = 0.0, metrics_decode_s = 0.0, metrics_ttft_s = 0.0;
     double metrics_last_prefill_s = 0.0, metrics_last_decode_s = 0.0, metrics_last_ttft_s = 0.0;
     int metrics_last_prompt_tokens = 0, metrics_last_completion_tokens = 0;
@@ -130,6 +132,7 @@ struct Engine {
         std::string finish_reason = "length";
         int prompt_tokens = 0;
         int completion_tokens = 0;
+        uint32_t prefix_reused_tokens = 0;
         double prefill_s = 0, gen_s = 0, ttft_s = 0;
     };
 
@@ -155,6 +158,9 @@ struct Engine {
         else ++metrics_finish_length;
         metrics_prompt_tokens += uint64_t(std::max(0, r.prompt_tokens));
         metrics_completion_tokens += uint64_t(std::max(0, r.completion_tokens));
+        if (r.prefix_reused_tokens > 0) ++metrics_prefix_cache_hits;
+        metrics_prefix_reused_tokens += r.prefix_reused_tokens;
+        metrics_last_prefix_reused_tokens = r.prefix_reused_tokens;
         metrics_prefill_s += std::max(0.0, r.prefill_s);
         metrics_decode_s += std::max(0.0, r.gen_s);
         metrics_ttft_s += std::max(0.0, r.ttft_s);
@@ -193,6 +199,12 @@ struct Engine {
           << "strixwin_prompt_tokens_total " << metrics_prompt_tokens << "\n"
           << "# HELP strixwin_completion_tokens_total Completion tokens generated.\n# TYPE strixwin_completion_tokens_total counter\n"
           << "strixwin_completion_tokens_total " << metrics_completion_tokens << "\n"
+          << "# HELP strixwin_prefix_cache_hits_total Requests that reused a saved prompt prefix.\n# TYPE strixwin_prefix_cache_hits_total counter\n"
+          << "strixwin_prefix_cache_hits_total " << metrics_prefix_cache_hits << "\n"
+          << "# HELP strixwin_prefix_reused_tokens_total Prompt tokens skipped through prefix-cache restoration.\n# TYPE strixwin_prefix_reused_tokens_total counter\n"
+          << "strixwin_prefix_reused_tokens_total " << metrics_prefix_reused_tokens << "\n"
+          << "# HELP strixwin_last_prefix_reused_tokens Prompt tokens reused by the last request.\n# TYPE strixwin_last_prefix_reused_tokens gauge\n"
+          << "strixwin_last_prefix_reused_tokens " << metrics_last_prefix_reused_tokens << "\n"
           << "# HELP strixwin_prefill_seconds_total Time spent in prefill.\n# TYPE strixwin_prefill_seconds_total counter\n"
           << "strixwin_prefill_seconds_total " << metrics_prefill_s << "\n"
           << "# HELP strixwin_decode_seconds_total Time spent in decode.\n# TYPE strixwin_decode_seconds_total counter\n"
@@ -248,12 +260,10 @@ struct Engine {
         auto t0 = std::chrono::steady_clock::now();
         bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
+        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy);
+        out.prefix_reused_tokens = model.last_prefix_reuse();
         if (use_mtp_greedy) {
-            model.prepare_mtp_prefill(prompt_ids);
             mtp_first_tok = model.mtp_begin_greedy();
-        } else {
-            model.reset_state();
-            model.forward_chunk(prompt_ids, true);
         }
         auto t1 = std::chrono::steady_clock::now();
         out.prefill_s = std::chrono::duration<double>(t1 - t0).count();
@@ -557,6 +567,7 @@ int main(int argc, char** argv) {
                     engine.generate(prompt_ids, max_new, scfg, stops, expect_think, false,
                                     nullptr, r, seed_opt);
                     std::cout << "[strixwin] req prompt_tokens=" << r.prompt_tokens << " completion_tokens=" << r.completion_tokens
+                              << " prefix_reused_tokens=" << r.prefix_reused_tokens
                               << " ttft_s=" << r.ttft_s
                               << " prefill_tok_s=" << (r.prefill_s > 0 ? double(r.prompt_tokens) / r.prefill_s : 0.0)
                               << " decode_tok_s=" << (r.gen_s > 0 ? double(r.completion_tokens) / r.gen_s : 0.0)
@@ -620,6 +631,7 @@ int main(int argc, char** argv) {
                     Engine::GenResult r;
                     engine.generate(prompt_ids, max_new, scfg, stops, expect_think, true, emit_delta, r, seed_opt);
                     std::cout << "[strixwin] stream req prompt_tokens=" << r.prompt_tokens << " completion_tokens=" << r.completion_tokens
+                              << " prefix_reused_tokens=" << r.prefix_reused_tokens
                               << " ttft_s=" << r.ttft_s
                               << " prefill_tok_s=" << (r.prefill_s > 0 ? double(r.prompt_tokens) / r.prefill_s : 0.0)
                               << " decode_tok_s=" << (r.gen_s > 0 ? double(r.completion_tokens) / r.gen_s : 0.0)

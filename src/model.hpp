@@ -174,6 +174,8 @@ public:
     } mtp_stats;
     std::vector<int64_t> last_mtp_round_emitted;
     void prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids);
+    void prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    uint32_t last_prefix_reuse() const { return last_prefix_reuse_; }
     int64_t mtp_begin_greedy();
     std::vector<int64_t> mtp_speculative_round(int num_draft, int eos_token);
     double last_record_s = 0, last_submit_s = 0, last_download_s = 0, last_upload_s = 0;
@@ -262,6 +264,21 @@ private:
         std::shared_ptr<GpuBuffer> pooled_keys;    // [(max_ctx/4) * 128] float
         uint32_t pooled_done = 0;
     };
+    struct PromptCacheState {
+        std::vector<GdnState> gdn_states;
+        std::vector<AttnState> attn_states;
+        std::shared_ptr<GpuBuffer> ple_conv_state, logits;
+        std::vector<int64_t> ids;
+        std::vector<float> last_logits, last_trunk_stacks;
+        uint32_t pos = 0, last_chunk_rows = 0, last_trunk_stack_base = 0, mtp_kv_synced_pos = 0;
+        bool valid = false, use_mtp = false;
+    };
+    PromptCacheState prompt_cache_;
+    uint32_t last_prefix_reuse_ = 0;
+    void save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    size_t restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    void transfer_prompt_cache_state(bool save);
+    void run_mtp_prefill(const std::vector<int64_t>& prompt_ids);
 
     std::unique_ptr<Tokenizer> tok_;
     std::string model_dir_;

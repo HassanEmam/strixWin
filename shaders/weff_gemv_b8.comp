@@ -1,0 +1,77 @@
+#version 460
+#include "common.glsl"
+
+// FP16 effective-weight GEMV for up to eight rows on W_t [N][K].
+layout(set = 0, binding = 0) buffer W4_t { uvec4 data[]; } b0;
+layout(set = 0, binding = 1) buffer X4_t { vec4 data[]; } b1;
+DECL_RW_BUF(2, b2);
+layout(local_size_x = 256) in;
+shared float sh_red[8 * 256];
+
+float dot8(uvec4 a, vec4 x0, vec4 x1) {
+    vec2 w01 = unpackHalf2x16(a.x), w23 = unpackHalf2x16(a.y);
+    float s = x0.x*w01.x + x0.y*w01.y + x0.z*w23.x + x0.w*w23.y;
+    w01 = unpackHalf2x16(a.z); w23 = unpackHalf2x16(a.w);
+    return s + x1.x*w01.x + x1.y*w01.y + x1.z*w23.x + x1.w*w23.y;
+}
+
+#define ACCUM_ROW(ROW, ACC) if (ROW < M) { \
+    uint xv = xoff + ROW * x_stride4; \
+    float s = dot8(wv0, b1.data[xv], b1.data[xv+1u]); \
+    s += dot8(wv1, b1.data[xv+2u], b1.data[xv+3u]); \
+    s += dot8(wv2, b1.data[xv+4u], b1.data[xv+5u]); \
+    s += dot8(wv3, b1.data[xv+6u], b1.data[xv+7u]); \
+    ACC += s; \
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lid = tid & 63u;
+    uint wid = tid >> 6u;
+    uint M = min(p.u0, 8u), K = p.u1, N = p.u2;
+    uint x_stride = p.u7 != 0u ? p.u7 : K;
+    uint x_stride4 = x_stride >> 2u;
+    uint n = gl_WorkGroupID.x * 4u + wid;
+    uint w_vbase = (p.u6 >> 2u) + n * (K >> 3u);
+    uint out_stride = p.u5 != 0u ? p.u5 : N;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    if (n < N) {
+        for (uint k0 = lid * 32u; k0 < K; k0 += 2048u) {
+            uint u4i = w_vbase + (k0 >> 3u);
+            uvec4 wv0 = b0.data[u4i], wv1 = b0.data[u4i+1u];
+            uvec4 wv2 = b0.data[u4i+2u], wv3 = b0.data[u4i+3u];
+            uint xoff = (p.u3 >> 2u) + (k0 >> 2u);
+            ACCUM_ROW(0u, acc0)
+            ACCUM_ROW(1u, acc1)
+            ACCUM_ROW(2u, acc2)
+            ACCUM_ROW(3u, acc3)
+            ACCUM_ROW(4u, acc4)
+            ACCUM_ROW(5u, acc5)
+            ACCUM_ROW(6u, acc6)
+            ACCUM_ROW(7u, acc7)
+        }
+    }
+    sh_red[tid] = acc0; sh_red[256u+tid] = acc1;
+    sh_red[512u+tid] = acc2; sh_red[768u+tid] = acc3;
+    sh_red[1024u+tid] = acc4; sh_red[1280u+tid] = acc5;
+    sh_red[1536u+tid] = acc6; sh_red[1792u+tid] = acc7;
+    barrier();
+    for (uint off = 32u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            sh_red[tid] += sh_red[tid+off];
+            sh_red[256u+tid] += sh_red[256u+tid+off];
+            sh_red[512u+tid] += sh_red[512u+tid+off];
+            sh_red[768u+tid] += sh_red[768u+tid+off];
+            sh_red[1024u+tid] += sh_red[1024u+tid+off];
+            sh_red[1280u+tid] += sh_red[1280u+tid+off];
+            sh_red[1536u+tid] += sh_red[1536u+tid+off];
+            sh_red[1792u+tid] += sh_red[1792u+tid+off];
+        }
+        barrier();
+    }
+    if (lid == 0u && n < N) {
+        for (uint m = 0u; m < M; ++m)
+            b2.data[p.u4 + m*out_stride + n] = floatBitsToUint(sh_red[m*256u+tid]);
+    }
+}

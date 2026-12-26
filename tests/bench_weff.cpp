@@ -1,6 +1,7 @@
 #include "vk_context.hpp"
 #include "half.hpp"
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <vector>
@@ -19,8 +20,8 @@ int main() try {
     for (uint64_t off = 0; off < maxb; off += fill.size() * 2)
         ctx.upload(*b_w, fill.data(), fill.size() * 2, off);
 
-    auto b_x = ctx.create_buffer(8 * 8192 * 4);
-    std::vector<float> xf(8 * 8192, 0.01f);
+    auto b_x = ctx.create_buffer(16 * 8192 * 4);
+    std::vector<float> xf(16 * 8192, 0.01f);
     ctx.upload(*b_x, xf.data(), xf.size() * 4);
     auto b_y = ctx.create_buffer(16 * 1024 * 1024);
 
@@ -42,17 +43,40 @@ int main() try {
         }
         std::cout << "weff_gemv_b4 correctness max diff=" << maxd << "\n";
         if (maxd > 1e-3) return 1;
+        for (uint32_t rows : {5u, 8u, 12u, 15u}) {
+            ctx.begin_commands();
+            for (uint32_t mb = 0; mb < rows; mb += 8u) {
+                p.u[0] = std::min(8u, rows - mb); p.u[3] = mb * K; p.u[4] = mb * N;
+                ctx.record_dispatch("weff_gemv_b8", p.u, 64, (N + 3) / 4, 1, 1, {{bt.get(), 0}, {b_x.get(), 0}, {b_y.get(), 0}});
+            }
+            ctx.submit_and_wait();
+            got.resize(size_t(rows) * N);
+            ctx.download(*b_y, got.data(), got.size() * 4);
+            maxd = 0;
+            for (uint32_t m = 0; m < rows; ++m) for (uint32_t n = 0; n < N; ++n) {
+                float s = 0; for (uint32_t k = 0; k < K; ++k) s += xf[m*K+k] * half_to_float(wt[size_t(n)*K + k]);
+                maxd = std::max(maxd, double(std::abs(s - got[m*N+n])));
+            }
+            std::cout << "weff_gemv_b8 M=" << rows << " correctness max diff=" << maxd << "\n";
+            if (maxd > 1e-3) return 1;
+        }
     }
 
     auto bench = [&](const char* tag, uint32_t K, uint32_t N) {
+        const bool use_b8 = std::getenv("WEFF_B8") != nullptr;
+        const uint32_t batch = use_b8 ? 8u : 4u;
         uint32_t mat_u32 = K * N / 2;
         uint32_t ncopy = uint32_t(std::min<uint64_t>(512, (maxb / 4 - mat_u32 - 64) / mat_u32));
         if (ncopy == 0) ncopy = 1;
-        for (uint32_t m : {1u, 2u, 4u}) {
+        for (uint32_t m : {1u, 2u, 4u, 8u, 12u, 16u}) {
             auto one = [&](uint32_t off) {
-                P16 p{}; p.u[0] = m; p.u[1] = K; p.u[2] = N; p.u[5] = N; p.u[6] = off; p.u[7] = K;
-                ctx.record_dispatch("weff_gemv_b4", p.u, 64, (N + 3) / 4, 1, 1,
-                                    {{b_w.get(), 0}, {b_x.get(), 0}, {b_y.get(), 0}});
+                for (uint32_t mb = 0; mb < m; mb += batch) {
+                    uint32_t ms = std::min(batch, m - mb);
+                    P16 p{}; p.u[0] = ms; p.u[1] = K; p.u[2] = N; p.u[3] = mb * K;
+                    p.u[4] = mb * N; p.u[5] = N; p.u[6] = off; p.u[7] = K;
+                    ctx.record_dispatch(use_b8 ? "weff_gemv_b8" : "weff_gemv_b4", p.u, 64, (N + 3) / 4, 1, 1,
+                                        {{b_w.get(), 0}, {b_x.get(), 0}, {b_y.get(), 0}});
+                }
             };
             ctx.begin_commands(); for (int i = 0; i < 16; ++i) one((uint32_t(i) * 73u % ncopy) * mat_u32); ctx.submit_and_wait();
             auto t0 = std::chrono::steady_clock::now();
@@ -60,7 +84,7 @@ int main() try {
             for (int i = 0; i < 128; ++i) one((uint32_t(i) * 73u % ncopy) * mat_u32);
             ctx.submit_and_wait();
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 128.0;
-            std::cout << "WEFFB4 " << tag << " M=" << m << ": " << ms << " ms ("
+            std::cout << (use_b8 ? "WEFFB8 " : "WEFFB4 ") << tag << " M=" << m << ": " << ms << " ms ("
                       << (double(K)*N*2.0/(ms*1e-3)/1e9) << " GB/s weights)\n" << std::flush;
         }
     };

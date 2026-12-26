@@ -63,7 +63,14 @@ Layout & pack cache:
   slower at short contexts and is used only by `qsa_select_long`. The long path handles contexts beyond 8,192 complete
   QSA blocks using global score scratch and exact four-pass byte-histogram selection with smallest-index ties.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
-  speculative state retention. `/metrics` exposes TTFT and whether flash attention is enabled.
+  speculative state retention. `/metrics` exposes TTFT and whether flash attention is enabled. The HTTP server uses a
+  one-entry post-prefill prefix cache by default (`STRIXWIN_NO_PREFIX_CACHE=1` opt out): exact saved-prefix matches restore
+  GDN/PLE state, used attention ranges, logits, and MTP stacks, then prefill only the suffix. Cache mode must match MTP use.
+  Attention cache buffers grow with used length and caching is skipped above 16 GiB of attention state to protect large
+  contexts from OOM. Request logs and `/metrics` report prefix hits and reused token counts.
+  Small-M non-expert projections at `M=5..15` use `wgemm_wmma_m16` for `K<=512` or narrow `N<=640, K>=2048`: split-K 1/2
+  for K=256/512, split-K 16 for N<=256, and split-K 8 for other narrow shapes. The full-vocabulary head at these M uses
+  `weff_gemv_b8`; other projections retain four-row GEMV. `STRIXWIN_OLD_SMALL_M=1` restores the previous small-M paths.
   `gdn_chunk` processes 16-token WY chunks at `M>=16` when history
   checkpoints are disabled (`STRIXWIN_OLD_GDN_CHUNK=1` opt out); it clamps `log(exp(g))` input to `1e-30` and requires
   workgroup-wide cooperative-matrix handoffs. All cooperative-matrix pipelines require Vulkan subgroup size 32.
@@ -73,6 +80,11 @@ Layout & pack cache:
   trellis/WMMA narrow HC-down was neutral versus FP16 `W_eff`. Four-wave split-K QK in `attn_qsa_gqa2_pf` was slower
   (21.685 vs 21.353 ms at M=2987), and shuffle-based `gr_norm` reduction was slower at decode sizes (10.1 vs 5.2 us).
   Byte-histogram selection in short-context `qsa_select_fast` was also slower (0.121 vs 0.103 ms at past=3000) and was reverted.
+  Inline-Hadamard K6 wave GEMV was bit-exact but slower at production K=2048 shapes (+46.4% at N=512, +28.7% at N=8192)
+  because every output/K-split workgroup recomputes the transform; its K=256 win has no relevant non-expert consumer.
+  The same inline-transform approach at MoE down K=512 was bit-exact but 4.9% slower. Sharing one FP16 conversion across
+  paired prefill projections was neutral (1211.45 vs 1211.81 tok/s) and was removed rather than retained as complexity.
+  Direct-global-B 16-row WMMA and broad eight-row GEMV were also slower; eight-row GEMV is retained only for the full-vocabulary head.
   Do not reintroduce these without new evidence.
   Independent GDN and attention projections coalesce barriers only at linear boundaries (`STRIXWIN_OLD_BATCH=1` restores
   per-dispatch barriers); internal Hadamard/GEMM/reduction dependencies always retain their barriers. Decode GDN QKV+Z uses

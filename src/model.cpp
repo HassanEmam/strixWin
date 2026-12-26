@@ -904,7 +904,10 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
     static const bool ne_trellis = std::getenv("STRIXWIN_EXL3_TRELLIS") != nullptr;
     static const bool old_prefill_gemv = std::getenv("STRIXWIN_OLD_PREFILL_GEMV") != nullptr;
     const bool old_wmma = std::getenv("STRIXWIN_OLD_WMMA") != nullptr;
-    if (!old_wmma && !ne_fp16 && M >= 16u && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u && r.N % 16u == 0u &&
+    const bool old_small = std::getenv("STRIXWIN_OLD_SMALL_M") != nullptr;
+    const bool small_m16 = !old_small && M >= 5u && M < 16u &&
+        (r.K <= 512u || (r.N <= 640u && r.K >= 2048u));
+    if (!old_wmma && !ne_fp16 && (M >= 16u || small_m16) && weff_w_buf_[r.weff_buf] && r.K % 32u == 0u && r.N % 16u == 0u &&
         in_stride % 8u == 0u && in_stride <= uint32_t(cfg.hc_mult * cfg.hidden_size)) {
         const bool narrow_sk = r.N <= 256u && r.K >= 2048u && r.K % 128u == 0u;
         static const bool old_wmma_sk = std::getenv("STRIXWIN_OLD_WMMA_SK") != nullptr;
@@ -917,6 +920,25 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N;
         p.u[3] = 0; p.u[4] = out_off; p.u[5] = out_stride;
         p.u[6] = r.weff_u32_off; p.u[7] = in_stride; p.u[8] = 8u;
+        if (small_m16) {
+            uint32_t ksplit = r.K <= 256u ? 1u : (r.K <= 512u ? 2u : (r.N <= 256u ? 16u : 8u));
+            while (ksplit > 1u && (r.K % ksplit != 0u || (r.K / ksplit) % 32u != 0u)) ksplit >>= 1u;
+            p.u[8] = 0; p.u[9] = ksplit;
+            if (ksplit > 1u) {
+                p.u[4] = 0; p.u[5] = r.N;
+                ctx_.record_dispatch("wgemm_wmma_m16", p.u, sizeof(p.u), (r.N + 127u) / 128u, 1, ksplit,
+                                     {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0},
+                                      {part_scratch_buf_.get(), 0}, {part_scratch_buf_.get(), 0}, {part_scratch_buf_.get(), 0}});
+                P16 dr{};
+                dr.u[0] = r.N; dr.u[1] = M; dr.u[2] = 0; dr.u[3] = out_off; dr.u[4] = out_stride; dr.u[5] = ksplit;
+                ctx_.record_dispatch("dense_part_reduce", dr.u, sizeof(dr.u), (r.N + 63u) / 64u, M, 1,
+                                     {{part_scratch_buf_.get(), 0}, {out_buf, 0}}, barrier_after);
+            } else {
+                ctx_.record_dispatch("wgemm_wmma_m16", p.u, sizeof(p.u), (r.N + 127u) / 128u, 1, 1,
+                                     {{x_fp16_buf_.get(), 0}, {weff_w_buf_[r.weff_buf].get(), 0}, {out_buf, 0}, {out_buf, 0}, {out_buf, 0}}, barrier_after);
+            }
+            return;
+        }
         if (narrow_sk && !regular_narrow) {
             const uint32_t ksplit = (!old_wmma_sk && M >= 2048u) ? 2u : 4u;
             p.u[4] = 0; p.u[5] = r.N; p.u[9] = ksplit;
@@ -973,6 +995,18 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         return;
     }
     if (!ne_trellis && weff_w_buf_[r.weff_buf]) {
+        if (!old_small && M > 4u && M < 16u && r.N == uint32_t(cfg.vocab_size) && r.K % 32u == 0u) {
+            for (uint32_t mb = 0; mb < M; mb += 8u) {
+                uint32_t ms = std::min(8u, M - mb);
+                P16 p{};
+                p.u[0] = ms; p.u[1] = r.K; p.u[2] = r.N;
+                p.u[3] = in_off + mb * in_stride; p.u[4] = out_off + mb * out_stride;
+                p.u[5] = out_stride; p.u[6] = r.weff_u32_off; p.u[7] = in_stride;
+                ctx_.record_dispatch("weff_gemv_b8", p.u, sizeof(p.u), (r.N + 3u) / 4u, 1, 1,
+                                     {{weff_w_buf_[r.weff_buf].get(), 0}, {in_buf, 0}, {out_buf, 0}}, barrier_after);
+            }
+            return;
+        }
         if (M == 1u || M == 2u) {
             P16 p{};
             p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N;
@@ -2414,8 +2448,12 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
 }
 
 void Model::prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
-    auto tp0 = std::chrono::steady_clock::now();
     reset_state();
+    run_mtp_prefill(prompt_ids);
+}
+
+void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
+    auto tp0 = std::chrono::steady_clock::now();
     if (prompt_ids.empty()) return;
     size_t done = 0;
     while (done < prompt_ids.size()) {
@@ -2441,6 +2479,126 @@ void Model::prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
     prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
     gpu_ms_accum = 0.0;
     wall_ms_accum = 0.0;
+}
+
+void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    prompt_cache_.valid = false;
+    auto alloc_like = [&](std::shared_ptr<GpuBuffer>& dst, const std::shared_ptr<GpuBuffer>& src) {
+        if (!dst || dst->size != src->size) dst = ctx_.create_buffer(src->size, true, 0, false);
+    };
+    uint64_t kv_row_bytes = uint64_t(cfg.num_kv_heads) * cfg.head_dim * 4ull;
+    uint64_t idx_row_bytes = uint64_t(cfg.indexer_head_dim) * 4ull;
+    uint64_t attention_bytes = 0;
+    for (const auto& st : attn_states_) {
+        attention_bytes += 2ull * pos_ * kv_row_bytes + uint64_t(pos_) * idx_row_bytes;
+        attention_bytes += uint64_t(st.pooled_done) * idx_row_bytes;
+    }
+    if (attention_bytes > 16ull * 1024ull * 1024ull * 1024ull) {
+        prompt_cache_.ids.clear();
+        return;
+    }
+    auto alloc_attention = [&](std::shared_ptr<GpuBuffer>& dst, const std::shared_ptr<GpuBuffer>& src, uint64_t bytes) {
+        uint64_t required = std::max<uint64_t>(256ull, bytes);
+        if (!dst || dst->size < required) {
+            uint64_t grown = dst ? std::max(required, uint64_t(dst->size) * 2ull) : required;
+            dst = ctx_.create_buffer(std::min<uint64_t>(src->size, grown), true, 0, false);
+        }
+    };
+    prompt_cache_.gdn_states.resize(gdn_states_.size());
+    for (size_t i = 0; i < gdn_states_.size(); ++i) {
+        alloc_like(prompt_cache_.gdn_states[i].conv_state, gdn_states_[i].conv_state);
+        alloc_like(prompt_cache_.gdn_states[i].recur_state, gdn_states_[i].recur_state);
+    }
+    prompt_cache_.attn_states.resize(attn_states_.size());
+    for (size_t i = 0; i < attn_states_.size(); ++i) {
+        alloc_attention(prompt_cache_.attn_states[i].k_cache, attn_states_[i].k_cache, uint64_t(pos_) * kv_row_bytes);
+        alloc_attention(prompt_cache_.attn_states[i].v_cache, attn_states_[i].v_cache, uint64_t(pos_) * kv_row_bytes);
+        alloc_attention(prompt_cache_.attn_states[i].idx_raw_k, attn_states_[i].idx_raw_k, uint64_t(pos_) * idx_row_bytes);
+        alloc_attention(prompt_cache_.attn_states[i].pooled_keys, attn_states_[i].pooled_keys,
+                        uint64_t(attn_states_[i].pooled_done) * idx_row_bytes);
+        prompt_cache_.attn_states[i].pooled_done = attn_states_[i].pooled_done;
+    }
+    if (has_ple_ && ple_conv_state_buf_) alloc_like(prompt_cache_.ple_conv_state, ple_conv_state_buf_);
+    alloc_like(prompt_cache_.logits, logits_buf_);
+    prompt_cache_.pos = pos_;
+    prompt_cache_.last_chunk_rows = last_chunk_rows_;
+    prompt_cache_.last_trunk_stack_base = last_trunk_stack_base_;
+    prompt_cache_.mtp_kv_synced_pos = mtp_kv_synced_pos_;
+    transfer_prompt_cache_state(true);
+    prompt_cache_.ids = prompt_ids;
+    prompt_cache_.last_logits = last_logits_;
+    prompt_cache_.last_trunk_stacks = last_trunk_stacks_;
+    prompt_cache_.use_mtp = use_mtp;
+    prompt_cache_.valid = true;
+}
+
+size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    if (!prompt_cache_.valid || prompt_cache_.use_mtp != use_mtp || prompt_cache_.ids.empty() ||
+        prompt_cache_.ids.size() > prompt_ids.size()) return 0;
+    if (!std::equal(prompt_cache_.ids.begin(), prompt_cache_.ids.end(), prompt_ids.begin())) return 0;
+    transfer_prompt_cache_state(false);
+    pos_ = prompt_cache_.pos;
+    last_chunk_rows_ = prompt_cache_.last_chunk_rows;
+    hist_tokens_ = prompt_cache_.ids;
+    last_logits_ = prompt_cache_.last_logits;
+    last_trunk_stacks_ = prompt_cache_.last_trunk_stacks;
+    last_trunk_stack_base_ = prompt_cache_.last_trunk_stack_base;
+    mtp_kv_synced_pos_ = prompt_cache_.mtp_kv_synced_pos;
+    mtp_pending_tok_ = -1;
+    hc_pending_ = false;
+    hc_pending_sub_out_ = nullptr;
+    for (size_t i = 0; i < attn_states_.size(); ++i)
+        attn_states_[i].pooled_done = prompt_cache_.attn_states[i].pooled_done;
+    gpu_ms_accum = 0.0;
+    wall_ms_accum = 0.0;
+    last_prefix_reuse_ = prompt_cache_.pos;
+    return prompt_cache_.pos;
+}
+
+void Model::transfer_prompt_cache_state(bool save) {
+    std::vector<VkContext::CopyRegion> copies;
+    copies.reserve(gdn_states_.size() * 2 + attn_states_.size() * 4 + 2);
+    auto add = [&](const std::shared_ptr<GpuBuffer>& live, const std::shared_ptr<GpuBuffer>& cached, uint64_t bytes) {
+        if (bytes == 0) return;
+        copies.push_back(save ? VkContext::CopyRegion{live.get(), cached.get(), bytes, 0, 0}
+                              : VkContext::CopyRegion{cached.get(), live.get(), bytes, 0, 0});
+    };
+    for (size_t i = 0; i < gdn_states_.size(); ++i) {
+        add(gdn_states_[i].conv_state, prompt_cache_.gdn_states[i].conv_state, gdn_states_[i].conv_state->size);
+        add(gdn_states_[i].recur_state, prompt_cache_.gdn_states[i].recur_state, gdn_states_[i].recur_state->size);
+    }
+    uint32_t len = save ? pos_ : prompt_cache_.pos;
+    uint64_t kv_row_bytes = uint64_t(cfg.num_kv_heads) * cfg.head_dim * 4ull;
+    uint64_t idx_row_bytes = uint64_t(cfg.indexer_head_dim) * 4ull;
+    for (size_t i = 0; i < attn_states_.size(); ++i) {
+        add(attn_states_[i].k_cache, prompt_cache_.attn_states[i].k_cache, len * kv_row_bytes);
+        add(attn_states_[i].v_cache, prompt_cache_.attn_states[i].v_cache, len * kv_row_bytes);
+        add(attn_states_[i].idx_raw_k, prompt_cache_.attn_states[i].idx_raw_k, len * idx_row_bytes);
+        uint32_t pooled = save ? attn_states_[i].pooled_done : prompt_cache_.attn_states[i].pooled_done;
+        add(attn_states_[i].pooled_keys, prompt_cache_.attn_states[i].pooled_keys, uint64_t(pooled) * idx_row_bytes);
+    }
+    if (has_ple_ && ple_conv_state_buf_)
+        add(ple_conv_state_buf_, prompt_cache_.ple_conv_state, ple_conv_state_buf_->size);
+    add(logits_buf_, prompt_cache_.logits, logits_buf_->size);
+    ctx_.begin_commands();
+    ctx_.record_copy_batch(copies);
+    ctx_.submit_and_wait();
+}
+
+void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    static const bool cache_enabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") == nullptr;
+    last_prefix_reuse_ = 0;
+    if (prompt_ids.empty()) { reset_state(); return; }
+    size_t reused = cache_enabled ? restore_prompt_cache(prompt_ids, use_mtp) : 0;
+    if (reused == 0) {
+        if (use_mtp) prepare_mtp_prefill(prompt_ids);
+        else { reset_state(); forward_chunk(prompt_ids, true); }
+    } else if (reused < prompt_ids.size()) {
+        std::vector<int64_t> suffix(prompt_ids.begin() + std::ptrdiff_t(reused), prompt_ids.end());
+        if (use_mtp) run_mtp_prefill(suffix);
+        else forward_chunk(suffix, true);
+    }
+    if (cache_enabled) save_prompt_cache(prompt_ids, use_mtp);
 }
 
 std::vector<int64_t> Model::generate_greedy(const std::vector<int64_t>& prompt_ids, int max_new_tokens,
