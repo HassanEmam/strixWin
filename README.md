@@ -68,7 +68,8 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_GDN=1`: use legacy `gdn_recur` instead of register-resident `gdn_recur_reg` (A/B knob; default `gdn_recur_reg`).
   - `STRIXWIN_OLD_GDN_CONV=1`: use separate `gdn_conv` + `gdn_recur_reg` instead of the default fused non-history decode path at `M <= 4`.
   - `STRIXWIN_OLD_HC_APPLY_NORM=1`: disable deferred `gr_apply` + next `gr_norm` fusion at `M <= 4`.
-  - `STRIXWIN_NO_PREFIX_CACHE=1`: disable the default one-entry post-prefill prompt-prefix cache.
+  - `STRIXWIN_NO_PREFIX_CACHE=1`: disable the default two-entry LRU post-prefill prompt-prefix cache.
+  - `STRIXWIN_PREFIX_CACHE_ENTRIES`: number of LRU prompt-prefix entries, clamped to 1–4 (default `2`). Each request restores the longest exact saved prefix with a matching MTP mode.
   - `STRIXWIN_OLD_GDN_CHUNK=1`: use `gdn_recur_reg` for large prefill chunks instead of the default 16-token WY `gdn_chunk` path.
   - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).
   - `STRIXWIN_OLD_SMALL_M=1`: disable the `M=5–64` shape-selective 16/32/64-row WMMA paths and the `M=5–15` eight-row vocabulary-head GEMV.
@@ -151,6 +152,7 @@ Verified results on the GPU free of external model servers:
 | Narrow HC-down WMMA, `M=2987` / `M=4096` | 1.029 / 1.336 ms (fixed split-K 4) | **0.986 ms split-K 2 / 1.251 ms regular** | Interleaved rotating-weight benchmark; adaptive schedule |
 | HTTP prefix cache, exact 3,746-token repeat (MTP) | 4.148 s TTFT | **0.0231 s TTFT** | Identical output; 3,759-token prefix+suffix: **4.097 → 0.169 s** |
 | HTTP prefix cache, exact 3,506-token repeat (plain) | 3.927 s TTFT | **0.00559 s TTFT** | Identical output; 3,515-token prefix+suffix: **2.749 → 0.115 s** |
+| Two-entry LRU, 3,098-token `A → B → A` (MTP) | Third request misses with one entry | **0.0235 s TTFT**, all **3,098 tokens reused** | Output identical to cold A; cold requests were 6.10–20.57 s under background load |
 | Peak GPU dedicated memory during load (`PLE` SSD vs VRAM) | 67.67 GB | **25.51 GB** | Measured via GPU Adapter Dedicated Usage counters |
 | Pack load time (`Model::load` from cache) | 68.74 s | **33.74 s** (HTTP `/health` ready in **24.3 s**) | SSD PLE skips reading/uploading 45 GB PLE |
 | PLE SSD gather vs VRAM GPU `ple_gather` | — | **bit-exact** (`ple_emb` 32,768 values and 248,320 logits: `0` bit diffs) | `test_ple_stream` A/B in separate processes |

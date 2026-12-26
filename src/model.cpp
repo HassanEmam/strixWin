@@ -2486,7 +2486,31 @@ void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
     wall_ms_accum = 0.0;
 }
 
+static uint32_t prefix_cache_entries() {
+    const char* env = std::getenv("STRIXWIN_PREFIX_CACHE_ENTRIES");
+    return env ? uint32_t(std::clamp(std::atoi(env), 1, 4)) : 2u;
+}
+
 void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    prompt_caches_.resize(prefix_cache_entries());
+    PromptCacheState* selected = nullptr;
+    for (auto& entry : prompt_caches_) {
+        if (entry.valid && entry.use_mtp == use_mtp && entry.ids == prompt_ids) {
+            selected = &entry;
+            break;
+        }
+    }
+    if (!selected) {
+        for (auto& entry : prompt_caches_) {
+            if (!entry.valid) { selected = &entry; break; }
+        }
+    }
+    if (!selected) {
+        selected = &prompt_caches_.front();
+        for (auto& entry : prompt_caches_)
+            if (entry.last_used < selected->last_used) selected = &entry;
+    }
+    PromptCacheState& prompt_cache_ = *selected;
     prompt_cache_.valid = false;
     auto alloc_like = [&](std::shared_ptr<GpuBuffer>& dst, const std::shared_ptr<GpuBuffer>& src) {
         if (!dst || dst->size != src->size) dst = ctx_.create_buffer(src->size, true, 0, false);
@@ -2529,19 +2553,27 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     prompt_cache_.last_chunk_rows = last_chunk_rows_;
     prompt_cache_.last_trunk_stack_base = last_trunk_stack_base_;
     prompt_cache_.mtp_kv_synced_pos = mtp_kv_synced_pos_;
-    transfer_prompt_cache_state(true);
+    transfer_prompt_cache_state(true, prompt_cache_);
     prompt_cache_.ids = prompt_ids;
     prompt_cache_.last_logits = last_logits_;
     prompt_cache_.last_trunk_stacks = last_trunk_stacks_;
     prompt_cache_.use_mtp = use_mtp;
+    prompt_cache_.last_used = ++prompt_cache_clock_;
     prompt_cache_.valid = true;
 }
 
 size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
-    if (!prompt_cache_.valid || prompt_cache_.use_mtp != use_mtp || prompt_cache_.ids.empty() ||
-        prompt_cache_.ids.size() > prompt_ids.size()) return 0;
-    if (!std::equal(prompt_cache_.ids.begin(), prompt_cache_.ids.end(), prompt_ids.begin())) return 0;
-    transfer_prompt_cache_state(false);
+    prompt_caches_.resize(prefix_cache_entries());
+    PromptCacheState* selected = nullptr;
+    for (auto& entry : prompt_caches_) {
+        if (!entry.valid || entry.use_mtp != use_mtp || entry.ids.empty() || entry.ids.size() > prompt_ids.size()) continue;
+        if (!std::equal(entry.ids.begin(), entry.ids.end(), prompt_ids.begin())) continue;
+        if (!selected || entry.ids.size() > selected->ids.size() ||
+            (entry.ids.size() == selected->ids.size() && entry.last_used > selected->last_used)) selected = &entry;
+    }
+    if (!selected) return 0;
+    PromptCacheState& prompt_cache_ = *selected;
+    transfer_prompt_cache_state(false, prompt_cache_);
     pos_ = prompt_cache_.pos;
     last_chunk_rows_ = prompt_cache_.last_chunk_rows;
     hist_tokens_ = prompt_cache_.ids;
@@ -2557,10 +2589,12 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
     gpu_ms_accum = 0.0;
     wall_ms_accum = 0.0;
     last_prefix_reuse_ = prompt_cache_.pos;
+    prompt_cache_.last_used = ++prompt_cache_clock_;
     return prompt_cache_.pos;
 }
 
-void Model::transfer_prompt_cache_state(bool save) {
+void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
+    PromptCacheState& prompt_cache_ = cache;
     std::vector<VkContext::CopyRegion> copies;
     copies.reserve(gdn_states_.size() * 2 + attn_states_.size() * 4 + 2);
     auto add = [&](const std::shared_ptr<GpuBuffer>& live, const std::shared_ptr<GpuBuffer>& cached, uint64_t bytes) {

@@ -64,8 +64,9 @@ Layout & pack cache:
   QSA blocks using global score scratch and exact four-pass byte-histogram selection with smallest-index ties.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
   speculative state retention. `/metrics` exposes TTFT and whether flash attention is enabled. The HTTP server uses a
-  one-entry post-prefill prefix cache by default (`STRIXWIN_NO_PREFIX_CACHE=1` opt out): exact saved-prefix matches restore
-  GDN/PLE state, used attention ranges, logits, and MTP stacks, then prefill only the suffix. Cache mode must match MTP use.
+  two-entry LRU post-prefill prefix cache by default (`STRIXWIN_PREFIX_CACHE_ENTRIES=1..4`, default 2;
+  `STRIXWIN_NO_PREFIX_CACHE=1` opt out): the longest exact saved-prefix match restores GDN/PLE state, used attention ranges,
+  logits, and MTP stacks, then prefill only the suffix. Cache mode must match MTP use.
   Attention cache buffers grow with used length and caching is skipped above 16 GiB of attention state to protect large
   contexts from OOM. Request logs and `/metrics` report prefix hits and reused token counts.
   Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16`, `wgemm_wmma_m32` at `M=17..32`, and

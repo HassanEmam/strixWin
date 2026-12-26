@@ -271,13 +271,15 @@ private:
         std::vector<int64_t> ids;
         std::vector<float> last_logits, last_trunk_stacks;
         uint32_t pos = 0, last_chunk_rows = 0, last_trunk_stack_base = 0, mtp_kv_synced_pos = 0;
+        uint64_t last_used = 0;
         bool valid = false, use_mtp = false;
     };
-    PromptCacheState prompt_cache_;
+    std::vector<PromptCacheState> prompt_caches_;
+    uint64_t prompt_cache_clock_ = 0;
     uint32_t last_prefix_reuse_ = 0;
     void save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
     size_t restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
-    void transfer_prompt_cache_state(bool save);
+    void transfer_prompt_cache_state(bool save, PromptCacheState& cache);
     void run_mtp_prefill(const std::vector<int64_t>& prompt_ids);
 
     std::unique_ptr<Tokenizer> tok_;

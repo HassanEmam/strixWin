@@ -151,6 +151,22 @@ for t in ths: t.join()
 assert not errs, errs
 print("CONCURRENT 2-client requests OK")
 
+cache_a = {"model": "cyber-frost", "prompt": "Prefix cache regression A: alpha unique suffix.", "temperature": 0, "max_tokens": 1}
+cache_b = {"model": "cyber-frost", "prompt": "Prefix cache regression B: beta unrelated prompt.", "temperature": 0, "max_tokens": 1}
+_, cache_a1_body, _ = req("POST", "/v1/completions", cache_a)
+cache_a1 = json.loads(cache_a1_body)
+_, _, _ = req("POST", "/v1/completions", cache_b)
+_, cache_a2_body, _ = req("POST", "/v1/completions", cache_a)
+cache_a2 = json.loads(cache_a2_body)
+_, cache_metrics, _ = req("GET", "/metrics")
+last_reused = None
+for line in cache_metrics.splitlines():
+    if line.startswith("strixwin_last_prefix_reused_tokens "):
+        last_reused = int(float(line.rsplit(" ", 1)[1]))
+assert last_reused == cache_a1["usage"]["prompt_tokens"], (last_reused, cache_a1["usage"], cache_metrics)
+assert cache_a2["choices"][0]["text"] == cache_a1["choices"][0]["text"], (cache_a1, cache_a2)
+print("PREFIX CACHE A-B-A LRU OK:", last_reused, "tokens reused")
+
 st, metrics_body, metrics_headers = req("GET", "/metrics")
 assert st == 200 and metrics_headers.get("Content-Type", "").startswith("text/plain"), metrics_headers
 required_metrics = [
