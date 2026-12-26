@@ -155,12 +155,13 @@ public:
 
     // Forward a chunk of token ids starting at current pos_, updating recurrent/KV states.
     // If compute_logits is true, computes logits for the last token of the chunk into last_logits().
-    void forward_chunk(const std::vector<int64_t>& ids, bool compute_logits);
+    void forward_chunk(const std::vector<int64_t>& ids, bool compute_logits, bool download_logits = true,
+                       bool gpu_argmax = false);
     void forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk, bool download_logits = true);
     int64_t last_argmax_gpu();
     int64_t forward_chunk_argmax_gpu(const std::vector<int64_t>& ids);
     void run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows = false,
-                       bool download_logits = true);
+                       bool download_logits = true, bool gpu_argmax = false);
     const std::vector<float>& last_logits() const { return last_logits_; }
     std::vector<float> last_chunk_all_logits_;
 
@@ -174,7 +175,11 @@ public:
     } mtp_stats;
     std::vector<int64_t> last_mtp_round_emitted;
     void prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids);
-    void prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    void prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp, bool save_cache = true,
+                                bool host_logits = true);
+    void save_prompt_prefix_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    void ensure_last_logits();
+    void save_generation_cache(bool use_mtp);
     uint32_t last_prefix_reuse() const { return last_prefix_reuse_; }
     int64_t mtp_begin_greedy();
     std::vector<int64_t> mtp_speculative_round(int num_draft, int eos_token);
@@ -225,6 +230,7 @@ private:
     void forward_gdn(const BlockWeights& w, uint32_t gdn_slot, uint32_t M);
     void forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M);
     void forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M);
+    void gather_ple_embeddings(uint32_t M);
     void forward_ple(uint32_t M);
 
     // MTP helpers (has_mtp_)
@@ -265,6 +271,7 @@ private:
         std::shared_ptr<GpuBuffer> idx_raw_k;      // [max_ctx * 128] float
         std::shared_ptr<GpuBuffer> pooled_keys;    // [(max_ctx/4) * 128] float
         uint32_t pooled_done = 0;
+        uint32_t kv_h16_done = 0;                  // positions [0, kv_h16_done) have valid FP16 K/V mirrors
     };
     struct PromptCacheState {
         std::vector<GdnState> gdn_states;
@@ -274,6 +281,7 @@ private:
         std::vector<float> last_logits, last_trunk_stacks;
         uint32_t pos = 0, last_chunk_rows = 0, last_trunk_stack_base = 0, mtp_kv_synced_pos = 0;
         uint64_t last_used = 0;
+        uint64_t attention_bytes = 0;
         bool valid = false, use_mtp = false;
     };
     std::vector<PromptCacheState> prompt_caches_;
@@ -281,8 +289,13 @@ private:
     uint32_t last_prefix_reuse_ = 0;
     void save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
     size_t restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    bool live_prefix_match(const std::vector<int64_t>& prompt_ids, bool use_mtp) const;
     void transfer_prompt_cache_state(bool save, PromptCacheState& cache);
-    void run_mtp_prefill(const std::vector<int64_t>& prompt_ids);
+    void convert_kv_h16_range(AttnState& st, uint32_t from_pos, uint32_t to_pos);
+    void refresh_kv_h16_mirrors();
+    void run_mtp_prefill(const std::vector<int64_t>& prompt_ids, bool host_logits = true);
+    bool live_session_ = false;
+    bool live_use_mtp_ = false;
 
     std::unique_ptr<Tokenizer> tok_;
     std::string model_dir_;
@@ -307,6 +320,9 @@ private:
     std::array<uint64_t, 14> ple_chunk_file_off_{};
     std::vector<uint32_t> last_ngram_rows_;
     std::vector<float> ple_host_stage_;
+    bool ple_host_gathered_ = false;
+    bool last_logits_ready_ = false;
+    bool gpu_argmax_ready_ = false;
     uint32_t ple_chunk_rows_ = 12500280;
     uint32_t ple_max_valid_row_ = 0;
 

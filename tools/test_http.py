@@ -11,6 +11,13 @@ def req(method, path, payload=None, timeout=180):
     with urllib.request.urlopen(r, timeout=timeout) as resp:
         return resp.status, resp.read().decode("utf-8"), resp.headers
 
+def metric_from(body, name):
+    prefix = name + " "
+    for line in body.splitlines():
+        if line.startswith(prefix):
+            return float(line.rsplit(" ", 1)[1])
+    raise AssertionError(name)
+
 # Wait for health
 t0 = time.time()
 while True:
@@ -151,6 +158,46 @@ for t in ths: t.join()
 assert not errs, errs
 print("CONCURRENT 2-client requests OK")
 
+_, metrics_before_live, _ = req("GET", "/metrics")
+live_payload = dict(chat_payload)
+live_payload["messages"] = [{"role": "user", "content": "Count from 1 to 30, separating each number with a comma."}]
+live_payload["enable_thinking"] = False
+live_payload["stream"] = True
+live_payload["max_tokens"] = 64
+live_errors = []
+def live_worker():
+    try:
+        st, b, _ = req("POST", "/v1/chat/completions", live_payload)
+        assert st == 200 and "data: [DONE]" in b
+    except Exception as e:
+        live_errors.append(e)
+live_thread = threading.Thread(target=live_worker)
+live_thread.start()
+live_decode_samples = []
+live_prefill_seen = False
+while live_thread.is_alive():
+    _, live_metrics, _ = req("GET", "/metrics", timeout=10)
+    if metric_from(live_metrics, "strixwin_active_request") == 1:
+        if metric_from(live_metrics, "strixwin_active_request_decoding") == 1:
+            active_completion = metric_from(live_metrics, "strixwin_active_request_completion_tokens")
+            if active_completion > 0:
+                live_decode_samples.append((active_completion,
+                    metric_from(live_metrics, "strixwin_completion_tokens_total"),
+                    metric_from(live_metrics, "strixwin_active_request_decode_seconds")))
+        elif metric_from(live_metrics, "strixwin_active_request_prefill_seconds") > 0:
+            live_prefill_seen = True
+    time.sleep(0.02)
+live_thread.join()
+assert not live_errors, live_errors
+assert live_decode_samples, "No live decode metrics observed"
+assert live_decode_samples[-1][1] > metric_from(metrics_before_live, "strixwin_completion_tokens_total")
+assert live_decode_samples[-1][2] > 0
+_, metrics_after_live, _ = req("GET", "/metrics")
+assert metric_from(metrics_after_live, "strixwin_active_request") == 0
+assert metric_from(metrics_after_live, "strixwin_completion_tokens_total") >= live_decode_samples[-1][1]
+print("LIVE METRICS OK:", "prefill_seen=", live_prefill_seen,
+      "active_completion_samples=", [int(s[0]) for s in live_decode_samples[:8]])
+
 cache_a = {"model": "cyber-frost", "prompt": "Prefix cache regression A: alpha unique suffix.", "temperature": 0, "max_tokens": 1}
 cache_b = {"model": "cyber-frost", "prompt": "Prefix cache regression B: beta unrelated prompt.", "temperature": 0, "max_tokens": 1}
 _, cache_a1_body, _ = req("POST", "/v1/completions", cache_a)
@@ -178,16 +225,18 @@ required_metrics = [
     "strixwin_time_to_first_token_seconds_total", "strixwin_average_time_to_first_token_seconds",
     "strixwin_last_time_to_first_token_seconds", "strixwin_flash_attention_enabled",
     "strixwin_prefix_cache_hits_total", "strixwin_prefix_reused_tokens_total", "strixwin_last_prefix_reused_tokens",
+    "strixwin_active_request", "strixwin_active_request_decoding", "strixwin_active_request_elapsed_seconds",
+    "strixwin_active_request_prompt_tokens", "strixwin_active_request_completion_tokens",
+    "strixwin_active_request_prefix_reused_tokens", "strixwin_active_request_prefill_seconds",
+    "strixwin_active_request_decode_seconds", "strixwin_active_request_prefill_tokens_per_second",
+    "strixwin_active_request_decode_tokens_per_second", "strixwin_active_request_time_to_first_token_seconds",
     "strixwin_context_length", "strixwin_model_context_length", "strixwin_uptime_seconds",
 ]
 for name in required_metrics:
     assert any(line.startswith(name + " ") for line in metrics_body.splitlines()), name
 
 def metric_value(name):
-    for line in metrics_body.splitlines():
-        if line.startswith(name + " "):
-            return float(line.rsplit(" ", 1)[1])
-    raise AssertionError(name)
+    return metric_from(metrics_body, name)
 
 assert metric_value("strixwin_requests_total") >= 9, metrics_body
 assert metric_value("strixwin_requests_in_flight") == 0, metrics_body

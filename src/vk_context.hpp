@@ -1,8 +1,10 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -58,7 +60,17 @@ public:
     void fill_zero(GpuBuffer& dst);
 
     void ensure_pipelines_and_sets();
+    void precreate_pipelines();
 
+    void record_dispatch(const char* pipeline_name, const void* push_data, uint32_t push_size,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         std::initializer_list<BufferBinding> bindings, bool barrier_after = true);
+    void record_dispatch(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         std::initializer_list<BufferBinding> bindings, bool barrier_after = true);
+    void record_dispatch(const char* pipeline_name, const void* push_data, uint32_t push_size,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         const std::vector<BufferBinding>& bindings, bool barrier_after = true);
     void record_dispatch(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
                          uint32_t gx, uint32_t gy, uint32_t gz,
                          const std::vector<BufferBinding>& bindings, bool barrier_after = true);
@@ -71,6 +83,8 @@ public:
     void record_copy_batch(const std::vector<CopyRegion>& copies);
 
     void begin_commands();
+    void submit();
+    void wait();
     void submit_and_wait(bool add_barrier_after_batch = true);
     double last_gpu_submit_ms = 0.0;
     bool gpu_timestamps_enabled = false;
@@ -111,8 +125,18 @@ private:
     uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags flags) const;
     void create_buffer_raw(GpuBuffer* out, VkDeviceSize size, VkMemoryPropertyFlags flags, VkBufferUsageFlags usage);
     void immediate_command(std::function<void(VkCommandBuffer)> fn);
-    VkPipeline get_pipeline(const std::string& name);
-    VkDescriptorSet get_descriptor_set(const std::vector<BufferBinding>& bindings);
+    struct StringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+        size_t operator()(const std::string& s) const { return std::hash<std::string_view>{}(s); }
+        size_t operator()(const char* s) const { return std::hash<std::string_view>{}(s ? std::string_view(s) : std::string_view()); }
+    };
+
+    VkPipeline get_pipeline(std::string_view name);
+    VkDescriptorSet get_descriptor_set(const BufferBinding* bindings, uint32_t count);
+    void record_dispatch_impl(const char* pipeline_name, const void* push_data, uint32_t push_size,
+                              uint32_t gx, uint32_t gy, uint32_t gz,
+                              const BufferBinding* bindings, uint32_t binding_count, bool barrier_after);
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
@@ -127,6 +151,7 @@ private:
     bool prefer_host_mapped_ = true;
     bool initialized_ = false;
     bool in_command_ = false;
+    bool submit_inflight_ = false;
     VkCommandBuffer current_cmd_ = VK_NULL_HANDLE;
     VkFence current_fence_ = VK_NULL_HANDLE;
 
@@ -143,7 +168,7 @@ private:
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
 
-    std::unordered_map<std::string, VkPipeline> pipelines_;
+    std::unordered_map<std::string, VkPipeline, StringHash, std::equal_to<>> pipelines_;
     std::unordered_map<DescriptorCacheKey, VkDescriptorSet, DescriptorKeyHash> ds_cache_;
     VkPipeline last_bound_pipe_ = VK_NULL_HANDLE;
     VkDescriptorSet last_bound_ds_ = VK_NULL_HANDLE;

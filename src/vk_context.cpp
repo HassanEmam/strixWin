@@ -6,6 +6,7 @@
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 #include "shaders_generated.hpp"
 
@@ -568,7 +569,7 @@ void VkContext::ensure_pipelines_and_sets() {
     vk_check(vkCreateDescriptorPool(device_, &dpci, nullptr, &descriptor_pool_), "vkCreateDescriptorPool");
 }
 
-VkPipeline VkContext::get_pipeline(const std::string& name) {
+VkPipeline VkContext::get_pipeline(std::string_view name) {
     auto it = pipelines_.find(name);
     if (it != pipelines_.end()) return it->second;
     ensure_pipelines_and_sets();
@@ -576,13 +577,13 @@ VkPipeline VkContext::get_pipeline(const std::string& name) {
     const shaders::ShaderBlob* blob = nullptr;
     for (size_t i = 0; i < shaders::kNumShaders; ++i)
         if (name == shaders::kAllShaders[i].name) { blob = &shaders::kAllShaders[i]; break; }
-    if (!blob) throw std::runtime_error("Shader not found in embedded SPIR-V list: " + name);
+    if (!blob) throw std::runtime_error("Shader not found in embedded SPIR-V list: " + std::string(name));
 
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     smci.codeSize = blob->byte_size;
     smci.pCode = blob->words;
     VkShaderModule sm = VK_NULL_HANDLE;
-    vk_check(vkCreateShaderModule(device_, &smci, nullptr, &sm), "vkCreateShaderModule(" + name + ")");
+    vk_check(vkCreateShaderModule(device_, &smci, nullptr, &sm), "vkCreateShaderModule(" + std::string(name) + ")");
 
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -605,9 +606,15 @@ VkPipeline VkContext::get_pipeline(const std::string& name) {
     VkResult r = vkCreateComputePipelines(device_, pipeline_cache_, 1, &cpci, nullptr, &pipe);
     vkDestroyShaderModule(device_, sm, nullptr);
     if (r != VK_SUCCESS)
-        throw std::runtime_error("vkCreateComputePipelines failed for " + name + " VkResult=" + std::to_string(int(r)));
-    pipelines_[name] = pipe;
+        throw std::runtime_error("vkCreateComputePipelines failed for " + std::string(name) + " VkResult=" + std::to_string(int(r)));
+    pipelines_.emplace(std::string(name), pipe);
     return pipe;
+}
+
+void VkContext::precreate_pipelines() {
+    ensure_pipelines_and_sets();
+    for (size_t i = 0; i < shaders::kNumShaders; ++i)
+        get_pipeline(shaders::kAllShaders[i].name);
 }
 
 bool VkContext::DescriptorCacheKey::operator==(const DescriptorCacheKey& o) const {
@@ -633,15 +640,15 @@ size_t VkContext::DescriptorKeyHash::operator()(const DescriptorCacheKey& k) con
     return h;
 }
 
-VkDescriptorSet VkContext::get_descriptor_set(const std::vector<BufferBinding>& bindings) {
+VkDescriptorSet VkContext::get_descriptor_set(const BufferBinding* bindings, uint32_t count) {
     ensure_pipelines_and_sets();
-    if (bindings.empty() || bindings.size() > 16)
+    if (!bindings || count == 0 || count > 16)
         throw std::runtime_error("bindings size must be in 1..16");
 
     DescriptorCacheKey key{};
     VkDescriptorBufferInfo infos[16]{};
-    for (int i = 0; i < 16; ++i) {
-        const BufferBinding& b = bindings[std::min<size_t>(size_t(i), bindings.size() - 1)];
+    for (uint32_t i = 0; i < 16; ++i) {
+        const BufferBinding& b = bindings[std::min(i, count - 1u)];
         VkDeviceSize off = b.offset;
         VkDeviceSize range = b.range == VK_WHOLE_SIZE ? (b.buf->size - off) : b.range;
         key.buffers[i] = b.buf->handle;
@@ -677,6 +684,7 @@ VkDescriptorSet VkContext::get_descriptor_set(const std::vector<BufferBinding>& 
 
 void VkContext::begin_commands() {
     if (in_command_) throw std::runtime_error("begin_commands called while already recording");
+    if (submit_inflight_) throw std::runtime_error("begin_commands called while a submit is still in flight");
     if (current_cmd_ == VK_NULL_HANDLE) {
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = command_pool_;
@@ -712,16 +720,44 @@ void VkContext::begin_commands() {
     in_command_ = true;
 }
 
+void VkContext::record_dispatch(const char* pipeline_name, const void* push_data, uint32_t push_size,
+                                uint32_t gx, uint32_t gy, uint32_t gz,
+                                std::initializer_list<BufferBinding> bindings, bool barrier_after) {
+    record_dispatch_impl(pipeline_name, push_data, push_size, gx, gy, gz, bindings.begin(),
+                         uint32_t(bindings.size()), barrier_after);
+}
+
+void VkContext::record_dispatch(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
+                                uint32_t gx, uint32_t gy, uint32_t gz,
+                                std::initializer_list<BufferBinding> bindings, bool barrier_after) {
+    record_dispatch_impl(pipeline_name.c_str(), push_data, push_size, gx, gy, gz, bindings.begin(),
+                         uint32_t(bindings.size()), barrier_after);
+}
+
+void VkContext::record_dispatch(const char* pipeline_name, const void* push_data, uint32_t push_size,
+                                uint32_t gx, uint32_t gy, uint32_t gz,
+                                const std::vector<BufferBinding>& bindings, bool barrier_after) {
+    record_dispatch_impl(pipeline_name, push_data, push_size, gx, gy, gz, bindings.data(),
+                         uint32_t(bindings.size()), barrier_after);
+}
+
 void VkContext::record_dispatch(const std::string& pipeline_name, const void* push_data, uint32_t push_size,
                                 uint32_t gx, uint32_t gy, uint32_t gz,
                                 const std::vector<BufferBinding>& bindings, bool barrier_after) {
+    record_dispatch_impl(pipeline_name.c_str(), push_data, push_size, gx, gy, gz, bindings.data(),
+                         uint32_t(bindings.size()), barrier_after);
+}
+
+void VkContext::record_dispatch_impl(const char* pipeline_name, const void* push_data, uint32_t push_size,
+                                     uint32_t gx, uint32_t gy, uint32_t gz,
+                                     const BufferBinding* bindings, uint32_t binding_count, bool barrier_after) {
     if (!in_command_) throw std::runtime_error("record_dispatch outside begin_commands/submit_and_wait");
     if (push_size > 256 || (push_size % 4) != 0)
         throw std::runtime_error("push_size invalid: " + std::to_string(push_size));
     if (gx == 0 || gy == 0 || gz == 0) return;
 
     VkPipeline pipe = get_pipeline(pipeline_name);
-    VkDescriptorSet ds = get_descriptor_set(bindings);
+    VkDescriptorSet ds = get_descriptor_set(bindings, binding_count);
     if (!skip_redundant_binds || pipe != last_bound_pipe_) {
         vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         last_bound_pipe_ = pipe;
@@ -757,9 +793,9 @@ void VkContext::record_copy_batch(const std::vector<CopyRegion>& copies) {
                          0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
-void VkContext::submit_and_wait(bool add_barrier_after_batch) {
-    (void)add_barrier_after_batch;
-    if (!in_command_) throw std::runtime_error("submit_and_wait called without begin_commands");
+void VkContext::submit() {
+    if (!in_command_) throw std::runtime_error("submit called without begin_commands");
+    if (submit_inflight_) throw std::runtime_error("submit called while a submit is still in flight");
     if (gpu_timestamps_enabled && query_pool_ != VK_NULL_HANDLE)
         vkCmdWriteTimestamp(current_cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool_, 1);
     vk_check(vkEndCommandBuffer(current_cmd_), "vkEndCommandBuffer");
@@ -768,6 +804,12 @@ void VkContext::submit_and_wait(bool add_barrier_after_batch) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &current_cmd_;
     vk_check(vkQueueSubmit(queue_, 1, &si, current_fence_), "vkQueueSubmit");
+    in_command_ = false;
+    submit_inflight_ = true;
+}
+
+void VkContext::wait() {
+    if (!submit_inflight_) throw std::runtime_error("wait called without an in-flight submit");
     VkResult r = vkWaitForFences(device_, 1, &current_fence_, VK_TRUE, uint64_t(60) * 1000 * 1000 * 1000);
     if (r == VK_TIMEOUT) throw std::runtime_error("Compute command buffer timed out after 60s");
     vk_check(r, "vkWaitForFences(compute)");
@@ -778,8 +820,14 @@ void VkContext::submit_and_wait(bool add_barrier_after_batch) {
         if (qr == VK_SUCCESS)
             last_gpu_submit_ms = double(ts[1] - ts[0]) * double(props_.limits.timestampPeriod) / 1e6;
     }
+    submit_inflight_ = false;
+}
 
-    in_command_ = false;
+void VkContext::submit_and_wait(bool add_barrier_after_batch) {
+    (void)add_barrier_after_batch;
+    if (!in_command_) throw std::runtime_error("submit_and_wait called without begin_commands");
+    submit();
+    wait();
 }
 
 void VkContext::trace_mark(const std::string& label) {
@@ -829,7 +877,7 @@ void VkContext::run_simple(const std::string& pipeline_name, const void* push_da
                            uint32_t gx, uint32_t gy, uint32_t gz,
                            const std::vector<BufferBinding>& bindings) {
     begin_commands();
-    record_dispatch(pipeline_name, push_data, push_size, gx, gy, gz, bindings);
+    record_dispatch(pipeline_name.c_str(), push_data, push_size, gx, gy, gz, bindings);
     submit_and_wait();
 }
 

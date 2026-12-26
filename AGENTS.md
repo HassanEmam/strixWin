@@ -62,16 +62,27 @@ Layout & pack cache:
   cache traffic with bit-exact output; `STRIXWIN_OLD_QSA_H16=1` restores FP32 gathers and skips the mirrors. The mirrors
   are included in prompt-prefix save/restore. All chunks with `M>=9` use this flash/online-softmax path; smaller decode
   chunks use `attn_qsa_fast` and the FP32 caches.
-  `qsa_select_fast` retains exact binary-search top-k selection through 8,192 blocks; the four-pass byte histogram was
-  slower at short contexts and is used only by `qsa_select_long`. The long path handles contexts beyond 8,192 complete
-  QSA blocks using global score scratch and exact four-pass byte-histogram selection with smallest-index ties.
+  `qsa_select_fast` retains exact binary-search top-k selection for small batches through 8,192 blocks. For `M>=64`,
+  exact four-pass byte-histogram selection starts above 512 blocks (`STRIXWIN_OLD_QSA_EARLY_HIST=1` opts out); smaller
+  batches retain the binary path until 8,192 blocks. `qsa_select_long` uses global score scratch and smallest-index ties.
+  `STRIXWIN_QSA_SHARE4=1` is an opt-in approximate prefill mode that selects on the last query of each four-token group
+  and reuses its mask for the group; it is not output-equivalent and remains off by default.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
-  speculative state retention. `/metrics` exposes TTFT and whether flash attention is enabled. The HTTP server uses a
-  two-entry LRU post-prefill prefix cache by default (`STRIXWIN_PREFIX_CACHE_ENTRIES=1..4`, default 2;
-  `STRIXWIN_NO_PREFIX_CACHE=1` opt out): the longest exact saved-prefix match restores GDN/PLE state, used attention ranges,
-  logits, and MTP stacks, then prefill only the suffix. Cache mode must match MTP use.
-  Attention cache buffers grow with used length and caching is skipped above 16 GiB of attention state to protect large
-  contexts from OOM. Request logs and `/metrics` report prefix hits and reused token counts.
+  speculative state retention. `/metrics` exposes live active-request and aggregate prefill/decode time, token counts, rates,
+  TTFT, and whether flash attention is enabled. The HTTP server uses a
+  four-entry LRU prefix cache by default (`STRIXWIN_PREFIX_CACHE_ENTRIES=1..4`, default 4;
+  `STRIXWIN_NO_PREFIX_CACHE=1` opt out): live KV is reused when the new prompt extends the current processed token
+  sequence; otherwise the longest exact saved-prefix match restores GDN/PLE state, used attention ranges, logits, and
+  MTP stacks, then prefill only the suffix. After generation the processed token sequence is saved as an additional
+  cache entry so later turns can skip re-prefilling the previous completion. Short prompts below 2,048 tokens do not
+  evict longer cached sessions. Cache mode must match MTP use. FP16 K/V mirrors are filled for any decode-written
+  range before compact-index prefill attention or cache save. Serving TTFT records the first token before the
+  prompt-prefix snapshot is copied, and greedy serving uses GPU argmax without downloading the full vocabulary first.
+  Attention cache buffers grow with used length. Caching is skipped above 16 GiB of attention state in one entry and
+  the saved entries are kept under an 8 GiB total attention-state budget. Request logs and `/metrics` report prefix
+  hits and reused token counts.
+  SSD PLE gather for `M >= 256` prefetches touched pages, unpacks rows on four CPU threads, and overlaps that gather
+  with the first prefill block (`STRIXWIN_OLD_PLE_OVERLAP=1` restores serial gather during command recording).
   Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16`, `wgemm_wmma_m32` at `M=17..32`, and
   `wgemm_wmma_m64` at `M=33..64` for `K<=512`, narrow `N<=640, K>=2048`, or medium `M>=16, K>=4096, N<=2048` shapes. Short/narrow split-K uses 1/2 for K=256/512,
   16 for N<=256, and 8 for other narrow shapes; medium shapes use regular WMMA. The full-vocabulary head at `M=5..15`
@@ -85,7 +96,9 @@ Layout & pack cache:
   Latest measured nulls: paired MoE WMMA epilogue staging and conditional partial-row WMMA skipping were slower; direct
   trellis/WMMA narrow HC-down was neutral versus FP16 `W_eff`. Four-wave split-K QK in `attn_qsa_gqa2_pf` was slower
   (21.685 vs 21.353 ms at M=2987), and shuffle-based `gr_norm` reduction was slower at decode sizes (10.1 vs 5.2 us).
-  Byte-histogram selection in short-context `qsa_select_fast` was also slower (0.121 vs 0.103 ms at past=3000) and was reverted.
+  Byte-histogram selection in short-context `qsa_select_fast` was slower at small M (0.121 vs 0.103 ms at past=3000),
+  so small-M selection retains binary search. Two/four-query histogram scoring, four-token union attention, and deferred
+  final-chunk MTP prefill were also slower and were removed after exactness/performance probes.
   Inline-Hadamard K6 wave GEMV was bit-exact but slower at production K=2048 shapes (+46.4% at N=512, +28.7% at N=8192)
   because every output/K-split workgroup recomputes the transform; its K=256 win has no relevant non-expert consumer.
   The same inline-transform approach at MoE down K=512 was bit-exact but 4.9% slower. Sharing one FP16 conversion across

@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
+#include <unordered_set>
 
 #include "exl3.hpp"
 #include "half.hpp"
@@ -129,6 +131,7 @@ void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
     ctx_.init(std::getenv("STRIXWIN_VALIDATION") != nullptr, device_index);
     ctx_.gpu_timestamps_enabled = true;
     ctx_.skip_redundant_binds = true;
+    ctx_.precreate_pipelines();
     tok_ = std::make_unique<Tokenizer>(tokenizer_dir);
     build_or_load_weights(pack_cache_dir);
     allocate_runtime_buffers();
@@ -871,8 +874,9 @@ void Model::reset_state() {
         ctx_.fill_zero(*gs.recur_state);
     }
     ctx_.fill_zero(*ple_conv_state_buf_);
-    for (auto& as : attn_states_) as.pooled_done = 0;
+    for (auto& as : attn_states_) { as.pooled_done = 0; as.kv_h16_done = 0; }
     pos_ = 0;
+    live_session_ = false;
     last_chunk_rows_ = 0;
     hist_tokens_.clear();
     mtp_kv_synced_pos_ = 0;
@@ -884,6 +888,9 @@ void Model::reset_state() {
     gpu_ms_accum = 0.0;
     wall_ms_accum = 0.0;
     last_logits_.assign(size_t(cfg.vocab_size), 0.0f);
+    last_logits_ready_ = false;
+    gpu_argmax_ready_ = false;
+    ple_host_gathered_ = false;
 }
 
 void Model::prof_section(const char* label, const std::function<void()>& fn) {
@@ -931,7 +938,7 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         if (small_tile) {
             uint32_t ksplit = !small_short ? 1u : (r.K <= 256u ? 1u : (r.K <= 512u ? 2u : (r.N <= 256u ? 16u : 8u)));
             while (ksplit > 1u && (r.K % ksplit != 0u || (r.K / ksplit) % 32u != 0u)) ksplit >>= 1u;
-            const std::string tile_pipe = small_m64 ? "wgemm_wmma_m64" : (small_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16");
+            const char* tile_pipe = small_m64 ? "wgemm_wmma_m64" : (small_m32 ? "wgemm_wmma_m32" : "wgemm_wmma_m16");
             p.u[8] = 0; p.u[9] = ksplit;
             if (ksplit > 1u) {
                 p.u[4] = 0; p.u[5] = r.N;
@@ -977,8 +984,9 @@ void Model::exl3_linear(const Exl3Ref& r, const GpuBuffer* in_buf, uint32_t in_o
         uint32_t ks = (r.N <= 1024u) ? std::min(16u, std::max(4u, kt_count / 8u))
                      : ((r.N >= 8192u) ? 4u : 8u);
         ks = std::min(ks, std::max(1u, kt_count));
-        const std::string wave_pipe = (r.bits == 3u || r.bits == 4u || r.bits == 6u)
-            ? ("exl3_gemv_wave_b" + std::to_string(r.bits)) : "exl3_gemv_wave";
+        const char* wave_pipe = r.bits == 3u ? "exl3_gemv_wave_b3"
+            : r.bits == 4u ? "exl3_gemv_wave_b4"
+            : r.bits == 6u ? "exl3_gemv_wave_b6" : "exl3_gemv_wave";
         for (uint32_t mb = 0; mb < M; mb += 4u) {
             uint32_t ms = std::min(4u, M - mb);
             P16 hi{};
@@ -1121,7 +1129,7 @@ bool Model::exl3_linear_pair(const Exl3Ref& a, const Exl3Ref& b, const GpuBuffer
     rp.u[5] = a.tr_u32; rp.u[7] = 0; rp.u[8] = b.tr_u32;
     rp.u[9] = a.tr_nt_stride ? a.tr_nt_stride : (a.N / 16u); rp.u[10] = a.K; rp.u[11] = a.cb;
     rp.u[12] = b.tr_nt_stride ? b.tr_nt_stride : (b.N / 16u);
-    ctx_.record_dispatch("exl3_gemv_wave_pair_b" + std::to_string(a.bits), rp.u, sizeof(rp.u),
+    ctx_.record_dispatch(a.bits == 3u ? "exl3_gemv_wave_pair_b3" : a.bits == 4u ? "exl3_gemv_wave_pair_b4" : "exl3_gemv_wave_pair_b6", rp.u, sizeof(rp.u),
                          (a.N + 127u) / 128u, ks, 2,
                          {{exl3_trellis_buf_.get(), 0}, {xh_pair_buf_.get(), 0},
                           {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
@@ -1559,15 +1567,7 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
                           cfg.head_dim == 256u && cfg.indexer_compress_ratio == 4u &&
                           uint32_t(cfg.num_q_heads) == 8u * uint32_t(cfg.num_kv_heads);
     if (make_h16) {
-        P16 hc{};
-        hc.u[0] = M * uint32_t(cfg.num_kv_heads); hc.u[1] = uint32_t(cfg.head_dim);
-        hc.u[2] = past_len * uint32_t(cfg.num_kv_heads) * uint32_t(cfg.head_dim);
-        hc.u[3] = uint32_t(cfg.head_dim); hc.u[4] = uint32_t(cfg.head_dim);
-        uint64_t out_off = uint64_t(past_len) * cfg.num_kv_heads * cfg.head_dim * 2ull;
-        ctx_.record_dispatch("f32_to_f16", hc.u, sizeof(hc.u), 1, hc.u[0], 1,
-                             {{st.k_cache.get(), 0}, {st.k_cache_h.get(), out_off}});
-        ctx_.record_dispatch("f32_to_f16", hc.u, sizeof(hc.u), 1, hc.u[0], 1,
-                             {{st.v_cache.get(), 0}, {st.v_cache_h.get(), out_off}});
+        convert_kv_h16_range(st, st.kv_h16_done, past_len + M);
     }
 
     P16 ip{};
@@ -1595,12 +1595,17 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     bool qsa_fast_cfg = !old_qsa && cfg.indexer_compress_ratio == 4 && cfg.indexer_n_heads == 4 && cfg.indexer_head_dim == 128;
     bool fast_qsa = qsa_fast_cfg && nb_complete <= 8192u;
     static const bool old_qsa_long = std::getenv("STRIXWIN_OLD_QSA_LONG") != nullptr;
-    bool long_qsa = qsa_fast_cfg && nb_complete > 8192u && !old_qsa_long;
+    static const bool old_qsa_early_hist = std::getenv("STRIXWIN_OLD_QSA_EARLY_HIST") != nullptr;
+    bool early_hist = M >= 64u && nb_complete > 512u && !old_qsa_early_hist;
+    bool long_qsa = qsa_fast_cfg && (nb_complete > 8192u || early_hist) && !old_qsa_long;
+    static const bool qsa_share4_env = std::getenv("STRIXWIN_QSA_SHARE4") != nullptr;
+    bool share4_qsa = qsa_share4_env && long_qsa && M >= 64u;
     P16 qs{};
     qs.u[0] = M; qs.u[1] = past_len; qs.u[2] = block_topk; qs.u[3] = mask_words;
     qs.u[4] = mask_words; qs.u[5] = 0; qs.u[6] = 0; qs.u[7] = max_blocks; qs.u[8] = nb_complete;
     prof_section("qsa_select", [&]() {
-    ctx_.record_dispatch(long_qsa ? "qsa_select_long" : (fast_qsa ? "qsa_select_fast" : "qsa_select"), qs.u, sizeof(qs.u), M, 1, 1,
+    ctx_.record_dispatch(share4_qsa ? "qsa_select_long_share4" : (long_qsa ? "qsa_select_long" : (fast_qsa ? "qsa_select_fast" : "qsa_select")),
+                         qs.u, sizeof(qs.u), share4_qsa ? (M + 3u) / 4u : M, 1, 1,
                          {{idx_q_buf_.get(), 0}, {st.pooled_keys.get(), 0},
                           {block_mask_buf_.get(), 0}, {score_scratch_buf_.get(), 0}});
     });
@@ -1689,7 +1694,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         rp.u[0] = M; rp.u[1] = sg.K; rp.u[2] = sg.N; rp.u[3] = sg.bits; rp.u[4] = ks;
         rp.u[5] = sg.tr_u32; rp.u[7] = 0; rp.u[8] = su.tr_u32;
         rp.u[9] = sg.tr_nt_stride ? sg.tr_nt_stride : (sg.N / 16u); rp.u[10] = sg.K; rp.u[11] = sg.cb;
-        ctx_.record_dispatch("exl3_gemv_wave_pair_b" + std::to_string(sg.bits), rp.u, sizeof(rp.u),
+        ctx_.record_dispatch(sg.bits == 3u ? "exl3_gemv_wave_pair_b3" : sg.bits == 4u ? "exl3_gemv_wave_pair_b4" : "exl3_gemv_wave_pair_b6", rp.u, sizeof(rp.u),
                              (sg.N + 127u) / 128u, ks, 2,
                              {{exl3_trellis_buf_.get(), 0}, {xh_pair_buf_.get(), 0},
                               {part_scratch_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}});
@@ -1732,7 +1737,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         });
         prof_section("moe_wm_gate_up", [&]() {
         P16 mg{}; mg.u[0] = R; mg.u[1] = D; mg.u[2] = inter; mg.u[3] = D / 8u; mg.u[4] = R * (D / 8u); mg.u[5] = R * inter; mg.u[6] = mt.cb;
-        ctx_.record_dispatch("moe_wmma5_b" + std::to_string(mt.gate_bits_u), mg.u, sizeof(mg.u), (inter + 127u) / 128u, max_groups, 2,
+        ctx_.record_dispatch(mt.gate_bits_u == 3u ? "moe_wmma5_b3" : mt.gate_bits_u == 4u ? "moe_wmma5_b4" : "moe_wmma5_b6", mg.u, sizeof(mg.u), (inter + 127u) / 128u, max_groups, 2,
                              {{mt.trellis_slab.get(), 0}, {meta_u32_buf_.get(), uint64_t(mt.gate_off_tab_off) * 4ull}, {moe_wgdesc_buf_.get(), 0},
                               {moe_gu_had_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}, {moe_gu_out_h_buf_.get(), 0}, {meta_u32_buf_.get(), uint64_t(mt.up_off_tab_off) * 4ull}});
         });
@@ -1744,7 +1749,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
         });
         prof_section("moe_wm_down", [&]() {
         P16 md{}; md.u[0] = R; md.u[1] = inter; md.u[2] = D; md.u[3] = inter / 8u; md.u[4] = 0; md.u[5] = 0; md.u[6] = mt.cb;
-        ctx_.record_dispatch("moe_wmma5_b" + std::to_string(mt.dn_bits_u), md.u, sizeof(md.u), (D + 127u) / 128u, max_groups, 1,
+        ctx_.record_dispatch(mt.dn_bits_u == 3u ? "moe_wmma5_b3" : mt.dn_bits_u == 4u ? "moe_wmma5_b4" : "moe_wmma5_b6", md.u, sizeof(md.u), (D + 127u) / 128u, max_groups, 1,
                              {{mt.trellis_slab.get(), 0}, {meta_u32_buf_.get(), uint64_t(mt.dn_off_tab_off) * 4ull}, {moe_wgdesc_buf_.get(), 0},
                               {moe_gu_out_h_buf_.get(), 0}, {codebook_lut_buf_.get(), 0}, {moe_down_h_buf_.get(), 0}, {meta_u32_buf_.get(), 0}});
         });
@@ -1802,8 +1807,9 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
             while (uint64_t(wks) * R * N > max_floats && wks > 1u) wks >>= 1u;
             ks_out = wks;
             mg.u[7] = wks;
-            const std::string moe_pipe = (bits_u == 3u || bits_u == 4u || bits_u == 6u)
-                ? ("moe_expert_gemv_wave_b" + std::to_string(bits_u)) : "moe_expert_gemv_wave";
+            const char* moe_pipe = bits_u == 3u ? "moe_expert_gemv_wave_b3"
+                : bits_u == 4u ? "moe_expert_gemv_wave_b4"
+                : bits_u == 6u ? "moe_expert_gemv_wave_b6" : "moe_expert_gemv_wave";
             ctx_.record_dispatch(moe_pipe, mg.u, sizeof(mg.u), (N + 127u) / 128u, R, wks,
                                  {{mt.trellis_slab.get(), 0},
                                   {meta_u32_buf_.get(), uint64_t(off_tab) * 4ull},
@@ -1846,7 +1852,7 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
                              {{gr_mixed_buf_.get(), 0}, {moe_suh_buf_.get(), 0}, {moe_xh_buf_.get(), 0}, {router_sel_buf_.get(), 0}});
         P16 mg{};
         mg.u[0] = R; mg.u[1] = K; mg.u[2] = N; mg.u[5] = 0; mg.u[7] = wks; mg.u[10] = K; mg.u[11] = mt.cb;
-        ctx_.record_dispatch("moe_expert_gemv_wave_gu_b" + std::to_string(mt.gate_bits_u), mg.u, sizeof(mg.u),
+        ctx_.record_dispatch(mt.gate_bits_u == 3u ? "moe_expert_gemv_wave_gu_b3" : mt.gate_bits_u == 4u ? "moe_expert_gemv_wave_gu_b4" : "moe_expert_gemv_wave_gu_b6", mg.u, sizeof(mg.u),
                              (N + 127u) / 128u, 2u * R, wks,
                              {{mt.trellis_slab.get(), 0},
                               {meta_u32_buf_.get(), uint64_t(mt.gate_off_tab_off) * 4ull},
@@ -1883,14 +1889,39 @@ void Model::forward_moe(const BlockWeights& w, uint32_t block_idx, uint32_t M) {
     });
 }
 
-void Model::forward_ple(uint32_t M) {
-    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+void Model::gather_ple_embeddings(uint32_t M) {
+    if (!ple_ssd_ready_ || ple_host_gathered_) return;
+    const size_t emb_floats = size_t(M) * uint32_t(cfg.ple_embed_dim);
+    ple_host_stage_.resize(emb_floats);
+    const uint8_t* base = ple_pack_mmap_->data;
 
-    if (ple_ssd_ready_) {
-        const size_t emb_floats = size_t(M) * uint32_t(cfg.ple_embed_dim);
-        ple_host_stage_.resize(emb_floats);
-        const uint8_t* base = ple_pack_mmap_->data;
-        for (uint32_t m = 0; m < M; ++m) {
+#ifdef _WIN32
+    if (M >= 64u) {
+        std::unordered_set<uintptr_t> pages;
+        pages.reserve(size_t(M) * 4u);
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        ranges.reserve(size_t(M) * 4u);
+        for (uint32_t i = 0; i < M * 16u; ++i) {
+            uint32_t row = last_ngram_rows_[size_t(i)];
+            if (row >= ple_max_valid_row_) continue;
+            uint32_t chunk = row / ple_chunk_rows_;
+            uint32_t loc = row % ple_chunk_rows_;
+            const uint8_t* src = base + ple_chunk_file_off_[chunk] + uint64_t(loc) * 256ull;
+            uintptr_t page = reinterpret_cast<uintptr_t>(src) & ~uintptr_t(4095);
+            if (pages.insert(page).second) {
+                WIN32_MEMORY_RANGE_ENTRY e{};
+                e.VirtualAddress = reinterpret_cast<PVOID>(page);
+                e.NumberOfBytes = 4096;
+                ranges.push_back(e);
+            }
+        }
+        if (!ranges.empty())
+            PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+    }
+#endif
+
+    auto gather_range = [&](uint32_t m0, uint32_t m1) {
+        for (uint32_t m = m0; m < m1; ++m) {
             for (uint32_t h = 0; h < 16u; ++h) {
                 uint32_t row = last_ngram_rows_[size_t(m) * 16u + h];
                 uint32_t words[64];
@@ -1909,6 +1940,30 @@ void Model::forward_ple(uint32_t M) {
                 }
             }
         }
+    };
+
+    if (M >= 256u) {
+        const uint32_t nthreads = 4u;
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads);
+        for (uint32_t t = 0; t < nthreads; ++t) {
+            uint32_t m0 = (M * t) / nthreads;
+            uint32_t m1 = (M * (t + 1u)) / nthreads;
+            workers.emplace_back(gather_range, m0, m1);
+        }
+        for (auto& w : workers) w.join();
+    } else {
+        gather_range(0, M);
+    }
+    ple_host_gathered_ = true;
+}
+
+void Model::forward_ple(uint32_t M) {
+    const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
+
+    if (ple_ssd_ready_) {
+        gather_ple_embeddings(M);
+        const size_t emb_floats = size_t(M) * uint32_t(cfg.ple_embed_dim);
         if (ple_emb_buf_->mapped)
             std::memcpy(ple_emb_buf_->mapped, ple_host_stage_.data(), emb_floats * 4ull);
         else
@@ -2017,9 +2072,10 @@ void Model::forward_block(uint32_t block_idx, uint32_t M) {
 }
 
 void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows,
-                          bool download_logits) {
+                          bool download_logits, bool gpu_argmax) {
     uint32_t M = uint32_t(ids_chunk.size());
     if (M == 0) return;
+    gpu_argmax_ready_ = false;
     if (M > uint32_t(chunk_size_)) throw std::runtime_error("Chunk larger than configured chunk_size");
     uint32_t past_len = pos_;
     if (past_len + M > uint32_t(max_ctx_))
@@ -2031,6 +2087,7 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
         compute_ngram_rows(ids_chunk, past_len, M, rows);
         if (!ple_ssd_ready_) ctx_.upload(*ngram_ids_buf_, rows.data(), rows.size() * 4);
         last_ngram_rows_ = std::move(rows);
+        ple_host_gathered_ = false;
     }
     std::vector<uint32_t> tids(M);
     for (uint32_t i = 0; i < M; ++i) tids[i] = uint32_t(ids_chunk[i]);
@@ -2050,8 +2107,23 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
     debug_collected_streams.clear();
     double seg_gpu_ms = 0.0;
     uint32_t seg_blocks = 0;
-    for (uint32_t blk = 0; blk < max_blk; ++blk) {
-        if (has_ple_ && blk == ple_layer_before_block_) { flush_hc_pending(); forward_ple(M); if (debug_stop_after_ple) break; }
+    static const bool old_ple_overlap = std::getenv("STRIXWIN_OLD_PLE_OVERLAP") != nullptr;
+    const bool overlap_ple = has_ple_ && ple_ssd_ready_ && !old_ple_overlap && M >= 256u &&
+                             !debug_collect_streams && debug_stop_after_block < 0 && !debug_stop_after_ple &&
+                             ple_layer_before_block_ > 0u && ple_layer_before_block_ < max_blk;
+    uint32_t blk = 0;
+    if (overlap_ple) {
+        for (; blk < ple_layer_before_block_; ++blk) forward_block(blk, M);
+        ctx_.submit();
+        gather_ple_embeddings(M);
+        ctx_.wait();
+        seg_gpu_ms += ctx_.last_gpu_submit_ms;
+        ctx_.begin_commands();
+        flush_hc_pending();
+        forward_ple(M);
+    }
+    for (; blk < max_blk; ++blk) {
+        if (has_ple_ && blk == ple_layer_before_block_ && !overlap_ple) { flush_hc_pending(); forward_ple(M); if (debug_stop_after_ple) break; }
         forward_block(blk, M);
         if (debug_collect_streams) {
             flush_hc_pending();
@@ -2082,6 +2154,12 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
                 ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
                                      {{verify_logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
             }
+        } else if (gpu_argmax && !all_logits_rows) {
+            P16 am{};
+            am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = 0; am.u[2] = 0;
+            ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                                 {{logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+            gpu_argmax_ready_ = true;
         }
     }
     auto tr0 = std::chrono::steady_clock::now();
@@ -2108,6 +2186,9 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
         } else {
             ctx_.download(*logits_buf_, last_logits_.data(), size_t(cfg.vocab_size) * 4);
         }
+        last_logits_ready_ = true;
+    } else if (compute_logits) {
+        last_logits_ready_ = false;
     }
     auto td1 = std::chrono::steady_clock::now();
     if (prof_active_) {
@@ -2128,15 +2209,23 @@ void Model::run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_lo
     last_download_s = std::chrono::duration<double>(td1 - ts1).count();
 }
 
-void Model::forward_chunk(const std::vector<int64_t>& ids, bool compute_logits) {
+void Model::forward_chunk(const std::vector<int64_t>& ids, bool compute_logits, bool download_logits, bool gpu_argmax) {
     size_t done = 0;
     while (done < ids.size()) {
         size_t n = std::min(size_t(chunk_size_), ids.size() - done);
         std::vector<int64_t> sub(ids.begin() + std::ptrdiff_t(done), ids.begin() + std::ptrdiff_t(done + n));
         bool last = (done + n == ids.size());
-        run_one_chunk(sub, compute_logits && last);
+        run_one_chunk(sub, compute_logits && last, false, download_logits || !(compute_logits && last),
+                      gpu_argmax && compute_logits && last);
         done += n;
     }
+}
+
+void Model::ensure_last_logits() {
+    if (last_logits_ready_ || logits_buf_ == nullptr) return;
+    last_logits_.resize(size_t(cfg.vocab_size));
+    ctx_.download(*logits_buf_, last_logits_.data(), size_t(cfg.vocab_size) * 4);
+    last_logits_ready_ = true;
 }
 
 int64_t Model::forward_argmax_next(const std::vector<int64_t>& ids) {
@@ -2181,13 +2270,16 @@ void Model::forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk, bool
 
 int64_t Model::last_argmax_gpu() {
     uint32_t best = 0;
-    ctx_.begin_commands();
-    P16 am{};
-    am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = 0; am.u[2] = 0;
-    ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
-                         {{logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
-    ctx_.submit_and_wait();
+    if (!gpu_argmax_ready_) {
+        ctx_.begin_commands();
+        P16 am{};
+        am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = 0; am.u[2] = 0;
+        ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                             {{logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+        ctx_.submit_and_wait();
+    }
     ctx_.download(*argmax_buf_, &best, 4);
+    gpu_argmax_ready_ = false;
     return int64_t(best);
 }
 
@@ -2198,10 +2290,12 @@ int64_t Model::forward_chunk_argmax_gpu(const std::vector<int64_t>& ids) {
         size_t n = std::min(size_t(chunk_size_), ids.size() - done);
         std::vector<int64_t> sub(ids.begin() + std::ptrdiff_t(done), ids.begin() + std::ptrdiff_t(done + n));
         bool last = (done + n == ids.size());
-        run_one_chunk(sub, last, false, false);
+        run_one_chunk(sub, last, false, false, last);
         done += n;
     }
-    return last_argmax_gpu();
+    uint32_t best = 0;
+    ctx_.download(*argmax_buf_, &best, 4);
+    return int64_t(best);
 }
 
 void Model::restore_prefix_state(uint32_t i_accepted_rows) {
@@ -2339,6 +2433,11 @@ void Model::record_mtp_pass(uint32_t M, uint32_t mtp_past_len, bool compute_draf
 }
 
 int64_t Model::mtp_begin_greedy() {
+    if (gpu_argmax_ready_) {
+        mtp_pending_tok_ = last_argmax_gpu();
+        return mtp_pending_tok_;
+    }
+    ensure_last_logits();
     const size_t V = size_t(cfg.vocab_size);
     size_t best = 0; float bv = last_logits_[0];
     for (size_t i = 1; i < V; ++i) if (last_logits_[i] > bv) { bv = last_logits_[i]; best = i; }
@@ -2482,7 +2581,7 @@ void Model::prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
     run_mtp_prefill(prompt_ids);
 }
 
-void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
+void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids, bool host_logits) {
     auto tp0 = std::chrono::steady_clock::now();
     if (prompt_ids.empty()) return;
     size_t done = 0;
@@ -2490,19 +2589,18 @@ void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
         size_t n = std::min(size_t(chunk_size_), prompt_ids.size() - done);
         std::vector<int64_t> sub(prompt_ids.begin() + std::ptrdiff_t(done), prompt_ids.begin() + std::ptrdiff_t(done + n));
         bool last = (done + n == prompt_ids.size());
-        run_one_chunk(sub, last, false);
+        run_one_chunk(sub, last, false, host_logits || !last, last && !host_logits);
         uint32_t base_pos = pos_ - uint32_t(n);
-        std::vector<float> final_stacks;
-        if (last) final_stacks = all_streams_rows(uint32_t(n));
+        if (last) {
+            const uint32_t HD = uint32_t(cfg.hc_mult) * uint32_t(cfg.hidden_size);
+            last_trunk_stacks_.assign(HD, 0.0f);
+            ctx_.download(*streams_buf_, last_trunk_stacks_.data(), size_t(HD) * 4ull,
+                          uint64_t(n - 1u) * HD * 4ull);
+            last_trunk_stack_base_ = base_pos + uint32_t(n) - 1u;
+        }
         ctx_.begin_commands();
         record_mtp_pass(uint32_t(n), base_pos, false, 0, streams_buf_.get());
         ctx_.submit_and_wait();
-        if (last) {
-            if (final_stacks.size() < size_t(n) * cfg.hc_mult * cfg.hidden_size)
-                throw std::runtime_error("Failed to retain final trunk states for MTP prefill");
-            last_trunk_stacks_ = std::move(final_stacks);
-            last_trunk_stack_base_ = base_pos;
-        }
         mtp_kv_synced_pos_ = pos_;
         done += n;
     }
@@ -2513,10 +2611,46 @@ void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
 
 static uint32_t prefix_cache_entries() {
     const char* env = std::getenv("STRIXWIN_PREFIX_CACHE_ENTRIES");
-    return env ? uint32_t(std::clamp(std::atoi(env), 1, 4)) : 2u;
+    return env ? uint32_t(std::clamp(std::atoi(env), 1, 4)) : 4u;
+}
+
+void Model::convert_kv_h16_range(AttnState& st, uint32_t from_pos, uint32_t to_pos) {
+    if (!st.k_cache_h || !st.v_cache_h || to_pos <= from_pos) {
+        if (to_pos > st.kv_h16_done) st.kv_h16_done = to_pos;
+        return;
+    }
+    const uint32_t rows = (to_pos - from_pos) * uint32_t(cfg.num_kv_heads);
+    P16 hc{};
+    hc.u[0] = rows; hc.u[1] = uint32_t(cfg.head_dim);
+    hc.u[2] = from_pos * uint32_t(cfg.num_kv_heads) * uint32_t(cfg.head_dim);
+    hc.u[3] = uint32_t(cfg.head_dim); hc.u[4] = uint32_t(cfg.head_dim);
+    uint64_t out_off = uint64_t(from_pos) * cfg.num_kv_heads * cfg.head_dim * 2ull;
+    ctx_.record_dispatch("f32_to_f16", hc.u, sizeof(hc.u), 1, rows, 1,
+                         {{st.k_cache.get(), 0}, {st.k_cache_h.get(), out_off}});
+    ctx_.record_dispatch("f32_to_f16", hc.u, sizeof(hc.u), 1, rows, 1,
+                         {{st.v_cache.get(), 0}, {st.v_cache_h.get(), out_off}});
+    st.kv_h16_done = to_pos;
+}
+
+void Model::refresh_kv_h16_mirrors() {
+    bool needed = false;
+    for (const auto& st : attn_states_) {
+        if (st.k_cache_h && st.kv_h16_done < pos_) { needed = true; break; }
+    }
+    if (!needed) return;
+    ctx_.begin_commands();
+    for (auto& st : attn_states_) convert_kv_h16_range(st, st.kv_h16_done, pos_);
+    ctx_.submit_and_wait();
+}
+
+void Model::save_prompt_prefix_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    save_prompt_cache(prompt_ids, use_mtp);
 }
 
 void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    if (prompt_ids.empty() || prompt_ids.size() != size_t(pos_)) return;
+    ensure_last_logits();
+    refresh_kv_h16_mirrors();
     prompt_caches_.resize(prefix_cache_entries());
     PromptCacheState* selected = nullptr;
     for (auto& entry : prompt_caches_) {
@@ -2531,9 +2665,18 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
         }
     }
     if (!selected) {
-        selected = &prompt_caches_.front();
-        for (auto& entry : prompt_caches_)
-            if (entry.last_used < selected->last_used) selected = &entry;
+        const bool incoming_short = prompt_ids.size() < 2048u;
+        if (incoming_short) {
+            for (auto& entry : prompt_caches_) {
+                if (!entry.valid || entry.ids.size() >= 2048u) continue;
+                if (!selected || entry.last_used < selected->last_used) selected = &entry;
+            }
+            if (!selected) return;
+        } else {
+            selected = &prompt_caches_.front();
+            for (auto& entry : prompt_caches_)
+                if (entry.last_used < selected->last_used) selected = &entry;
+        }
     }
     PromptCacheState& prompt_cache_ = *selected;
     prompt_cache_.valid = false;
@@ -2549,6 +2692,28 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
         attention_bytes += uint64_t(st.pooled_done) * idx_row_bytes;
     }
     if (attention_bytes > 16ull * 1024ull * 1024ull * 1024ull) {
+        prompt_cache_.ids.clear();
+        return;
+    }
+    const uint64_t cache_budget = 8ull * 1024ull * 1024ull * 1024ull;
+    auto cached_bytes_except = [&](const PromptCacheState* skip) {
+        uint64_t total = 0;
+        for (const auto& entry : prompt_caches_)
+            if (entry.valid && &entry != skip) total += entry.attention_bytes;
+        return total;
+    };
+    while (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
+        PromptCacheState* victim = nullptr;
+        for (auto& entry : prompt_caches_) {
+            if (!entry.valid || &entry == &prompt_cache_) continue;
+            if (!victim || entry.last_used < victim->last_used) victim = &entry;
+        }
+        if (!victim) break;
+        victim->valid = false;
+        victim->ids.clear();
+        victim->attention_bytes = 0;
+    }
+    if (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
         prompt_cache_.ids.clear();
         return;
     }
@@ -2589,6 +2754,7 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     prompt_cache_.last_trunk_stacks = last_trunk_stacks_;
     prompt_cache_.use_mtp = use_mtp;
     prompt_cache_.last_used = ++prompt_cache_clock_;
+    prompt_cache_.attention_bytes = attention_bytes;
     prompt_cache_.valid = true;
 }
 
@@ -2620,7 +2786,18 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
     wall_ms_accum = 0.0;
     last_prefix_reuse_ = prompt_cache_.pos;
     prompt_cache_.last_used = ++prompt_cache_clock_;
+    for (auto& st : attn_states_) st.kv_h16_done = pos_;
+    live_session_ = true;
+    live_use_mtp_ = use_mtp;
+    last_logits_ready_ = true;
+    gpu_argmax_ready_ = false;
     return prompt_cache_.pos;
+}
+
+bool Model::live_prefix_match(const std::vector<int64_t>& prompt_ids, bool use_mtp) const {
+    if (!live_session_ || live_use_mtp_ != use_mtp || pos_ == 0) return false;
+    if (hist_tokens_.size() != size_t(pos_) || prompt_ids.size() < hist_tokens_.size()) return false;
+    return std::equal(hist_tokens_.begin(), hist_tokens_.end(), prompt_ids.begin());
 }
 
 void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
@@ -2658,20 +2835,57 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
     ctx_.submit_and_wait();
 }
 
-void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp, bool save_cache,
+                                  bool host_logits) {
     static const bool cache_enabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") == nullptr;
     last_prefix_reuse_ = 0;
     if (prompt_ids.empty()) { reset_state(); return; }
-    size_t reused = cache_enabled ? restore_prompt_cache(prompt_ids, use_mtp) : 0;
+    size_t reused = 0;
+    if (live_prefix_match(prompt_ids, use_mtp)) {
+        reused = pos_;
+        last_prefix_reuse_ = pos_;
+        mtp_pending_tok_ = -1;
+        hc_pending_ = false;
+        hc_pending_sub_out_ = nullptr;
+        gpu_argmax_ready_ = false;
+        if (!host_logits) {
+            ctx_.begin_commands();
+            P16 am{};
+            am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = 0; am.u[2] = 0;
+            ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                                 {{logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+            ctx_.submit_and_wait();
+            gpu_argmax_ready_ = true;
+        }
+    } else if (cache_enabled) {
+        reused = restore_prompt_cache(prompt_ids, use_mtp);
+        if (reused == prompt_ids.size() && !host_logits) {
+            ctx_.begin_commands();
+            P16 am{};
+            am.u[0] = uint32_t(cfg.vocab_size); am.u[1] = 0; am.u[2] = 0;
+            ctx_.record_dispatch("argmax", am.u, sizeof(am.u), 1, 1, 1,
+                                 {{logits_buf_.get(), 0}, {argmax_buf_.get(), 0}});
+            ctx_.submit_and_wait();
+            gpu_argmax_ready_ = true;
+        }
+    }
     if (reused == 0) {
-        if (use_mtp) prepare_mtp_prefill(prompt_ids);
-        else { reset_state(); forward_chunk(prompt_ids, true); }
+        if (use_mtp) { reset_state(); run_mtp_prefill(prompt_ids, host_logits); }
+        else { reset_state(); forward_chunk(prompt_ids, true, host_logits, !host_logits); }
     } else if (reused < prompt_ids.size()) {
         std::vector<int64_t> suffix(prompt_ids.begin() + std::ptrdiff_t(reused), prompt_ids.end());
-        if (use_mtp) run_mtp_prefill(suffix);
-        else forward_chunk(suffix, true);
+        if (use_mtp) run_mtp_prefill(suffix, host_logits);
+        else forward_chunk(suffix, true, host_logits, !host_logits);
     }
-    if (cache_enabled) save_prompt_cache(prompt_ids, use_mtp);
+    live_session_ = true;
+    live_use_mtp_ = use_mtp;
+    if (save_cache && cache_enabled) save_prompt_cache(prompt_ids, use_mtp);
+}
+
+void Model::save_generation_cache(bool use_mtp) {
+    static const bool cache_enabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") == nullptr;
+    if (!cache_enabled || hist_tokens_.empty() || hist_tokens_.size() != size_t(pos_)) return;
+    save_prompt_cache(hist_tokens_, use_mtp);
 }
 
 std::vector<int64_t> Model::generate_greedy(const std::vector<int64_t>& prompt_ids, int max_new_tokens,

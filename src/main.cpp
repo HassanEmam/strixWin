@@ -122,6 +122,12 @@ struct Engine {
     double metrics_prefill_s = 0.0, metrics_decode_s = 0.0, metrics_ttft_s = 0.0;
     double metrics_last_prefill_s = 0.0, metrics_last_decode_s = 0.0, metrics_last_ttft_s = 0.0;
     int metrics_last_prompt_tokens = 0, metrics_last_completion_tokens = 0;
+    bool metrics_live_active = false, metrics_live_in_prefill = false, metrics_live_decoding = false;
+    bool metrics_live_ttft_recorded = false;
+    int metrics_live_prompt_tokens = 0, metrics_live_completion_tokens = 0;
+    uint32_t metrics_live_prefix_reused_tokens = 0;
+    double metrics_live_prefill_s = 0.0, metrics_live_decode_s = 0.0, metrics_live_ttft_s = 0.0;
+    std::chrono::steady_clock::time_point metrics_live_started{}, metrics_live_phase_started{};
     std::chrono::steady_clock::time_point metrics_started = std::chrono::steady_clock::now();
 
     explicit Engine(const Args& a) : args(a), rng(a.seed_set ? a.seed : std::random_device{}()) {}
@@ -150,20 +156,80 @@ struct Engine {
         }
     };
 
+    void begin_live_metrics(std::chrono::steady_clock::time_point started, int prompt_tokens) {
+        std::lock_guard<std::mutex> lk(metrics_mtx);
+        metrics_live_active = true;
+        metrics_live_in_prefill = true;
+        metrics_live_decoding = false;
+        metrics_live_ttft_recorded = false;
+        metrics_live_prompt_tokens = prompt_tokens;
+        metrics_live_completion_tokens = 0;
+        metrics_live_prefix_reused_tokens = 0;
+        metrics_live_prefill_s = metrics_live_decode_s = metrics_live_ttft_s = 0.0;
+        metrics_live_started = metrics_live_phase_started = started;
+    }
+
+    void finish_live_prefill(uint32_t prefix_reused, double prefill_s,
+                             std::chrono::steady_clock::time_point decode_started) {
+        std::lock_guard<std::mutex> lk(metrics_mtx);
+        metrics_live_prefix_reused_tokens = prefix_reused;
+        metrics_live_prefill_s = prefill_s;
+        metrics_live_in_prefill = false;
+        metrics_live_decoding = true;
+        metrics_live_phase_started = decode_started;
+    }
+
+    void update_live_tokens(int completion_tokens, bool ttft_recorded, double ttft_s) {
+        std::lock_guard<std::mutex> lk(metrics_mtx);
+        metrics_live_completion_tokens = completion_tokens;
+        metrics_live_ttft_recorded = ttft_recorded;
+        if (ttft_recorded) metrics_live_ttft_s = ttft_s;
+    }
+
+    void finish_live_decode(double decode_s) {
+        std::lock_guard<std::mutex> lk(metrics_mtx);
+        metrics_live_decode_s = decode_s;
+        metrics_live_decoding = false;
+    }
+
+    void commit_live_metrics_locked(std::chrono::steady_clock::time_point now) {
+        if (!metrics_live_active) return;
+        double prefill_s = metrics_live_prefill_s;
+        double decode_s = metrics_live_decode_s;
+        if (metrics_live_in_prefill)
+            prefill_s += std::chrono::duration<double>(now - metrics_live_phase_started).count();
+        if (metrics_live_decoding)
+            decode_s += std::chrono::duration<double>(now - metrics_live_phase_started).count();
+        metrics_prompt_tokens += uint64_t(std::max(0, metrics_live_prompt_tokens));
+        metrics_completion_tokens += uint64_t(std::max(0, metrics_live_completion_tokens));
+        if (metrics_live_prefix_reused_tokens > 0) ++metrics_prefix_cache_hits;
+        metrics_prefix_reused_tokens += metrics_live_prefix_reused_tokens;
+        metrics_prefill_s += std::max(0.0, prefill_s);
+        metrics_decode_s += std::max(0.0, decode_s);
+        if (metrics_live_ttft_recorded) metrics_ttft_s += std::max(0.0, metrics_live_ttft_s);
+        metrics_live_active = false;
+        metrics_live_in_prefill = metrics_live_decoding = metrics_live_ttft_recorded = false;
+    }
+
+    struct LiveMetricsGuard {
+        Engine& engine;
+        LiveMetricsGuard(Engine& e, std::chrono::steady_clock::time_point started, int prompt_tokens) : engine(e) {
+            engine.begin_live_metrics(started, prompt_tokens);
+        }
+        ~LiveMetricsGuard() {
+            std::lock_guard<std::mutex> lk(engine.metrics_mtx);
+            engine.commit_live_metrics_locked(std::chrono::steady_clock::now());
+        }
+    };
+
     void record_metrics(const GenResult& r) {
         std::lock_guard<std::mutex> lk(metrics_mtx);
+        commit_live_metrics_locked(std::chrono::steady_clock::now());
         ++metrics_requests;
         if (r.finish_reason == "stop") ++metrics_finish_stop;
         else if (r.finish_reason == "cancelled") ++metrics_finish_cancelled;
         else ++metrics_finish_length;
-        metrics_prompt_tokens += uint64_t(std::max(0, r.prompt_tokens));
-        metrics_completion_tokens += uint64_t(std::max(0, r.completion_tokens));
-        if (r.prefix_reused_tokens > 0) ++metrics_prefix_cache_hits;
-        metrics_prefix_reused_tokens += r.prefix_reused_tokens;
         metrics_last_prefix_reused_tokens = r.prefix_reused_tokens;
-        metrics_prefill_s += std::max(0.0, r.prefill_s);
-        metrics_decode_s += std::max(0.0, r.gen_s);
-        metrics_ttft_s += std::max(0.0, r.ttft_s);
         metrics_last_prompt_tokens = r.prompt_tokens;
         metrics_last_completion_tokens = r.completion_tokens;
         metrics_last_prefill_s = r.prefill_s;
@@ -173,12 +239,36 @@ struct Engine {
 
     std::string metrics_text() {
         std::lock_guard<std::mutex> lk(metrics_mtx);
-        double uptime = std::chrono::duration<double>(std::chrono::steady_clock::now() - metrics_started).count();
-        double prefill_rate = metrics_prefill_s > 0.0 ? metrics_prompt_tokens / metrics_prefill_s : 0.0;
-        double decode_rate = metrics_decode_s > 0.0 ? metrics_completion_tokens / metrics_decode_s : 0.0;
+        auto now = std::chrono::steady_clock::now();
+        double uptime = std::chrono::duration<double>(now - metrics_started).count();
+        double active_elapsed = metrics_live_active ? std::chrono::duration<double>(now - metrics_live_started).count() : 0.0;
+        double active_prefill_s = metrics_live_active ? metrics_live_prefill_s : 0.0;
+        double active_decode_s = metrics_live_active ? metrics_live_decode_s : 0.0;
+        if (metrics_live_active && metrics_live_in_prefill)
+            active_prefill_s += std::chrono::duration<double>(now - metrics_live_phase_started).count();
+        if (metrics_live_active && metrics_live_decoding)
+            active_decode_s += std::chrono::duration<double>(now - metrics_live_phase_started).count();
+        int active_prompt_tokens = metrics_live_active ? metrics_live_prompt_tokens : 0;
+        int active_completion_tokens = metrics_live_active ? metrics_live_completion_tokens : 0;
+        uint32_t active_prefix_reused = metrics_live_active ? metrics_live_prefix_reused_tokens : 0;
+        uint64_t prompt_tokens = metrics_prompt_tokens + uint64_t(std::max(0, active_prompt_tokens));
+        uint64_t completion_tokens = metrics_completion_tokens + uint64_t(std::max(0, active_completion_tokens));
+        uint64_t prefix_cache_hits = metrics_prefix_cache_hits + (active_prefix_reused > 0 ? 1u : 0u);
+        uint64_t prefix_reused_tokens = metrics_prefix_reused_tokens + active_prefix_reused;
+        double prefill_s = metrics_prefill_s + active_prefill_s;
+        double decode_s = metrics_decode_s + active_decode_s;
+        double active_ttft_s = 0.0;
+        if (metrics_live_active)
+            active_ttft_s = metrics_live_ttft_recorded ? metrics_live_ttft_s : active_elapsed;
+        double ttft_s = metrics_ttft_s + (metrics_live_active && metrics_live_ttft_recorded ? metrics_live_ttft_s : 0.0);
+        uint64_t ttft_count = metrics_requests + (metrics_live_active && metrics_live_ttft_recorded ? 1u : 0u);
+        double prefill_rate = prefill_s > 0.0 ? prompt_tokens / prefill_s : 0.0;
+        double decode_rate = decode_s > 0.0 ? completion_tokens / decode_s : 0.0;
+        double active_prefill_rate = active_prefill_s > 0.0 ? active_prompt_tokens / active_prefill_s : 0.0;
+        double active_decode_rate = active_decode_s > 0.0 ? active_completion_tokens / active_decode_s : 0.0;
         double last_prefill_rate = metrics_last_prefill_s > 0.0 ? metrics_last_prompt_tokens / metrics_last_prefill_s : 0.0;
         double last_decode_rate = metrics_last_decode_s > 0.0 ? metrics_last_completion_tokens / metrics_last_decode_s : 0.0;
-        double average_ttft = metrics_requests > 0 ? metrics_ttft_s / metrics_requests : 0.0;
+        double average_ttft = ttft_count > 0 ? ttft_s / ttft_count : 0.0;
         bool flash_enabled = !std::getenv("STRIXWIN_OLD_QSA") && !std::getenv("STRIXWIN_OLD_PF_ATTN");
         std::ostringstream s;
         s << std::setprecision(8);
@@ -195,34 +285,56 @@ struct Engine {
           << "strixwin_request_finish_total{reason=\"stop\"} " << metrics_finish_stop << "\n"
           << "strixwin_request_finish_total{reason=\"length\"} " << metrics_finish_length << "\n"
           << "strixwin_request_finish_total{reason=\"cancelled\"} " << metrics_finish_cancelled << "\n"
-          << "# HELP strixwin_prompt_tokens_total Prompt tokens processed.\n# TYPE strixwin_prompt_tokens_total counter\n"
-          << "strixwin_prompt_tokens_total " << metrics_prompt_tokens << "\n"
-          << "# HELP strixwin_completion_tokens_total Completion tokens generated.\n# TYPE strixwin_completion_tokens_total counter\n"
-          << "strixwin_completion_tokens_total " << metrics_completion_tokens << "\n"
-          << "# HELP strixwin_prefix_cache_hits_total Requests that reused a saved prompt prefix.\n# TYPE strixwin_prefix_cache_hits_total counter\n"
-          << "strixwin_prefix_cache_hits_total " << metrics_prefix_cache_hits << "\n"
-          << "# HELP strixwin_prefix_reused_tokens_total Prompt tokens skipped through prefix-cache restoration.\n# TYPE strixwin_prefix_reused_tokens_total counter\n"
-          << "strixwin_prefix_reused_tokens_total " << metrics_prefix_reused_tokens << "\n"
-          << "# HELP strixwin_last_prefix_reused_tokens Prompt tokens reused by the last request.\n# TYPE strixwin_last_prefix_reused_tokens gauge\n"
+          << "# HELP strixwin_prompt_tokens_total Prompt tokens accepted for processing, including active requests.\n# TYPE strixwin_prompt_tokens_total counter\n"
+          << "strixwin_prompt_tokens_total " << prompt_tokens << "\n"
+          << "# HELP strixwin_completion_tokens_total Completion tokens generated, including active requests.\n# TYPE strixwin_completion_tokens_total counter\n"
+          << "strixwin_completion_tokens_total " << completion_tokens << "\n"
+          << "# HELP strixwin_prefix_cache_hits_total Requests that reused a saved prompt prefix, including active requests.\n# TYPE strixwin_prefix_cache_hits_total counter\n"
+          << "strixwin_prefix_cache_hits_total " << prefix_cache_hits << "\n"
+          << "# HELP strixwin_prefix_reused_tokens_total Prompt tokens skipped through prefix-cache restoration, including active requests.\n# TYPE strixwin_prefix_reused_tokens_total counter\n"
+          << "strixwin_prefix_reused_tokens_total " << prefix_reused_tokens << "\n"
+          << "# HELP strixwin_last_prefix_reused_tokens Prompt tokens reused by the last completed request.\n# TYPE strixwin_last_prefix_reused_tokens gauge\n"
           << "strixwin_last_prefix_reused_tokens " << metrics_last_prefix_reused_tokens << "\n"
-          << "# HELP strixwin_prefill_seconds_total Time spent in prefill.\n# TYPE strixwin_prefill_seconds_total counter\n"
-          << "strixwin_prefill_seconds_total " << metrics_prefill_s << "\n"
-          << "# HELP strixwin_decode_seconds_total Time spent in decode.\n# TYPE strixwin_decode_seconds_total counter\n"
-          << "strixwin_decode_seconds_total " << metrics_decode_s << "\n"
-          << "# HELP strixwin_prefill_tokens_per_second Aggregate prompt tokens per second.\n# TYPE strixwin_prefill_tokens_per_second gauge\n"
+          << "# HELP strixwin_prefill_seconds_total Time spent in prefill, including active requests.\n# TYPE strixwin_prefill_seconds_total counter\n"
+          << "strixwin_prefill_seconds_total " << prefill_s << "\n"
+          << "# HELP strixwin_decode_seconds_total Time spent in decode, including active requests.\n# TYPE strixwin_decode_seconds_total counter\n"
+          << "strixwin_decode_seconds_total " << decode_s << "\n"
+          << "# HELP strixwin_prefill_tokens_per_second Aggregate prompt tokens per second, including active requests.\n# TYPE strixwin_prefill_tokens_per_second gauge\n"
           << "strixwin_prefill_tokens_per_second " << prefill_rate << "\n"
-          << "# HELP strixwin_decode_tokens_per_second Aggregate completion tokens per second.\n# TYPE strixwin_decode_tokens_per_second gauge\n"
+          << "# HELP strixwin_decode_tokens_per_second Aggregate completion tokens per second, including active requests.\n# TYPE strixwin_decode_tokens_per_second gauge\n"
           << "strixwin_decode_tokens_per_second " << decode_rate << "\n"
           << "# HELP strixwin_last_request_prefill_tokens_per_second Prefill rate of the last completed request.\n# TYPE strixwin_last_request_prefill_tokens_per_second gauge\n"
           << "strixwin_last_request_prefill_tokens_per_second " << last_prefill_rate << "\n"
           << "# HELP strixwin_last_request_decode_tokens_per_second Decode rate of the last completed request.\n# TYPE strixwin_last_request_decode_tokens_per_second gauge\n"
           << "strixwin_last_request_decode_tokens_per_second " << last_decode_rate << "\n"
-          << "# HELP strixwin_time_to_first_token_seconds_total Cumulative time to the first generated token.\n# TYPE strixwin_time_to_first_token_seconds_total counter\n"
-          << "strixwin_time_to_first_token_seconds_total " << metrics_ttft_s << "\n"
-          << "# HELP strixwin_average_time_to_first_token_seconds Average time to the first generated token.\n# TYPE strixwin_average_time_to_first_token_seconds gauge\n"
+          << "# HELP strixwin_time_to_first_token_seconds_total Cumulative time to the first generated token, including active requests after their first token.\n# TYPE strixwin_time_to_first_token_seconds_total counter\n"
+          << "strixwin_time_to_first_token_seconds_total " << ttft_s << "\n"
+          << "# HELP strixwin_average_time_to_first_token_seconds Average time to the first generated token, including active requests after their first token.\n# TYPE strixwin_average_time_to_first_token_seconds gauge\n"
           << "strixwin_average_time_to_first_token_seconds " << average_ttft << "\n"
           << "# HELP strixwin_last_time_to_first_token_seconds Time to the first token for the last completed request.\n# TYPE strixwin_last_time_to_first_token_seconds gauge\n"
           << "strixwin_last_time_to_first_token_seconds " << metrics_last_ttft_s << "\n"
+          << "# HELP strixwin_active_request Whether one request currently owns the inference engine.\n# TYPE strixwin_active_request gauge\n"
+          << "strixwin_active_request " << (metrics_live_active ? 1 : 0) << "\n"
+          << "# HELP strixwin_active_request_decoding Whether the active request has completed prefill and is decoding.\n# TYPE strixwin_active_request_decoding gauge\n"
+          << "strixwin_active_request_decoding " << (metrics_live_active && metrics_live_decoding ? 1 : 0) << "\n"
+          << "# HELP strixwin_active_request_elapsed_seconds Elapsed time of the active request after engine acquisition.\n# TYPE strixwin_active_request_elapsed_seconds gauge\n"
+          << "strixwin_active_request_elapsed_seconds " << active_elapsed << "\n"
+          << "# HELP strixwin_active_request_prompt_tokens Prompt tokens in the active request.\n# TYPE strixwin_active_request_prompt_tokens gauge\n"
+          << "strixwin_active_request_prompt_tokens " << active_prompt_tokens << "\n"
+          << "# HELP strixwin_active_request_completion_tokens Completion tokens generated by the active request.\n# TYPE strixwin_active_request_completion_tokens gauge\n"
+          << "strixwin_active_request_completion_tokens " << active_completion_tokens << "\n"
+          << "# HELP strixwin_active_request_prefix_reused_tokens Prompt tokens reused by the active request.\n# TYPE strixwin_active_request_prefix_reused_tokens gauge\n"
+          << "strixwin_active_request_prefix_reused_tokens " << active_prefix_reused << "\n"
+          << "# HELP strixwin_active_request_prefill_seconds Prefill time of the active request.\n# TYPE strixwin_active_request_prefill_seconds gauge\n"
+          << "strixwin_active_request_prefill_seconds " << active_prefill_s << "\n"
+          << "# HELP strixwin_active_request_decode_seconds Decode time of the active request.\n# TYPE strixwin_active_request_decode_seconds gauge\n"
+          << "strixwin_active_request_decode_seconds " << active_decode_s << "\n"
+          << "# HELP strixwin_active_request_prefill_tokens_per_second Current prefill rate of the active request.\n# TYPE strixwin_active_request_prefill_tokens_per_second gauge\n"
+          << "strixwin_active_request_prefill_tokens_per_second " << active_prefill_rate << "\n"
+          << "# HELP strixwin_active_request_decode_tokens_per_second Current decode rate of the active request.\n# TYPE strixwin_active_request_decode_tokens_per_second gauge\n"
+          << "strixwin_active_request_decode_tokens_per_second " << active_decode_rate << "\n"
+          << "# HELP strixwin_active_request_time_to_first_token_seconds Elapsed wait for the first token, then the measured TTFT of the active request.\n# TYPE strixwin_active_request_time_to_first_token_seconds gauge\n"
+          << "strixwin_active_request_time_to_first_token_seconds " << active_ttft_s << "\n"
           << "# HELP strixwin_flash_attention_enabled Whether online-softmax Vulkan attention is enabled.\n# TYPE strixwin_flash_attention_enabled gauge\n"
           << "strixwin_flash_attention_enabled " << (flash_enabled ? 1 : 0) << "\n"
           << "# HELP strixwin_context_length Configured serving context length.\n# TYPE strixwin_context_length gauge\n"
@@ -257,10 +369,12 @@ struct Engine {
         out.finish_reason = "length";
 
         bool use_mtp_greedy = (scfg.temperature <= 1e-5 && args.num_draft_tokens > 0 && model.mtp_available());
+        bool greedy = (scfg.temperature <= 1e-5);
         auto t0 = std::chrono::steady_clock::now();
+        LiveMetricsGuard live_metrics_guard(*this, t0, int(prompt_ids.size()));
         bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
-        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy);
+        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy);
         out.prefix_reused_tokens = model.last_prefix_reuse();
         if (use_mtp_greedy) {
             mtp_first_tok = model.mtp_begin_greedy();
@@ -268,6 +382,7 @@ struct Engine {
         auto t1 = std::chrono::steady_clock::now();
         out.prefill_s = std::chrono::duration<double>(t1 - t0).count();
         out.prompt_tokens = int(prompt_ids.size());
+        finish_live_prefill(out.prefix_reused_tokens, out.prefill_s, t1);
 
         std::vector<int64_t> stop_ids = {248046, 248044, int64_t(model.tokenizer().eos_token_id())};
         auto is_stop_id = [&](int64_t id) {
@@ -283,8 +398,13 @@ struct Engine {
                 out.ttft_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 ttft_recorded = true;
             }
-            if (is_stop_id(tok)) { out.finish_reason = "stop"; return false; }
+            if (is_stop_id(tok)) {
+                update_live_tokens(out.completion_tokens, ttft_recorded, out.ttft_s);
+                out.finish_reason = "stop";
+                return false;
+            }
             out.completion_tokens++;
+            update_live_tokens(out.completion_tokens, ttft_recorded, out.ttft_s);
             bool cur_is_reasoning = in_reasoning;
             if (tok == 248069) {
                 in_reasoning = false;
@@ -316,8 +436,17 @@ struct Engine {
             return true;
         };
 
+        bool prompt_cache_saved = false;
+        auto save_prompt_after_first = [&]() {
+            if (prompt_cache_saved) return;
+            model.ensure_last_logits();
+            model.save_prompt_prefix_cache(prompt_ids, use_mtp_greedy);
+            prompt_cache_saved = true;
+        };
+
         if (use_mtp_greedy) {
             if (mtp_first_tok >= 0) handle_tok(mtp_first_tok);
+            save_prompt_after_first();
             while (out.completion_tokens < max_new && out.finish_reason == "length") {
                 auto batch = model.mtp_speculative_round(args.num_draft_tokens, -1);
                 if (batch.empty()) { out.finish_reason = "length"; break; }
@@ -330,18 +459,21 @@ struct Engine {
             }
         } else if (scfg.temperature <= 1e-5) {
             int64_t tok = model.last_argmax_gpu();
-            for (int step = 0; step < max_new; ++step) {
+            handle_tok(tok);
+            save_prompt_after_first();
+            for (int step = 1; step < max_new && out.completion_tokens < max_new && out.finish_reason == "length"; ++step) {
+                tok = model.forward_chunk_argmax_gpu({tok});
                 if (!handle_tok(tok)) break;
-                if (step + 1 < max_new && out.completion_tokens < max_new)
-                    tok = model.forward_chunk_argmax_gpu({tok});
             }
         } else {
             for (int step = 0; step < max_new; ++step) {
                 int64_t tok = sample_token(model.last_logits(), scfg, active_rng);
                 if (!handle_tok(tok)) break;
+                if (step == 0) save_prompt_after_first();
                 if (step + 1 < max_new && out.completion_tokens < max_new)
                     model.forward_chunk({tok}, true);
             }
+            save_prompt_after_first();
         }
         // Flush incomplete UTF-8 tails
         std::string tail_r = model.tokenizer().flush_pending_bytes(pending_reason_bytes);
@@ -349,6 +481,8 @@ struct Engine {
         if (!tail_r.empty()) { out.reasoning += tail_r; if (emit_delta) emit_delta("", tail_r); }
         if (!tail_c.empty()) { out.content += tail_c; if (emit_delta) emit_delta(tail_c, ""); }
         out.gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        finish_live_decode(out.gen_s);
+        model.save_generation_cache(use_mtp_greedy);
         record_metrics(out);
         metrics_guard.completed = true;
     }
@@ -419,9 +553,10 @@ SamplingConfig sampling_from_request(const Json& body, const Args& a, std::mt199
     return s;
 }
 
-std::string usage_json(int p, int c) {
+std::string usage_json(int p, int c, uint32_t cached = 0) {
     return "{\"prompt_tokens\":" + std::to_string(p) + ",\"completion_tokens\":" + std::to_string(c) +
-           ",\"total_tokens\":" + std::to_string(p + c) + "}";
+           ",\"total_tokens\":" + std::to_string(p + c) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached) + "}}";
 }
 
 } // namespace
@@ -580,13 +715,13 @@ int main(int argc, char** argv) {
                         std::string finish = r.finish_reason == "length" ? "length" : "stop";
                         resp.body = "{\"id\":\"" + gen_id() + "\",\"object\":\"chat.completion\",\"created\":" + created +
                                     ",\"model\":\"" + Json::escape_string(args.served_name) + "\",\"choices\":[{\"index\":0,\"message\":" + msg +
-                                    ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage_json(r.prompt_tokens, r.completion_tokens) + "}";
+                                    ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage_json(r.prompt_tokens, r.completion_tokens, r.prefix_reused_tokens) + "}";
                     } else {
                         std::string finish = r.finish_reason == "length" ? "length" : "stop";
                         resp.body = "{\"id\":\"" + gen_id() + "\",\"object\":\"text_completion\",\"created\":" + created +
                                     ",\"model\":\"" + Json::escape_string(args.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
                                     Json::escape_string(r.content) + "\",\"finish_reason\":\"" + finish + "\"}],\"usage\":" +
-                                    usage_json(r.prompt_tokens, r.completion_tokens) + "}";
+                                    usage_json(r.prompt_tokens, r.completion_tokens, r.prefix_reused_tokens) + "}";
                     }
                     return;
                 }

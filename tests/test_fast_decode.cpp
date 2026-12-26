@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
@@ -47,6 +48,77 @@ int main() try {
         ctx.download(b, h.data(), h.size() * 4ull);
         return h;
     };
+
+    if (std::getenv("QSA_BENCH")) {
+        ctx.gpu_timestamps_enabled = true;
+        const uint32_t M = std::getenv("QSA_BENCH_M") ? uint32_t(std::atoi(std::getenv("QSA_BENCH_M"))) : 256u;
+        const int inner = std::getenv("QSA_BENCH_INNER") ? std::max(1, std::atoi(std::getenv("QSA_BENCH_INNER"))) : 3;
+        for (uint32_t target : {2048u, 3072u, 4096u, 8192u, 16384u, 32768u}) {
+            const uint32_t past = target - M, nb = target / 4u, max_blocks = nb + 2u;
+            const uint32_t mw = (max_blocks + 31u) / 32u;
+            std::vector<float> qh(size_t(M) * 512u), pk_h(size_t(nb) * 128u);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            for (auto& v : qh) v = dist(rng);
+            if (std::getenv("QSA_CORRELATED")) {
+                for (uint32_t m0 = 0; m0 < M; m0 += 4u)
+                    for (uint32_t r = 1; r < 4u && m0 + r < M; ++r)
+                        for (uint32_t c = 0; c < 512u; ++c)
+                            qh[(size_t(m0) + r) * 512u + c] = qh[size_t(m0) * 512u + c] + dist(rng) * 0.02f;
+            }
+            for (auto& v : pk_h) v = dist(rng);
+            auto iq = ctx.create_buffer(qh.size() * 4ull), pk = ctx.create_buffer(pk_h.size() * 4ull);
+            ctx.upload(*iq, qh.data(), qh.size() * 4ull);
+            ctx.upload(*pk, pk_h.data(), pk_h.size() * 4ull);
+            std::shared_ptr<GpuBuffer> masks[3] = {bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw)};
+            auto ss = bu32(size_t(M) * max_blocks);
+            P16 qs{};
+            qs.u[0] = M; qs.u[1] = past; qs.u[2] = 512u; qs.u[3] = mw; qs.u[4] = mw;
+            qs.u[7] = max_blocks; qs.u[8] = nb;
+            auto run = [&](int variant) {
+                const char* pipes[3] = {"qsa_select_fast", "qsa_select_long", "qsa_select_long_share4"};
+                uint32_t groups = variant == 2 ? (M + 3u) / 4u : M;
+                ctx.begin_commands();
+                for (int i = 0; i < inner; ++i)
+                    ctx.record_dispatch(pipes[variant], qs.u, 64, groups, 1, 1,
+                                        {{iq.get(), 0}, {pk.get(), 0}, {masks[variant].get(), 0}, {ss.get(), 0}});
+                ctx.submit_and_wait();
+                return ctx.last_gpu_submit_ms / double(inner);
+            };
+            run(0); run(1); run(2);
+            double sum[3] = {0.0, 0.0, 0.0}, best[3] = {1e9, 1e9, 1e9};
+            const int reps = 6;
+            for (int r = 0; r < reps; ++r) {
+                for (int pass = 0; pass < 3; ++pass) {
+                    int variant = (r + pass) % 3;
+                    double ms = run(variant);
+                    sum[variant] += ms;
+                    best[variant] = std::min(best[variant], ms);
+                }
+            }
+            run(0); run(1); run(2);
+            auto mf = dl(*masks[0], size_t(M) * mw), ml = dl(*masks[1], size_t(M) * mw), ms = dl(*masks[2], size_t(M) * mw);
+            uint32_t long_diffs = 0;
+            uint64_t reference_bits = 0, shared_bits = 0, intersection_bits = 0;
+            for (size_t i = 0; i < mf.size(); ++i) if (mf[i] != ml[i]) ++long_diffs;
+            for (uint32_t m = 0; m < M; ++m) {
+                uint32_t avail = std::min((past + m + 1u) / 4u, nb);
+                for (uint32_t j = 0; j < avail; ++j) {
+                    bool a = ((mf[size_t(m) * mw + (j >> 5u)] >> (j & 31u)) & 1u) != 0;
+                    bool b = ((ms[size_t(m) * mw + (j >> 5u)] >> (j & 31u)) & 1u) != 0;
+                    reference_bits += a; shared_bits += b; intersection_bits += a && b;
+                }
+            }
+            double af = sum[0] / reps, al = sum[1] / reps, ash = sum[2] / reps;
+            double recall = reference_bits ? double(intersection_bits) / reference_bits : 1.0;
+            double precision = shared_bits ? double(intersection_bits) / shared_bits : 1.0;
+            std::printf("QSA_BENCH M=%u tokens=%u blocks=%u fast=%.3f long=%.3f share4=%.3f ms best=%.3f/%.3f/%.3f share/long=%.3f recall=%.4f precision=%.4f long_mask_diffs=%u\n",
+                        M, target, nb, af, al, ash, best[0], best[1], best[2], ash / al, recall, precision, long_diffs);
+            if (long_diffs) ok = false;
+        }
+        std::printf("QSA_BENCH: %s\n", ok ? "PASS" : "FAIL");
+        std::fflush(stdout);
+        std::_Exit(ok ? 0 : 1);
+    }
 
     // 1. Non-expert wave GEMV generic + specialized vs exl3_gemv_fast
     {

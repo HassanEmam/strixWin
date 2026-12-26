@@ -51,6 +51,29 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
 .\build\win-release\strixwin.exe serve --port 8000 --mtp
 ```
 
+For long-context Cyber-Frost serving with all retained prefill optimizations, run from the repository root:
+
+```powershell
+# Optional approximate four-token shared-mask selection (faster; logits can differ)
+$env:STRIXWIN_QSA_SHARE4 = "1"
+
+# Keep the exact early-histogram optimization enabled
+Remove-Item Env:STRIXWIN_OLD_QSA_EARLY_HIST -ErrorAction SilentlyContinue
+
+.\build\win-release\strixwin.exe serve `
+  --model_dir "C:\Users\hassa\.cache\huggingface\hub\models--Mia-AiLab--Cyber-Frost-35B-EXL3-3.5bpw\snapshots\297ce0b3b9ee94b34f59fe441c65da8cc33548f6" `
+  --tokenizer_dir "C:\Users\hassa\inference\.cyber-frost-stage" `
+  --host 127.0.0.1 `
+  --port 8090 `
+  --max_ctx 131072 `
+  --chunk_size 4096 `
+  --mtp `
+  --num_draft_tokens 2
+```
+
+Exact early-histogram selection, FP16 prefill K/V mirrors, flash attention, the four-entry prefix cache, and SSD-streamed
+PLE are enabled by default. Omit `$env:STRIXWIN_QSA_SHARE4` for output-exact prefill without the shared-mask approximation.
+
 - `--mtp` uses built-in MTP draft head with exact greedy target verification for `temperature == 0` requests. Sampling requests
   (`temperature > 0`) use standard top-k/top-p sampling. Optional env knobs:
   - `STRIXWIN_DRAFT_TOKENS`: default draft count for `--mtp` (default `2`).
@@ -68,8 +91,9 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_GDN=1`: use legacy `gdn_recur` instead of register-resident `gdn_recur_reg` (A/B knob; default `gdn_recur_reg`).
   - `STRIXWIN_OLD_GDN_CONV=1`: use separate `gdn_conv` + `gdn_recur_reg` instead of the default fused non-history decode path at `M <= 4`.
   - `STRIXWIN_OLD_HC_APPLY_NORM=1`: disable deferred `gr_apply` + next `gr_norm` fusion at `M <= 4`.
-  - `STRIXWIN_NO_PREFIX_CACHE=1`: disable the default two-entry LRU post-prefill prompt-prefix cache.
-  - `STRIXWIN_PREFIX_CACHE_ENTRIES`: number of LRU prompt-prefix entries, clamped to 1–4 (default `2`). Each request restores the longest exact saved prefix with a matching MTP mode.
+  - `STRIXWIN_NO_PREFIX_CACHE=1`: disable the default four-entry LRU post-prefill prompt-prefix cache.
+  - `STRIXWIN_PREFIX_CACHE_ENTRIES`: number of LRU prompt-prefix entries, clamped to 1–4 (default `4`). Each request restores the longest exact saved prefix with a matching MTP mode. Saved entries stay under an 8 GiB total attention-state budget.
+  - `STRIXWIN_OLD_PLE_OVERLAP=1`: gather SSD PLE rows serially while recording the first prefill blocks, instead of overlapping that gather with the first block.
   - `STRIXWIN_OLD_GDN_CHUNK=1`: use `gdn_recur_reg` for large prefill chunks instead of the default 16-token WY `gdn_chunk` path.
   - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).
   - `STRIXWIN_OLD_SMALL_M=1`: disable the `M=5–64` shape-selective 16/32/64-row WMMA paths and the `M=5–15` eight-row vocabulary-head GEMV.
@@ -77,6 +101,8 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   - `STRIXWIN_OLD_MOE_WMMA=1`: disable the six-kernel grouped MoE WMMA prefill pipeline.
   - `STRIXWIN_OLD_PF_ATTN=1`: use legacy `attn_qsa` for prefill instead of `attn_qsa_pf`.
   - `STRIXWIN_OLD_QSA_H16=1`: disable FP16 K/V mirrors for compact-index prefill attention and restore FP32 gathers. Decode always uses the FP32 cache path.
+  - `STRIXWIN_OLD_QSA_EARLY_HIST=1`: keep binary-search QSA selection below 8,192 blocks for all batches instead of the default exact histogram path at `M>=64` above 512 blocks.
+  - `STRIXWIN_QSA_SHARE4=1`: opt-in approximate long-prefill selection that shares one four-token group's mask; faster but not output-equivalent, off by default.
   - `STRIXWIN_OLD_BATCH=1`: restore barriers after every dispatch instead of coalescing independent GDN/attention projection boundaries.
   - `STRIXWIN_PRIORITY_NORMAL=1`: keep normal process priority. By default `Model::load` sets `ABOVE_NORMAL_PRIORITY_CLASS` on Windows
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).
@@ -100,6 +126,8 @@ Note: that Hugging Face snapshot contains weights/config but **no `tokenizer.jso
   `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`), `stop`, `seed`, `max_tokens`/`max_completion_tokens`,
   `temperature` (default 1.0), `top_p` (0.95), `top_k` (20), `min_p` (0.0). Content can be string or `[{"type":"text","text":"..."}]` parts.
 - `POST /v1/completions` — non-stream and SSE for string prompts.
+- `GET /metrics` — Prometheus metrics with live active-request prefill/decode elapsed time, token counts, rates, prefix reuse,
+  and TTFT via `strixwin_active_request_*`; aggregate counters and rates include in-flight work.
 - Optional `--api_key` (Bearer token check on `/v1/*` paths).
 
 CLI one-shot generation:
