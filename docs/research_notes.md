@@ -415,3 +415,14 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Extended the ordered prefix scan to `qsa_select_fast`. Old/new binary and histogram masks match exactly in random and heavy-tie benchmarks.
     - Binary-selector timing improved **15–40% at M=1**, **35–44% at M=16**, and **27–42% at M=64**. Small-M long-histogram cases also improved throughout, so binary selection now enables the scan at every eligible M, and long selection enables it for all M<1,024. Existing large-M context thresholds remain unchanged.
     - The production opt-out is still `STRIXWIN_OLD_QSA_TIE_SCAN=1`. This is claimed as an isolated exact selector improvement; no long-decode throughput gain is quoted without a separate sustained long-context decode A/B.
+
+
+46. **Long-context decode A/B attempt (2026-12-27, inconclusive)**:
+    - A 13,301-token prompt was generated once and replayed three times from the exact prefix cache with 64 completion tokens. Every response hash matched. Cached TTFT was **0.034–0.138 s**, confirming cache restoration worked.
+    - Cached decode rates were **2.53 / 4.25 / 1.64 tok/s**, with request times **25.67 / 15.22 / 39.31 s**. The extreme non-monotonic throttling makes a tie-scan decode A/B invalid. The server was stopped and the comparison was not attempted. Small-M tie scan retains only its exact isolated selector claim; no long-decode throughput gain is quoted.
+
+
+47. **Cooled long-context decode A/B (2026-12-27, successful retry)**:
+    - Replaced item 46's hot 13K/64-token test with a 7,601-token prompt, 32 completion tokens, 180-second cooldowns, and four cached repetitions. Every response SHA-256 prefix was **8dcc0d84552bfbc9** in both modes.
+    - `STRIXWIN_OLD_QSA_TIE_SCAN=1` cached decode rates were **26.962 / 27.013 / 27.589 / 27.285 tok/s**, mean **27.212**. Enabled scan rates were **28.013 / 28.068 / 26.670 / 27.442 tok/s**, mean **27.548**, a **1.2% improvement**.
+    - Mean cached client time improved **1.2231 to 1.2062 s** (1.4%). Cached TTFT was approximately 7 ms in both modes. This supports a small real long-context decode benefit in addition to the isolated exact selector win.
