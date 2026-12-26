@@ -109,7 +109,7 @@ prefill without the shared-mask or reduced-budget approximations.
   - `STRIXWIN_QSA_SHARE4=1`: opt-in approximate long-prefill selection that shares one four-token group's mask; faster but not output-equivalent, off by default.
   - `STRIXWIN_QSA_PREFILL_BUDGET=N`: opt-in lower token budget for prefill attention at `M>=9` (checkpoint default 2,048); approximate, decode unchanged, off when unset.
   - `STRIXWIN_OLD_QSA_MASK_CLEAR=1`: restore full-context mask-row writes instead of the default active-range dense/sparse mask initialization for selectors at `M>=1024`.
-  - `STRIXWIN_OLD_QSA_TIE_SCAN=1`: restore serial smallest-index histogram tie selection instead of the exact ordered prefix scan used at `M=64–1023`, or larger batches at 4,096+ blocks.
+  - `STRIXWIN_OLD_QSA_TIE_SCAN=1`: restore serial smallest-index histogram tie selection instead of the exact ordered prefix scan used at `M=64–1023`, or larger batches at 4,096+ blocks (2,048+ for shared-mask selection).
   - `STRIXWIN_OLD_BATCH=1`: restore barriers after every dispatch instead of coalescing independent GDN/attention projection boundaries.
   - `STRIXWIN_PRIORITY_NORMAL=1`: keep normal process priority. By default `Model::load` sets `ABOVE_NORMAL_PRIORITY_CLASS` on Windows
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).

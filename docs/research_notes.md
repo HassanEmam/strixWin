@@ -403,3 +403,9 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - The serial 256-entry tie loop was replaced by a workgroup-ordered subgroup prefix scan. An initial subgroup-ballot rank implementation missed ties deterministically and was corrected using the same `subgroupShuffleUp` prefix primitive as compact-index expansion. Final random and heavy-integer cases match all readable mask words.
     - At M=256, prefix tie selection was **12–31% faster** on random scores and **9.6–36% faster** on heavy ties. At M=4,096 it was **5–7% faster at 16K–32K**, but **5% slower at 8K**; smaller batches won throughout. Production enables it for M=64..1023 and for larger batches only at 4,096+ blocks. `STRIXWIN_OLD_QSA_TIE_SCAN=1` opts out.
     - Matched 35K MTP A/B measured **33.480 s with scan versus 33.539 s without**, with identical logit **18.4748**. This 0.2% difference is noise, so only the exact isolated selector win is claimed, not an end-to-end improvement. `QSA_TIES=1` retains the heavy-tie benchmark mode.
+
+
+44. **Shared-mask ordered tie scan (2026-12-27, retained kernel win)**:
+    - Extended item 43's validated prefix scan to `qsa_select_long_share4`. Old/new shared masks match exactly in every readable word, so the approximation itself is unchanged.
+    - At M=256, shared-mask selector time improved **28–42%** across 3K–32K. At M=4,096 it improved **12.8% at 2K**, **11% at 3K**, **8.4% at 8K**, and **8% at 32K**; 4K was neutral and 16K was mixed. Shared-mask production scanning starts at 2,048 blocks, versus 4,096 for the exact selector.
+    - Combined share4/budget-1024 MTP output retained top-1 logit **18.013**. Timing runs were **34.528 s at 0.54 background cores** and **58.541 s at 1.35 cores** with the scan disabled; the second run's contamination makes the end-to-end comparison inconclusive. Only the interleaved kernel win is claimed.

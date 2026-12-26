@@ -71,18 +71,18 @@ int main() try {
             auto iq = ctx.create_buffer(qh.size() * 4ull), pk = ctx.create_buffer(pk_h.size() * 4ull);
             ctx.upload(*iq, qh.data(), qh.size() * 4ull);
             ctx.upload(*pk, pk_h.data(), pk_h.size() * 4ull);
-            std::shared_ptr<GpuBuffer> masks[5] = {bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw)};
+            std::shared_ptr<GpuBuffer> masks[6] = {bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw), bu32(size_t(M) * mw)};
             for (auto& mask : masks) ctx.fill_zero(*mask);
             auto ss = bu32(size_t(M) * max_blocks);
             P16 qs{};
             qs.u[0] = M; qs.u[1] = past; qs.u[2] = 512u; qs.u[3] = mw; qs.u[4] = mw;
             qs.u[7] = max_blocks; qs.u[8] = nb;
             auto run = [&](int variant) {
-                const char* pipes[5] = {"qsa_select_fast", "qsa_select_long", "qsa_select_long_share4", "qsa_select_long", "qsa_select_long"};
-                uint32_t groups = variant == 2 ? (M + 3u) / 4u : M;
+                const char* pipes[6] = {"qsa_select_fast", "qsa_select_long", "qsa_select_long_share4", "qsa_select_long", "qsa_select_long", "qsa_select_long_share4"};
+                uint32_t groups = (variant == 2 || variant == 5) ? (M + 3u) / 4u : M;
                 P16 q = qs;
                 if (variant == 3) q.u[9] = 1u;
-                if (variant == 4) q.u[10] = 1u;
+                if (variant == 4 || variant == 5) q.u[10] = 1u;
                 ctx.begin_commands();
                 for (int i = 0; i < inner; ++i)
                     ctx.record_dispatch(pipes[variant], q.u, 64, groups, 1, 1,
@@ -90,21 +90,22 @@ int main() try {
                 ctx.submit_and_wait();
                 return ctx.last_gpu_submit_ms / double(inner);
             };
-            run(0); run(1); run(2); run(3); run(4);
-            double sum[5] = {0.0, 0.0, 0.0, 0.0, 0.0}, best[5] = {1e9, 1e9, 1e9, 1e9, 1e9};
+            run(0); run(1); run(2); run(3); run(4); run(5);
+            double sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, best[6] = {1e9, 1e9, 1e9, 1e9, 1e9, 1e9};
             const int reps = 6;
             for (int r = 0; r < reps; ++r) {
-                for (int pass = 0; pass < 5; ++pass) {
-                    int variant = (r + pass) % 5;
+                for (int pass = 0; pass < 6; ++pass) {
+                    int variant = (r + pass) % 6;
                     double ms = run(variant);
                     sum[variant] += ms;
                     best[variant] = std::min(best[variant], ms);
                 }
             }
-            run(0); run(1); run(2); run(3); run(4);
+            run(0); run(1); run(2); run(3); run(4); run(5);
             auto mf = dl(*masks[0], size_t(M) * mw), ml = dl(*masks[1], size_t(M) * mw);
             auto ms = dl(*masks[2], size_t(M) * mw), mo = dl(*masks[3], size_t(M) * mw), mt = dl(*masks[4], size_t(M) * mw);
-            uint32_t long_diffs = 0;
+            auto mss = dl(*masks[5], size_t(M) * mw);
+            uint32_t long_diffs = 0, share_diffs = 0;
             uint64_t reference_bits = 0, shared_bits = 0, intersection_bits = 0;
             for (uint32_t m = 0; m < M; ++m) {
                 uint32_t avail = std::min((past + m + 1u) / 4u, nb);
@@ -112,6 +113,7 @@ int main() try {
                 for (uint32_t w = 0; w < active_words; ++w) {
                     size_t i = size_t(m) * mw + w;
                     if (mf[i] != ml[i] || ml[i] != mo[i] || ml[i] != mt[i]) ++long_diffs;
+                    if (ms[i] != mss[i]) ++share_diffs;
                 }
                 for (uint32_t j = 0; j < avail; ++j) {
                     bool a = ((mf[size_t(m) * mw + (j >> 5u)] >> (j & 31u)) & 1u) != 0;
@@ -119,12 +121,12 @@ int main() try {
                     reference_bits += a; shared_bits += b; intersection_bits += a && b;
                 }
             }
-            double af = sum[0] / reps, al = sum[1] / reps, ash = sum[2] / reps, ao = sum[3] / reps, at = sum[4] / reps;
+            double af = sum[0] / reps, al = sum[1] / reps, ash = sum[2] / reps, ao = sum[3] / reps, at = sum[4] / reps, ass = sum[5] / reps;
             double recall = reference_bits ? double(intersection_bits) / reference_bits : 1.0;
             double precision = shared_bits ? double(intersection_bits) / shared_bits : 1.0;
-            std::printf("QSA_BENCH M=%u tokens=%u blocks=%u fast=%.3f long=%.3f share4=%.3f long_old=%.3f tie_scan=%.3f ms best=%.3f/%.3f/%.3f/%.3f/%.3f old/new=%.3f tie/orig=%.3f recall=%.4f precision=%.4f long_mask_diffs=%u\n",
-                        M, target, nb, af, al, ash, ao, at, best[0], best[1], best[2], best[3], best[4], ao / al, at / al, recall, precision, long_diffs);
-            if (long_diffs) ok = false;
+            std::printf("QSA_BENCH M=%u tokens=%u blocks=%u fast=%.3f long=%.3f share4=%.3f long_old=%.3f tie_scan=%.3f share_scan=%.3f ms best=%.3f/%.3f/%.3f/%.3f/%.3f/%.3f old/new=%.3f tie/orig=%.3f share/orig=%.3f recall=%.4f precision=%.4f mask_diffs=%u/%u\n",
+                        M, target, nb, af, al, ash, ao, at, ass, best[0], best[1], best[2], best[3], best[4], best[5], ao / al, at / al, ass / ash, recall, precision, long_diffs, share_diffs);
+            if (long_diffs || share_diffs) ok = false;
         }
         std::printf("QSA_BENCH: %s\n", ok ? "PASS" : "FAIL");
         std::fflush(stdout);
