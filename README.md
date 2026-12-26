@@ -57,6 +57,9 @@ For long-context Cyber-Frost serving with all retained prefill optimizations, ru
 # Optional approximate four-token shared-mask selection (faster; logits can differ)
 $env:STRIXWIN_QSA_SHARE4 = "1"
 
+# Optional lower prefill attention budget (decode remains unchanged)
+$env:STRIXWIN_QSA_PREFILL_BUDGET = "1024"
+
 # Keep the exact early-histogram optimization enabled
 Remove-Item Env:STRIXWIN_OLD_QSA_EARLY_HIST -ErrorAction SilentlyContinue
 
@@ -72,7 +75,8 @@ Remove-Item Env:STRIXWIN_OLD_QSA_EARLY_HIST -ErrorAction SilentlyContinue
 ```
 
 Exact early-histogram selection, FP16 prefill K/V mirrors, flash attention, the four-entry prefix cache, and SSD-streamed
-PLE are enabled by default. Omit `$env:STRIXWIN_QSA_SHARE4` for output-exact prefill without the shared-mask approximation.
+PLE are enabled by default. Omit `$env:STRIXWIN_QSA_SHARE4` and `$env:STRIXWIN_QSA_PREFILL_BUDGET` for output-exact
+prefill without the shared-mask or reduced-budget approximations.
 
 - `--mtp` uses built-in MTP draft head with exact greedy target verification for `temperature == 0` requests. Sampling requests
   (`temperature > 0`) use standard top-k/top-p sampling. Optional env knobs:
@@ -103,6 +107,7 @@ PLE are enabled by default. Omit `$env:STRIXWIN_QSA_SHARE4` for output-exact pre
   - `STRIXWIN_OLD_QSA_H16=1`: disable FP16 K/V mirrors for compact-index prefill attention and restore FP32 gathers. Decode always uses the FP32 cache path.
   - `STRIXWIN_OLD_QSA_EARLY_HIST=1`: keep binary-search QSA selection below 8,192 blocks for all batches instead of the default exact histogram path at `M>=64` above 512 blocks.
   - `STRIXWIN_QSA_SHARE4=1`: opt-in approximate long-prefill selection that shares one four-token group's mask; faster but not output-equivalent, off by default.
+  - `STRIXWIN_QSA_PREFILL_BUDGET=N`: opt-in lower token budget for prefill attention at `M>=9` (checkpoint default 2,048); approximate, decode unchanged, off when unset.
   - `STRIXWIN_OLD_BATCH=1`: restore barriers after every dispatch instead of coalescing independent GDN/attention projection boundaries.
   - `STRIXWIN_PRIORITY_NORMAL=1`: keep normal process priority. By default `Model::load` sets `ABOVE_NORMAL_PRIORITY_CLASS` on Windows
     (ported from sibling `serve_model.py`, which measured ~12% MTP decode loss at normal priority).

@@ -1591,7 +1591,11 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
 
     uint32_t max_blocks = uint32_t(max_ctx_) / cr + 2u;
     uint32_t mask_words = (max_blocks + 31u) / 32u;
+    static const int prefill_budget_env = std::getenv("STRIXWIN_QSA_PREFILL_BUDGET")
+        ? std::atoi(std::getenv("STRIXWIN_QSA_PREFILL_BUDGET")) : 0;
     uint32_t block_topk = uint32_t(cfg.indexer_budget) / cr;
+    if (M >= 9u && prefill_budget_env > 0)
+        block_topk = std::clamp(uint32_t(prefill_budget_env) / cr, 1u, block_topk);
     bool qsa_fast_cfg = !old_qsa && cfg.indexer_compress_ratio == 4 && cfg.indexer_n_heads == 4 && cfg.indexer_head_dim == 128;
     bool fast_qsa = qsa_fast_cfg && nb_complete <= 8192u;
     static const bool old_qsa_long = std::getenv("STRIXWIN_OLD_QSA_LONG") != nullptr;

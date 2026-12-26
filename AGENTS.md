@@ -67,6 +67,8 @@ Layout & pack cache:
   batches retain the binary path until 8,192 blocks. `qsa_select_long` uses global score scratch and smallest-index ties.
   `STRIXWIN_QSA_SHARE4=1` is an opt-in approximate prefill mode that selects on the last query of each four-token group
   and reuses its mask for the group; it is not output-equivalent and remains off by default.
+  `STRIXWIN_QSA_PREFILL_BUDGET=N` optionally lowers the attention token budget for prefill chunks (`M>=9`) from the
+  checkpoint default of 2,048; decode is unchanged. This is approximate and off unless explicitly set.
   MTP prefill keeps every chunk's trunk states on GPU through `record_mtp_pass`; only the final chunk is downloaded for
   speculative state retention. `/metrics` exposes live active-request and aggregate prefill/decode time, token counts, rates,
   TTFT, and whether flash attention is enabled. The HTTP server uses a
