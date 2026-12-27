@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -34,6 +35,59 @@ int main(int argc, char** argv) try {
     };
     auto warm_ids = model.tokenizer().encode(prompts[0], true);
     model.generate_greedy(warm_ids, 24, 0);
+
+    if (std::getenv("SAMPLED")) {
+        SamplingConfig scfg;
+        scfg.temperature = 0.8;
+        scfg.top_k = 20;
+        scfg.top_p = 0.95;
+        std::vector<double> plain_rates, d2_rates, d3_rates;
+        for (int rep = 0; rep < 2; ++rep) {
+            for (int pi = 0; pi < 6; ++pi) {
+                auto ids = model.tokenizer().encode(prompts[pi], true);
+                auto run_sampled = [&](int drafts, const char* tag) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(cool_ms));
+                    if (drafts > 0) model.prepare_mtp_prefill(ids);
+                    else { model.reset_state(); model.forward_chunk(ids, true); }
+                    std::mt19937_64 rng(uint64_t(1000 + rep * 6 + pi));
+                    auto decode_start = std::chrono::steady_clock::now();
+                    int64_t pending = drafts > 0 ? model.mtp_begin_sampled(scfg, rng)
+                        : sample_token(model.last_logits(), scfg, rng);
+                    std::vector<int64_t> generated = {pending};
+                    while (int(generated.size()) < max_new) {
+                        if (drafts > 0) {
+                            auto batch = model.mtp_sampled_round(drafts, scfg, rng);
+                            if (batch.empty()) throw std::runtime_error("empty sampled MTP round");
+                            for (int64_t token : batch) {
+                                generated.push_back(token);
+                                if (int(generated.size()) >= max_new) break;
+                            }
+                        } else {
+                            model.forward_chunk({pending}, true);
+                            pending = sample_token(model.last_logits(), scfg, rng);
+                            generated.push_back(pending);
+                        }
+                    }
+                    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_start).count();
+                    const double rate = generated.size() / seconds;
+                    std::printf("[S%s r%d p%d] dec_ts=%.3f avg_new=%.3f\n", tag, rep, pi, rate,
+                        model.mtp_stats.rounds ? double(model.mtp_stats.tokens_emitted) / model.mtp_stats.rounds : 0.0);
+                    std::fflush(stdout);
+                    return rate;
+                };
+                plain_rates.push_back(run_sampled(0, "P"));
+                d2_rates.push_back(run_sampled(2, "D2"));
+                d3_rates.push_back(run_sampled(3, "D3"));
+            }
+        }
+        auto mean = [](const std::vector<double>& values) {
+            return std::accumulate(values.begin(), values.end(), 0.0) / values.size();
+        };
+        std::printf("SAMPLED INTERLEAVED SUMMARY runs=%zu mean_plain=%.3f mean_D2=%.3f mean_D3=%.3f\n",
+                    plain_rates.size(), mean(plain_rates), mean(d2_rates), mean(d3_rates));
+        std::fflush(stdout);
+        std::_Exit(0);
+    }
 
     double all_p[12]{}, all_d2[12]{}, all_d3[12]{};
     int ex2 = 0, ex3 = 0, total_exact_pairs = 0;

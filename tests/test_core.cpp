@@ -2,8 +2,10 @@
 #include "half.hpp"
 #include "json.hpp"
 #include "safetensors.hpp"
+#include "sampling_distribution.hpp"
 #include "tokenizer.hpp"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -71,7 +73,34 @@ int main(int argc, char** argv) {
         check(ok, "IEEE half bit-exact roundtrip over all finite values");
     }
 
-    // 3. Trellis pack -> extract_window roundtrip + e_of_rc bijection
+    // 2b. Speculative rejection/residual sampling preserves the target distribution.
+    {
+        SamplingConfig cfg;
+        cfg.top_k = 3;
+        cfg.top_p = 1.0;
+        auto target = make_sample_distribution({std::log(0.1f), std::log(0.2f), std::log(0.7f)}, cfg);
+        auto draft = make_sample_distribution({std::log(0.6f), std::log(0.3f), std::log(0.1f)}, cfg);
+        auto residual = residual_distribution(target, draft);
+        check(std::abs(distribution_probability(residual, 2) - 1.0) < 1e-12,
+              "Speculative residual keeps only positive target-minus-draft mass");
+        std::mt19937_64 rng(1234567);
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        std::array<uint64_t, 3> counts{};
+        constexpr int trials = 300000;
+        for (int i = 0; i < trials; ++i) {
+            const int proposal = sample_from_distribution(draft, rng);
+            const double p = distribution_probability(target, proposal);
+            const double q = distribution_probability(draft, proposal);
+            int sampled = proposal;
+            if (uniform(rng) > std::min(1.0, p / q)) sampled = sample_from_distribution(residual, rng);
+            ++counts[size_t(sampled)];
+        }
+        const std::array<double, 3> expected = {0.1, 0.2, 0.7};
+        bool close = true;
+        for (size_t i = 0; i < counts.size(); ++i)
+            if (std::abs(double(counts[i]) / trials - expected[i]) > 0.003) close = false;
+        check(close, "Speculative rejection sampling matches toy target distribution");
+    }
     {
         std::vector<int> seen(256, 0);
         for (int r = 0; r < 16; ++r)

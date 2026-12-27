@@ -15,12 +15,13 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint block = gl_WorkGroupID.x;
     uint n = p.u0, k_count = p.u1, blocks = p.u2;
-    uint out_base = block * k_count;
+    uint in_base = p.u3, work_base = p.u4;
+    uint out_base = work_base + block * k_count;
     for (uint k = 0u; k < k_count; ++k) {
         float best = -3.402823466e38f;
         uint best_i = 0xffffffffu;
         for (uint i = block * 256u + tid; i < n; i += blocks * 256u) {
-            float v = uintBitsToFloat(b0.data[i]);
+            float v = uintBitsToFloat(b0.data[in_base + i]);
             bool after_prev = k == 0u || v < prev_val || (v == prev_val && i > prev_idx);
             if (after_prev && (v > best || (v == best && i < best_i))) {
                 best = v;

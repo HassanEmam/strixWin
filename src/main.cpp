@@ -374,15 +374,20 @@ struct Engine {
         bool greedy = (scfg.temperature <= 1e-5);
         bool gpu_sample = (!greedy && scfg.top_k > 0 && scfg.top_k <= 64 && !std::getenv("STRIXWIN_OLD_SAMPLING"));
         bool use_lookup_greedy = (greedy && args.prompt_lookup);
-        bool use_mtp_greedy = (greedy && !use_lookup_greedy && args.num_draft_tokens > 0 && model.mtp_available());
+        bool use_mtp = (!use_lookup_greedy && args.num_draft_tokens > 0 && model.mtp_available());
+        bool use_mtp_greedy = (greedy && use_mtp);
+        bool use_mtp_sampled = (!greedy && use_mtp && scfg.top_k > 0 && scfg.top_k <= 64 &&
+                                std::getenv("STRIXWIN_NO_SAMPLED_MTP") == nullptr);
         auto t0 = std::chrono::steady_clock::now();
         LiveMetricsGuard live_metrics_guard(*this, t0, int(prompt_ids.size()));
         bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
-        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy && !gpu_sample, checkpoints);
+        model.prepare_prompt_prefill(prompt_ids, use_mtp, false, use_mtp_sampled || (!greedy && !gpu_sample), checkpoints);
         out.prefix_reused_tokens = model.last_prefix_reuse();
         if (use_mtp_greedy || use_lookup_greedy) {
             mtp_first_tok = model.mtp_begin_greedy();
+        } else if (use_mtp_sampled) {
+            mtp_first_tok = model.mtp_begin_sampled(scfg, active_rng);
         }
         auto t1 = std::chrono::steady_clock::now();
         out.prefill_s = std::chrono::duration<double>(t1 - t0).count();
@@ -445,7 +450,7 @@ struct Engine {
         auto save_prompt_after_first = [&]() {
             if (prompt_cache_saved) return;
             model.ensure_last_logits();
-            model.save_prompt_prefix_cache(prompt_ids, use_mtp_greedy);
+            model.save_prompt_prefix_cache(prompt_ids, use_mtp);
             prompt_cache_saved = true;
         };
 
@@ -468,11 +473,13 @@ struct Engine {
                 }
                 if (stop) break;
             }
-        } else if (use_mtp_greedy) {
+        } else if (use_mtp_greedy || use_mtp_sampled) {
             if (mtp_first_tok >= 0) handle_tok(mtp_first_tok);
             save_prompt_after_first();
             while (out.completion_tokens < max_new && out.finish_reason == "length") {
-                auto batch = model.mtp_speculative_round(args.num_draft_tokens, -1);
+                auto batch = use_mtp_sampled
+                    ? model.mtp_sampled_round(args.num_draft_tokens, scfg, active_rng)
+                    : model.mtp_speculative_round(args.num_draft_tokens, -1);
                 if (batch.empty()) { out.finish_reason = "length"; break; }
                 bool stop = false;
                 for (int64_t tok : batch) {
@@ -516,7 +523,7 @@ struct Engine {
         if (!tail_c.empty()) { out.content += tail_c; if (emit_delta) emit_delta(tail_c, ""); }
         out.gen_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         finish_live_decode(out.gen_s);
-        model.save_generation_cache(use_mtp_greedy);
+        model.save_generation_cache(use_mtp);
         record_metrics(out);
         metrics_guard.completed = true;
     }

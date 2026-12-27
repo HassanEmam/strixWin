@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "safetensors.hpp"
+#include "sampling.hpp"
 #include "tokenizer.hpp"
 #include "vk_context.hpp"
 
@@ -186,7 +187,9 @@ public:
     void save_generation_cache(bool use_mtp);
     uint32_t last_prefix_reuse() const { return last_prefix_reuse_; }
     int64_t mtp_begin_greedy();
+    int64_t mtp_begin_sampled(const SamplingConfig& cfg, std::mt19937_64& rng);
     std::vector<int64_t> mtp_speculative_round(int num_draft, int eos_token);
+    std::vector<int64_t> mtp_sampled_round(int num_draft, const SamplingConfig& cfg, std::mt19937_64& rng);
     std::vector<int64_t> lookup_speculative_round(int max_draft);
     double last_record_s = 0, last_submit_s = 0, last_download_s = 0, last_upload_s = 0;
     double gpu_ms_accum = 0.0, wall_ms_accum = 0.0, prefill_wall_ms = 0.0;
@@ -299,6 +302,7 @@ private:
     void convert_kv_h16_range(AttnState& st, uint32_t from_pos, uint32_t to_pos);
     void refresh_kv_h16_mirrors();
     void run_mtp_prefill(const std::vector<int64_t>& prompt_ids, bool host_logits = true);
+    void record_logits_topk(const GpuBuffer& source, uint64_t source_byte_offset, uint32_t output_row, int k);
     bool live_session_ = false;
     bool live_use_mtp_ = false;
 

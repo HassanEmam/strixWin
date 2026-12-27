@@ -78,8 +78,10 @@ Exact early-histogram selection, FP16 prefill K/V mirrors, flash attention, the 
 PLE are enabled by default. Omit `$env:STRIXWIN_QSA_SHARE4` and `$env:STRIXWIN_QSA_PREFILL_BUDGET` for output-exact
 prefill without the shared-mask or reduced-budget approximations.
 
-- `--mtp` uses built-in MTP draft head with exact greedy target verification for `temperature == 0` requests. Sampling requests
-  (`temperature > 0`) use standard top-k/top-p sampling. Optional env knobs:
+- `--mtp` uses the built-in MTP draft head with exact greedy target verification for `temperature == 0` requests. Sampled requests
+  with top-k 1–64 use target-verified rejection/residual sampling, which preserves the requested sampling distribution. Draft and
+  target rows use candidate-only Vulkan top-k; `STRIXWIN_NO_SAMPLED_MTP=1` restores ordinary autoregressive sampled decoding.
+  Optional env knobs:
   - `STRIXWIN_DRAFT_TOKENS`: default draft count for `--mtp` (default `2`).
   - `STRIXWIN_DRAFT_VOCAB`: draft head vocabulary slice size in columns, multiple of 128 (default `98304`; `0` = full vocab).
   - `--prompt_lookup` / `--prompt-lookup`: opt in to exact greedy suffix lookup for copy-heavy workloads. It searches the last three committed tokens, verifies at most three proposals with the target model, and falls back to plain decode when no match exists. This takes precedence over `--mtp`; general prose is usually faster with MTP, while repeated code/tool output benefits from lookup.

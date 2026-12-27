@@ -162,7 +162,9 @@ Layout & pack cache:
   modalities. `/metrics` exposes Prometheus request/token/time counters and aggregate/last-request throughput. The
   checkpoint has a vision config, but strixWin has no vision encoder or media-token pipeline; served modalities are text
   only and image/video/audio content parts are rejected with HTTP 400. Sampled requests with top-k 1–64 use two-stage
-  Vulkan top-k and candidate-only downloads (`STRIXWIN_OLD_SAMPLING=1` restores full-vocabulary host sorting).
+  Vulkan top-k and candidate-only downloads (`STRIXWIN_OLD_SAMPLING=1` restores full-vocabulary host sorting). With MTP enabled,
+  sampled requests use target-verified rejection/residual sampling and per-row candidate-only draft/target distributions;
+  `STRIXWIN_NO_SAMPLED_MTP=1` restores ordinary sampled AR decoding.
 
 Verification gates after changes:
 1. `test_core.exe` (JSON, half roundtrip, EXL3 trellis/codebook/Hadamard, `W_eff` half2, tokenizer 17/17, chat 6/6).

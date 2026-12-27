@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "sampling_distribution.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -819,10 +820,10 @@ void Model::allocate_runtime_buffers() {
         ctx_.upload(*draft_logits_buf_, negf.data(), negf.size() * 4);
     }
     argmax_buf_ = ctx_.create_buffer(64);
-    logits_topk_ids_buf_ = ctx_.create_buffer(64 * 4);
-    logits_topk_vals_buf_ = ctx_.create_buffer(64 * 4);
-    logits_topk_work_ids_buf_ = ctx_.create_buffer(64 * 64 * 4);
-    logits_topk_work_vals_buf_ = ctx_.create_buffer(64 * 64 * 4);
+    logits_topk_ids_buf_ = ctx_.create_buffer(16 * 64 * 4);
+    logits_topk_vals_buf_ = ctx_.create_buffer(16 * 64 * 4);
+    logits_topk_work_ids_buf_ = ctx_.create_buffer(16 * 64 * 64 * 4);
+    logits_topk_work_vals_buf_ = ctx_.create_buffer(16 * 64 * 64 * 4);
     mixer_hidden_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
     dummy_buf_ = ctx_.create_buffer(1024);
     uint32_t mt_cap = std::max<uint32_t>(uint32_t(chunk_size_), 64u);
@@ -2284,20 +2285,29 @@ void Model::forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk, bool
     save_hist_states_ = false;
 }
 
+void Model::record_logits_topk(const GpuBuffer& source, uint64_t source_byte_offset, uint32_t output_row, int k) {
+    const uint32_t blocks = 40u;
+    P16 tk{};
+    tk.u[0] = uint32_t(cfg.vocab_size);
+    tk.u[1] = uint32_t(k);
+    tk.u[2] = blocks;
+    tk.u[4] = output_row * blocks * uint32_t(k);
+    ctx_.record_dispatch("logits_topk_blocks", tk.u, sizeof(tk.u), blocks, 1, 1,
+                         {{&source, source_byte_offset}, {logits_topk_work_ids_buf_.get(), 0}, {logits_topk_work_vals_buf_.get(), 0}});
+    tk.u[0] = blocks * uint32_t(k);
+    tk.u[3] = output_row * blocks * uint32_t(k);
+    tk.u[4] = output_row * uint32_t(k);
+    ctx_.record_dispatch("logits_topk_merge", tk.u, sizeof(tk.u), 1, 1, 1,
+                         {{logits_topk_work_ids_buf_.get(), 0}, {logits_topk_work_vals_buf_.get(), 0},
+                          {logits_topk_ids_buf_.get(), 0}, {logits_topk_vals_buf_.get(), 0}});
+}
+
 void Model::last_logits_topk_gpu(std::vector<int>& ids, std::vector<float>& values, int k) {
     k = std::clamp(k, 1, 64);
     std::vector<uint32_t> out_ids(static_cast<size_t>(k));
     std::vector<uint32_t> out_vals(static_cast<size_t>(k));
-    const uint32_t blocks = 40u;
     ctx_.begin_commands();
-    P16 tk{};
-    tk.u[0] = uint32_t(cfg.vocab_size); tk.u[1] = uint32_t(k); tk.u[2] = blocks;
-    ctx_.record_dispatch("logits_topk_blocks", tk.u, sizeof(tk.u), blocks, 1, 1,
-                         {{logits_buf_.get(), 0}, {logits_topk_work_ids_buf_.get(), 0}, {logits_topk_work_vals_buf_.get(), 0}});
-    tk.u[0] = blocks * uint32_t(k);
-    ctx_.record_dispatch("logits_topk_merge", tk.u, sizeof(tk.u), 1, 1, 1,
-                         {{logits_topk_work_ids_buf_.get(), 0}, {logits_topk_work_vals_buf_.get(), 0},
-                          {logits_topk_ids_buf_.get(), 0}, {logits_topk_vals_buf_.get(), 0}});
+    record_logits_topk(*logits_buf_, 0, 0, k);
     ctx_.submit_and_wait();
     ctx_.download(*logits_topk_ids_buf_, out_ids.data(), out_ids.size() * 4);
     ctx_.download(*logits_topk_vals_buf_, out_vals.data(), out_vals.size() * 4);
@@ -2369,7 +2379,7 @@ int64_t Model::mtp_run(const std::vector<int64_t>& tok_ids, const std::vector<fl
     const uint32_t M = uint32_t(tok_ids.size());
     if (M == 0 || !has_mtp_) return -1;
     const uint32_t D = uint32_t(cfg.hidden_size), H = uint32_t(cfg.hc_mult);
-    if (M > chunk_size_) throw std::runtime_error("mtp_run M exceeds chunk_size");
+    if (M > uint32_t(chunk_size_)) throw std::runtime_error("mtp_run M exceeds chunk_size");
     std::vector<uint32_t> tids(M);
     for (uint32_t i = 0; i < M; ++i) tids[i] = uint32_t(tok_ids[i]);
     ctx_.upload(*tok_ids_buf_, tids.data(), M * 4);
@@ -2483,6 +2493,128 @@ int64_t Model::mtp_begin_greedy() {
     for (size_t i = 1; i < V; ++i) if (last_logits_[i] > bv) { bv = last_logits_[i]; best = i; }
     mtp_pending_tok_ = int64_t(best);
     return mtp_pending_tok_;
+}
+
+int64_t Model::mtp_begin_sampled(const SamplingConfig& sample_cfg, std::mt19937_64& rng) {
+    ensure_last_logits();
+    mtp_pending_tok_ = sample_token(last_logits_, sample_cfg, rng);
+    return mtp_pending_tok_;
+}
+
+std::vector<int64_t> Model::mtp_sampled_round(int num_draft, const SamplingConfig& sample_cfg, std::mt19937_64& rng) {
+    const int draft_count = std::max(1, std::min(num_draft, 8));
+    const uint32_t H = uint32_t(cfg.hc_mult), hidden = uint32_t(cfg.hidden_size), HD = H * hidden;
+    if (pos_ < 1u || !has_mtp_ || mtp_pending_tok_ < 0) return {};
+    const uint32_t N = pos_;
+    std::vector<float> trunk_stack;
+    if (!last_trunk_stacks_.empty()) {
+        const size_t rows = last_trunk_stacks_.size() / HD;
+        trunk_stack.assign(last_trunk_stacks_.begin() + std::ptrdiff_t((rows - 1) * HD), last_trunk_stacks_.end());
+    } else {
+        auto rows = all_streams_rows(last_chunk_rows_);
+        trunk_stack.assign(rows.end() - std::ptrdiff_t(HD), rows.end());
+    }
+
+    round_pos_ = N;
+    round_pooled_done_.clear();
+    const size_t trunk_attn = size_t(attn_slot_of_block_[size_t(cfg.num_hidden_layers)]);
+    for (size_t i = 0; i < trunk_attn; ++i) round_pooled_done_.push_back(attn_states_[i].pooled_done);
+    if (mtp_kv_synced_pos_ < N) {
+        const uint32_t start = mtp_kv_synced_pos_;
+        const uint32_t count = N - start;
+        if (count > uint32_t(chunk_size_)) return {};
+        std::vector<int64_t> tokens(count);
+        std::vector<float> stacks(size_t(count) * HD);
+        const size_t rows = last_trunk_stacks_.size() / HD;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t q = start + i;
+            tokens[i] = hist_tokens_[q];
+            const size_t row = (q >= last_trunk_stack_base_ && q - last_trunk_stack_base_ < rows)
+                ? size_t(q - last_trunk_stack_base_) : rows - 1u;
+            std::memcpy(stacks.data() + size_t(i) * HD, last_trunk_stacks_.data() + row * HD, size_t(HD) * 4);
+        }
+        mtp_run(tokens, stacks, start, false, nullptr);
+        mtp_kv_synced_pos_ = N;
+    }
+
+    std::vector<int64_t> drafts;
+    std::vector<SampleDistribution> draft_distributions;
+    drafts.reserve(size_t(draft_count));
+    draft_distributions.reserve(size_t(draft_count));
+    const size_t vocab = size_t(cfg.vocab_size);
+    const int candidate_count = sample_cfg.top_k;
+    std::vector<uint32_t> raw_ids(static_cast<size_t>(candidate_count)), raw_vals(static_cast<size_t>(candidate_count));
+    std::vector<int> candidate_ids(static_cast<size_t>(candidate_count));
+    std::vector<float> candidate_vals(static_cast<size_t>(candidate_count));
+    auto download_candidates = [&](uint32_t row) {
+        ctx_.download(*logits_topk_ids_buf_, raw_ids.data(), raw_ids.size() * 4, size_t(row) * candidate_count * 4);
+        ctx_.download(*logits_topk_vals_buf_, raw_vals.data(), raw_vals.size() * 4, size_t(row) * candidate_count * 4);
+        for (int i = 0; i < candidate_count; ++i) {
+            candidate_ids[size_t(i)] = int(raw_ids[size_t(i)]);
+            candidate_vals[size_t(i)] = u_to_f(raw_vals[size_t(i)]);
+        }
+    };
+    for (int step = 0; step < draft_count; ++step) {
+        const int64_t input = step == 0 ? mtp_pending_tok_ : drafts.back();
+        std::vector<float> next_stack;
+        mtp_run({input}, trunk_stack, N + uint32_t(step), true, &next_stack);
+        trunk_stack.swap(next_stack);
+        ctx_.begin_commands();
+        record_logits_topk(*draft_logits_buf_, 0, 0, candidate_count);
+        ctx_.submit_and_wait();
+        download_candidates(0);
+        draft_distributions.push_back(make_candidate_distribution(candidate_ids, candidate_vals, sample_cfg));
+        drafts.push_back(sample_from_distribution(draft_distributions.back(), rng));
+    }
+
+    std::vector<int64_t> verify_inputs;
+    verify_inputs.reserve(drafts.size());
+    verify_inputs.push_back(mtp_pending_tok_);
+    for (size_t i = 0; i + 1 < drafts.size(); ++i) verify_inputs.push_back(drafts[i]);
+    forward_chunk_all_logits(verify_inputs, false);
+    ctx_.begin_commands();
+    for (size_t i = 0; i < drafts.size(); ++i)
+        record_logits_topk(*verify_logits_buf_, i * vocab * 4, uint32_t(i), candidate_count);
+    ctx_.submit_and_wait();
+
+    std::vector<int64_t> emitted;
+    size_t first_bad = drafts.size();
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    for (size_t i = 0; i < drafts.size(); ++i) {
+        download_candidates(uint32_t(i));
+        SampleDistribution target = make_candidate_distribution(candidate_ids, candidate_vals, sample_cfg);
+        const double p = distribution_probability(target, int(drafts[i]));
+        const double q = distribution_probability(draft_distributions[i], int(drafts[i]));
+        if (q > 0.0 && uniform(rng) <= std::min(1.0, p / q)) {
+            emitted.push_back(drafts[i]);
+            continue;
+        }
+        SampleDistribution residual = residual_distribution(target, draft_distributions[i]);
+        emitted.push_back(sample_from_distribution(residual, rng));
+        first_bad = i;
+        break;
+    }
+
+    const uint32_t committed_rows = first_bad == drafts.size() ? uint32_t(drafts.size()) : uint32_t(first_bad + 1u);
+    std::vector<float> verify_stacks(size_t(committed_rows) * HD);
+    ctx_.download(*streams_buf_, verify_stacks.data(), verify_stacks.size() * 4);
+    if (first_bad == drafts.size()) {
+        mtp_pending_tok_ = drafts.back();
+    } else {
+        restore_prefix_state(committed_rows);
+        hist_tokens_.resize(N);
+        hist_tokens_.push_back(mtp_pending_tok_);
+        for (size_t i = 0; i < first_bad; ++i) hist_tokens_.push_back(drafts[i]);
+        mtp_pending_tok_ = emitted.back();
+        mtp_kv_synced_pos_ = std::min(mtp_kv_synced_pos_, N);
+    }
+    last_trunk_stacks_.swap(verify_stacks);
+    last_trunk_stack_base_ = N;
+    ++mtp_stats.rounds;
+    mtp_stats.draft_proposed += draft_count;
+    mtp_stats.draft_accepted += first_bad == drafts.size() ? draft_count : long long(first_bad);
+    mtp_stats.tokens_emitted += long long(emitted.size());
+    return emitted;
 }
 
 std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) {
