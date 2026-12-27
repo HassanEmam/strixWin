@@ -468,3 +468,9 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Two-stage selection measured **36.140 tok/s**, versus **35.287 tok/s** for the same-build old-sampler control (+2.4%). Per-prompt results varied; the net claim is based on the six-prompt means and exact outputs, not any single request.
     - `bench_sampling` interleaved 50 measured repetitions after five warmups. All top-20 IDs and sampled tokens matched the host reference. Selection itself measured **0.2813 ms GPU versus 0.1500 ms CPU**; the retained end-to-end benefit comes from avoiding the full-vocabulary transfer and associated host work, not from claiming the isolated selector is faster.
     - The final default server passed the complete HTTP suite, including sampled seed determinism, streaming, greedy MTP, and cache regressions.
+
+
+54. **8,192-token prefill chunks (2026-12-27, not retained)**:
+    - Tested the existing server/benchmark path with `BENCH_CHUNK=8192`, 37,146–37,147-token MTP prompts, and the unchanged four-block submission boundary. Top-1 tokens remained 22/23/24, but chunk-dependent FP32 accumulation changed top-1 logits, as expected.
+    - Three sequential seeds measured **1049.25 / 861.74 / 613.45 tok/s** at 8,192 and **1033.90 / 709.99 / 648.90 tok/s** at 4,096 after cooldowns. Both runs showed severe thermal drift; average background cores were **0.58/0.59**. The first-prompt difference was only 1.5%, later differences were inconsistent, and the 8,192 run slowed to 613 tok/s on its final seed.
+    - These measurements do not establish an improvement beyond the noise/thermal floor. The default remains `chunk_size=4096`; no production code changed.
