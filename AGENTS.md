@@ -84,11 +84,12 @@ Layout & pack cache:
   MTP stacks, then prefill only the suffix. After generation the processed token sequence is saved as an additional
   cache entry so later turns can skip re-prefilling the previous completion. Short prompts below 2,048 tokens do not
   evict longer cached sessions. Cache mode must match MTP use. FP16 K/V mirrors are filled for any decode-written
-  range before compact-index prefill attention or cache save. Serving TTFT records the first token before the
+  range before compact-index prefill attention. Serving TTFT records the first token before the
   prompt-prefix snapshot is copied, and greedy serving uses GPU argmax without downloading the full vocabulary first.
-  Attention cache buffers grow with used length. Caching is skipped above 16 GiB of attention state in one entry and
-  the saved entries are kept under an 8 GiB total attention-state budget. Request logs and `/metrics` report prefix
-  hits and reused token counts.
+  Attention cache buffers grow with used length. Cached entries store FP32 K/V and indexer state; FP16 mirrors are
+  regenerated on demand after restore instead of duplicated. Caching is skipped above 16 GiB of attention state in
+  one entry and saved entries use a configurable 16 GiB total attention-state budget by default
+  (`STRIXWIN_PREFIX_CACHE_GIB=4..32`). Request logs and `/metrics` report prefix hits and reused token counts.
   SSD PLE gather for `M >= 256` prefetches touched pages, unpacks rows on four CPU threads, and overlaps that gather
   with the first prefill block (`STRIXWIN_OLD_PLE_OVERLAP=1` restores serial gather during command recording).
   Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16`, `wgemm_wmma_m32` at `M=17..32`, and

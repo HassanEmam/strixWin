@@ -2660,7 +2660,6 @@ void Model::save_prompt_prefix_cache(const std::vector<int64_t>& prompt_ids, boo
 void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
     if (prompt_ids.empty() || prompt_ids.size() != size_t(pos_)) return;
     ensure_last_logits();
-    refresh_kv_h16_mirrors();
     prompt_caches_.resize(prefix_cache_entries());
     PromptCacheState* selected = nullptr;
     for (auto& entry : prompt_caches_) {
@@ -2698,14 +2697,15 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     uint64_t attention_bytes = 0;
     for (const auto& st : attn_states_) {
         attention_bytes += 2ull * pos_ * kv_row_bytes + uint64_t(pos_) * idx_row_bytes;
-        if (st.k_cache_h) attention_bytes += 2ull * pos_ * (kv_row_bytes / 2ull);
         attention_bytes += uint64_t(st.pooled_done) * idx_row_bytes;
     }
     if (attention_bytes > 16ull * 1024ull * 1024ull * 1024ull) {
         prompt_cache_.ids.clear();
         return;
     }
-    const uint64_t cache_budget = 8ull * 1024ull * 1024ull * 1024ull;
+    const char* cache_gib_env = std::getenv("STRIXWIN_PREFIX_CACHE_GIB");
+    const uint64_t cache_gib = cache_gib_env ? uint64_t(std::clamp(std::atoi(cache_gib_env), 4, 32)) : 16ull;
+    const uint64_t cache_budget = cache_gib * 1024ull * 1024ull * 1024ull;
     auto cached_bytes_except = [&](const PromptCacheState* skip) {
         uint64_t total = 0;
         for (const auto& entry : prompt_caches_)
@@ -2743,10 +2743,6 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     for (size_t i = 0; i < attn_states_.size(); ++i) {
         alloc_attention(prompt_cache_.attn_states[i].k_cache, attn_states_[i].k_cache, uint64_t(pos_) * kv_row_bytes);
         alloc_attention(prompt_cache_.attn_states[i].v_cache, attn_states_[i].v_cache, uint64_t(pos_) * kv_row_bytes);
-        if (attn_states_[i].k_cache_h) {
-            alloc_attention(prompt_cache_.attn_states[i].k_cache_h, attn_states_[i].k_cache_h, uint64_t(pos_) * (kv_row_bytes / 2ull));
-            alloc_attention(prompt_cache_.attn_states[i].v_cache_h, attn_states_[i].v_cache_h, uint64_t(pos_) * (kv_row_bytes / 2ull));
-        }
         alloc_attention(prompt_cache_.attn_states[i].idx_raw_k, attn_states_[i].idx_raw_k, uint64_t(pos_) * idx_row_bytes);
         alloc_attention(prompt_cache_.attn_states[i].pooled_keys, attn_states_[i].pooled_keys,
                         uint64_t(attn_states_[i].pooled_done) * idx_row_bytes);
@@ -2796,7 +2792,7 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
     wall_ms_accum = 0.0;
     last_prefix_reuse_ = prompt_cache_.pos;
     prompt_cache_.last_used = ++prompt_cache_clock_;
-    for (auto& st : attn_states_) st.kv_h16_done = pos_;
+    for (auto& st : attn_states_) st.kv_h16_done = 0;
     live_session_ = true;
     live_use_mtp_ = use_mtp;
     last_logits_ready_ = true;
@@ -2829,10 +2825,6 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
     for (size_t i = 0; i < attn_states_.size(); ++i) {
         add(attn_states_[i].k_cache, prompt_cache_.attn_states[i].k_cache, len * kv_row_bytes);
         add(attn_states_[i].v_cache, prompt_cache_.attn_states[i].v_cache, len * kv_row_bytes);
-        if (attn_states_[i].k_cache_h) {
-            add(attn_states_[i].k_cache_h, prompt_cache_.attn_states[i].k_cache_h, len * (kv_row_bytes / 2ull));
-            add(attn_states_[i].v_cache_h, prompt_cache_.attn_states[i].v_cache_h, len * (kv_row_bytes / 2ull));
-        }
         add(attn_states_[i].idx_raw_k, prompt_cache_.attn_states[i].idx_raw_k, len * idx_row_bytes);
         uint32_t pooled = save ? attn_states_[i].pooled_done : prompt_cache_.attn_states[i].pooled_done;
         add(attn_states_[i].pooled_keys, prompt_cache_.attn_states[i].pooled_keys, uint64_t(pooled) * idx_row_bytes);
