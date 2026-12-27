@@ -108,7 +108,8 @@ Layout & pack cache:
   so small-M selection retains binary search. Two/four-query histogram scoring, four-token union attention, and deferred
   final-chunk MTP prefill were also slower and were removed after exactness/performance probes. Shared-memory histogram
   scores were exact but 2.4–4.0x slower at large batches because the 32 KiB score array reduced occupancy. Parallel
-  attention row-max was bit-exact and won isolated timings but regressed 35K MTP end to end and was removed.
+  attention row-max was bit-exact and won isolated timings but regressed 35K MTP end to end and was removed. Parallel
+  histogram-bin scanning was slower and failed exact threshold checks, so it was also removed.
   Inline-Hadamard K6 wave GEMV was bit-exact but slower at production K=2048 shapes (+46.4% at N=512, +28.7% at N=8192)
   because every output/K-split workgroup recomputes the transform; its K=256 win has no relevant non-expert consumer.
   The same inline-transform approach at MoE down K=512 was bit-exact but 4.9% slower. Sharing one FP16 conversion across

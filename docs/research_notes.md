@@ -426,3 +426,7 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Replaced item 46's hot 13K/64-token test with a 7,601-token prompt, 32 completion tokens, 180-second cooldowns, and four cached repetitions. Every response SHA-256 prefix was **8dcc0d84552bfbc9** in both modes.
     - `STRIXWIN_OLD_QSA_TIE_SCAN=1` cached decode rates were **26.962 / 27.013 / 27.589 / 27.285 tok/s**, mean **27.212**. Enabled scan rates were **28.013 / 28.068 / 26.670 / 27.442 tok/s**, mean **27.548**, a **1.2% improvement**.
     - Mean cached client time improved **1.2231 to 1.2062 s** (1.4%). Cached TTFT was approximately 7 ms in both modes. This supports a small real long-context decode benefit in addition to the isolated exact selector win.
+
+
+48. **Parallel histogram-bin scan (2026-12-27, rejected)**:
+    - A workgroup prefix scan replaced the single-thread descending 256-bin cumulative scan. The first implementation failed exact threshold/mask checks and was also **2–16% slower** across M=256 cases. With no performance upside to justify further debugging, the branch and benchmark variant were removed. The serial bin scan remains unchanged.
