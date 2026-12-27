@@ -283,9 +283,16 @@ private:
         uint32_t pooled_done = 0;
         uint32_t kv_h16_done = 0;                  // positions [0, kv_h16_done) have valid FP16 K/V mirrors
     };
+    struct PromptPage {
+        std::shared_ptr<GpuBuffer> k_cache, v_cache, idx_raw_k, pooled_keys;
+        uint32_t start = 0, count = 0, pooled_count = 0;
+        uint64_t allocation_bytes = 0;
+        bool populate = true;
+    };
     struct PromptCacheState {
         std::vector<GdnState> gdn_states;
         std::vector<AttnState> attn_states;
+        std::vector<std::shared_ptr<PromptPage>> pages;
         std::shared_ptr<GpuBuffer> ple_conv_state, logits;
         std::vector<int64_t> ids;
         std::vector<float> last_logits, last_trunk_stacks;

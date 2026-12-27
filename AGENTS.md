@@ -88,7 +88,11 @@ Layout & pack cache:
   range before compact-index prefill attention. Serving TTFT records the first token before the
   prompt-prefix snapshot is copied, and greedy serving uses GPU argmax without downloading the full vocabulary first.
   Attention cache buffers grow with used length. Cached entries store FP32 K/V and indexer state; FP16 mirrors are
-  regenerated on demand after restore instead of duplicated. Caching is skipped above 16 GiB of attention state in
+  regenerated on demand after restore instead of duplicated. Paging is default: immutable reference-counted 2,048-token
+  slabs hold all attention states, related entries share matching token pages, and the budget counts physical pages once.
+  Restore gathers pages into the contiguous live buffers expected by kernels; SSD spill retains the existing contiguous
+  file format through offset segments. `STRIXWIN_PREFIX_CACHE_PAGED=0` restores legacy contiguous snapshots.
+  Caching is skipped above 16 GiB of attention state in
   one entry and saved entries use a configurable 16 GiB total attention-state budget by default
   (`STRIXWIN_PREFIX_CACHE_GIB=4..32`). Optional `STRIXWIN_PREFIX_CACHE_DISK=1` spills evicted entries to SSD and restores
   exact prefixes after eviction/restart. Disk snapshots use coherent host RAM, transfer ownership of retired mapped buffers

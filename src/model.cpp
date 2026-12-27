@@ -63,6 +63,7 @@ public:
     struct Segment {
         std::shared_ptr<GpuBuffer> buffer;
         uint64_t bytes = 0;
+        uint64_t offset = 0;
     };
     bool enqueue(std::string path, std::vector<uint8_t>&& prefix, std::vector<Segment>&& segments,
                  uint64_t max_directory_bytes) {
@@ -100,7 +101,7 @@ private:
                     out.write(reinterpret_cast<const char*>(prefix.data()), std::streamsize(prefix.size()));
                     for (const auto& segment : segments) {
                         if (!segment.buffer->mapped) throw std::runtime_error("unmapped asynchronous prompt segment");
-                        out.write(static_cast<const char*>(segment.buffer->mapped), std::streamsize(segment.bytes));
+                        out.write(static_cast<const char*>(segment.buffer->mapped) + segment.offset, std::streamsize(segment.bytes));
                     }
                     out.flush();
                     if (!out) throw std::runtime_error("failed writing prompt cache spill");
@@ -2986,6 +2987,11 @@ static uint32_t prefix_cache_entries() {
     return env ? uint32_t(std::clamp(std::atoi(env), 1, 4)) : 4u;
 }
 
+static bool paged_prompt_cache_enabled() {
+    const char* env = std::getenv("STRIXWIN_PREFIX_CACHE_PAGED");
+    return env == nullptr || std::atoi(env) != 0;
+}
+
 void Model::convert_kv_h16_range(AttnState& st, uint32_t from_pos, uint32_t to_pos) {
     if (!st.k_cache_h || !st.v_cache_h || to_pos <= from_pos) {
         if (to_pos > st.kv_h16_done) st.kv_h16_done = to_pos;
@@ -3068,20 +3074,42 @@ void Model::spill_prompt_cache(PromptCacheState& cache) {
         append_host(cache.last_logits.data(), header.logits_count * 4ull);
         append_host(cache.last_trunk_stacks.data(), header.trunk_count * 4ull);
         std::vector<AsyncDiskWriter::Segment> segments;
-        auto append_gpu = [&](const std::shared_ptr<GpuBuffer>& source, uint64_t size) {
+        auto append_gpu = [&](const std::shared_ptr<GpuBuffer>& source, uint64_t size, uint64_t source_offset = 0) {
             if (size == 0) return;
             if (!source || !source->mapped) throw std::runtime_error("prompt cache buffer is not host mapped");
-            segments.push_back({source, size});
+            segments.push_back({source, size, source_offset});
         };
         for (const auto& state : cache.gdn_states) {
             append_gpu(state.conv_state, state.conv_state->size);
             append_gpu(state.recur_state, state.recur_state->size);
         }
-        for (const auto& state : cache.attn_states) {
-            append_gpu(state.k_cache, uint64_t(cache.pos) * kv_row_bytes);
-            append_gpu(state.v_cache, uint64_t(cache.pos) * kv_row_bytes);
-            append_gpu(state.idx_raw_k, uint64_t(cache.pos) * idx_row_bytes);
-            append_gpu(state.pooled_keys, uint64_t(state.pooled_done) * idx_row_bytes);
+        if (cache.pages.empty()) {
+            for (const auto& state : cache.attn_states) {
+                append_gpu(state.k_cache, uint64_t(cache.pos) * kv_row_bytes);
+                append_gpu(state.v_cache, uint64_t(cache.pos) * kv_row_bytes);
+                append_gpu(state.idx_raw_k, uint64_t(cache.pos) * idx_row_bytes);
+                append_gpu(state.pooled_keys, uint64_t(state.pooled_done) * idx_row_bytes);
+            }
+        } else {
+            for (size_t i = 0; i < cache.attn_states.size(); ++i) {
+                for (const auto& page : cache.pages)
+                    append_gpu(page->k_cache, uint64_t(page->count) * kv_row_bytes,
+                               uint64_t(i) * page->count * kv_row_bytes);
+                for (const auto& page : cache.pages)
+                    append_gpu(page->v_cache, uint64_t(page->count) * kv_row_bytes,
+                               uint64_t(i) * page->count * kv_row_bytes);
+                for (const auto& page : cache.pages)
+                    append_gpu(page->idx_raw_k, uint64_t(page->count) * idx_row_bytes,
+                               uint64_t(i) * page->count * idx_row_bytes);
+                const uint32_t state_pooled = cache.attn_states[i].pooled_done;
+                for (const auto& page : cache.pages) {
+                    const uint32_t pool_start = page->start / 4u;
+                    const uint32_t pooled = state_pooled > pool_start
+                        ? std::min(page->pooled_count, state_pooled - pool_start) : 0u;
+                    append_gpu(page->pooled_keys, uint64_t(pooled) * idx_row_bytes,
+                               uint64_t(i) * page->pooled_count * idx_row_bytes);
+                }
+            }
         }
         if (cache.ple_conv_state) append_gpu(cache.ple_conv_state, cache.ple_conv_state->size);
         char name[160];
@@ -3102,6 +3130,7 @@ void Model::spill_prompt_cache(PromptCacheState& cache) {
                 state.idx_raw_k.reset();
                 state.pooled_keys.reset();
             }
+            cache.pages.clear();
             cache.ple_conv_state.reset();
         }
     } catch (const std::exception& e) {
@@ -3249,6 +3278,7 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
         prompt_cache_.ids.clear();
         return;
     }
+    const bool paged = paged_prompt_cache_enabled();
     const char* cache_gib_env = std::getenv("STRIXWIN_PREFIX_CACHE_GIB");
     const uint64_t cache_gib = cache_gib_env ? uint64_t(std::clamp(std::atoi(cache_gib_env), 4, 32)) : 16ull;
     const uint64_t cache_budget = cache_gib * 1024ull * 1024ull * 1024ull;
@@ -3258,18 +3288,20 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
             if (entry.valid && &entry != skip) total += entry.attention_bytes;
         return total;
     };
-    while (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
-        PromptCacheState* victim = nullptr;
-        for (auto& entry : prompt_caches_) {
-            if (!entry.valid || &entry == &prompt_cache_) continue;
-            if (!victim || entry.last_used < victim->last_used) victim = &entry;
+    if (!paged) {
+        while (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
+            PromptCacheState* victim = nullptr;
+            for (auto& entry : prompt_caches_) {
+                if (!entry.valid || &entry == &prompt_cache_) continue;
+                if (!victim || entry.last_used < victim->last_used) victim = &entry;
+            }
+            if (!victim) break;
+            retire_prompt_cache(*victim);
         }
-        if (!victim) break;
-        retire_prompt_cache(*victim);
-    }
-    if (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
-        prompt_cache_.ids.clear();
-        return;
+        if (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
+            prompt_cache_.ids.clear();
+            return;
+        }
     }
     auto alloc_attention = [&](std::shared_ptr<GpuBuffer>& dst, const std::shared_ptr<GpuBuffer>& src, uint64_t bytes) {
         uint64_t required = std::max<uint64_t>(256ull, bytes);
@@ -3284,13 +3316,87 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
         alloc_like(prompt_cache_.gdn_states[i].recur_state, gdn_states_[i].recur_state);
     }
     prompt_cache_.attn_states.resize(attn_states_.size());
-    for (size_t i = 0; i < attn_states_.size(); ++i) {
-        alloc_attention(prompt_cache_.attn_states[i].k_cache, attn_states_[i].k_cache, uint64_t(pos_) * kv_row_bytes);
-        alloc_attention(prompt_cache_.attn_states[i].v_cache, attn_states_[i].v_cache, uint64_t(pos_) * kv_row_bytes);
-        alloc_attention(prompt_cache_.attn_states[i].idx_raw_k, attn_states_[i].idx_raw_k, uint64_t(pos_) * idx_row_bytes);
-        alloc_attention(prompt_cache_.attn_states[i].pooled_keys, attn_states_[i].pooled_keys,
-                        uint64_t(attn_states_[i].pooled_done) * idx_row_bytes);
+    for (size_t i = 0; i < attn_states_.size(); ++i)
         prompt_cache_.attn_states[i].pooled_done = attn_states_[i].pooled_done;
+    if (paged) {
+        constexpr uint32_t page_tokens = 2048u;
+        std::vector<std::shared_ptr<PromptPage>> new_pages;
+        for (uint32_t start = 0; start < pos_; start += page_tokens) {
+            const uint32_t count = std::min(page_tokens, pos_ - start);
+            const uint32_t pool_start = start / 4u;
+            const uint32_t pool_end = (start + count) / 4u;
+            uint32_t max_pooled = 0;
+            for (const auto& state : attn_states_) max_pooled = std::max(max_pooled, state.pooled_done);
+            const uint32_t pooled_count = max_pooled > pool_start ? std::min(pool_end, max_pooled) - pool_start : 0u;
+            std::shared_ptr<PromptPage> page;
+            const size_t page_index = start / page_tokens;
+            for (auto& entry : prompt_caches_) {
+                if ((!entry.valid && &entry != &prompt_cache_) || entry.ids.size() < size_t(start + count) ||
+                    (entry.use_mtp != use_mtp && !entry.use_mtp) || page_index >= entry.pages.size()) continue;
+                auto candidate = entry.pages[page_index];
+                if (!candidate || candidate->start != start || candidate->count != count) continue;
+                if (!std::equal(prompt_ids.begin() + start, prompt_ids.begin() + start + count,
+                                entry.ids.begin() + start)) continue;
+                page = candidate;
+                page->populate = false;
+                break;
+            }
+            if (!page) {
+                page = std::make_shared<PromptPage>();
+                page->start = start;
+                page->count = count;
+                page->pooled_count = pooled_count;
+                const uint64_t states = attn_states_.size();
+                page->k_cache = ctx_.create_buffer(std::max<uint64_t>(256, states * count * kv_row_bytes),
+                                                   disk_writer_ == nullptr, 0, false);
+                page->v_cache = ctx_.create_buffer(std::max<uint64_t>(256, states * count * kv_row_bytes),
+                                                   disk_writer_ == nullptr, 0, false);
+                page->idx_raw_k = ctx_.create_buffer(std::max<uint64_t>(256, states * count * idx_row_bytes),
+                                                     disk_writer_ == nullptr, 0, false);
+                if (pooled_count)
+                    page->pooled_keys = ctx_.create_buffer(states * pooled_count * idx_row_bytes,
+                                                           disk_writer_ == nullptr, 0, false);
+                page->allocation_bytes = page->k_cache->size + page->v_cache->size + page->idx_raw_k->size +
+                                         (page->pooled_keys ? page->pooled_keys->size : 0);
+            }
+            new_pages.push_back(page);
+        }
+        auto paged_bytes_with_new = [&] {
+            uint64_t total = 0;
+            std::unordered_set<const PromptPage*> seen;
+            for (const auto& entry : prompt_caches_) {
+                if (!entry.valid || &entry == &prompt_cache_) continue;
+                if (entry.pages.empty()) { total += entry.attention_bytes; continue; }
+                for (const auto& existing : entry.pages)
+                    if (seen.insert(existing.get()).second) total += existing->allocation_bytes;
+            }
+            for (const auto& page : new_pages)
+                if (seen.insert(page.get()).second) total += page->allocation_bytes;
+            return total;
+        };
+        while (paged_bytes_with_new() > cache_budget) {
+            PromptCacheState* victim = nullptr;
+            for (auto& entry : prompt_caches_) {
+                if (!entry.valid || &entry == &prompt_cache_) continue;
+                if (!victim || entry.last_used < victim->last_used) victim = &entry;
+            }
+            if (!victim) break;
+            retire_prompt_cache(*victim);
+        }
+        if (paged_bytes_with_new() > cache_budget) {
+            prompt_cache_.ids.clear();
+            return;
+        }
+        prompt_cache_.pages = std::move(new_pages);
+    } else {
+        prompt_cache_.pages.clear();
+        for (size_t i = 0; i < attn_states_.size(); ++i) {
+            alloc_attention(prompt_cache_.attn_states[i].k_cache, attn_states_[i].k_cache, uint64_t(pos_) * kv_row_bytes);
+            alloc_attention(prompt_cache_.attn_states[i].v_cache, attn_states_[i].v_cache, uint64_t(pos_) * kv_row_bytes);
+            alloc_attention(prompt_cache_.attn_states[i].idx_raw_k, attn_states_[i].idx_raw_k, uint64_t(pos_) * idx_row_bytes);
+            alloc_attention(prompt_cache_.attn_states[i].pooled_keys, attn_states_[i].pooled_keys,
+                            uint64_t(attn_states_[i].pooled_done) * idx_row_bytes);
+        }
     }
     if (has_ple_ && ple_conv_state_buf_) alloc_like(prompt_cache_.ple_conv_state, ple_conv_state_buf_);
     alloc_like(prompt_cache_.logits, logits_buf_);
@@ -3299,6 +3405,7 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
     prompt_cache_.last_trunk_stack_base = last_trunk_stack_base_;
     prompt_cache_.mtp_kv_synced_pos = mtp_kv_synced_pos_;
     transfer_prompt_cache_state(true, prompt_cache_);
+    for (auto& page : prompt_cache_.pages) page->populate = false;
     prompt_cache_.ids = prompt_ids;
     prompt_cache_.last_logits = last_logits_;
     prompt_cache_.last_trunk_stacks = last_trunk_stacks_;
@@ -3359,6 +3466,12 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
         copies.push_back(save ? VkContext::CopyRegion{live.get(), cached.get(), bytes, 0, 0}
                               : VkContext::CopyRegion{cached.get(), live.get(), bytes, 0, 0});
     };
+    auto add_region = [&](const std::shared_ptr<GpuBuffer>& live, const std::shared_ptr<GpuBuffer>& cached,
+                          uint64_t bytes, uint64_t live_offset, uint64_t cached_offset) {
+        if (bytes == 0) return;
+        copies.push_back(save ? VkContext::CopyRegion{live.get(), cached.get(), bytes, live_offset, cached_offset}
+                              : VkContext::CopyRegion{cached.get(), live.get(), bytes, cached_offset, live_offset});
+    };
     for (size_t i = 0; i < gdn_states_.size(); ++i) {
         add(gdn_states_[i].conv_state, prompt_cache_.gdn_states[i].conv_state, gdn_states_[i].conv_state->size);
         add(gdn_states_[i].recur_state, prompt_cache_.gdn_states[i].recur_state, gdn_states_[i].recur_state->size);
@@ -3366,12 +3479,31 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
     uint32_t len = save ? pos_ : prompt_cache_.pos;
     uint64_t kv_row_bytes = uint64_t(cfg.num_kv_heads) * cfg.head_dim * 4ull;
     uint64_t idx_row_bytes = uint64_t(cfg.indexer_head_dim) * 4ull;
-    for (size_t i = 0; i < attn_states_.size(); ++i) {
-        add(attn_states_[i].k_cache, prompt_cache_.attn_states[i].k_cache, len * kv_row_bytes);
-        add(attn_states_[i].v_cache, prompt_cache_.attn_states[i].v_cache, len * kv_row_bytes);
-        add(attn_states_[i].idx_raw_k, prompt_cache_.attn_states[i].idx_raw_k, len * idx_row_bytes);
-        uint32_t pooled = save ? attn_states_[i].pooled_done : prompt_cache_.attn_states[i].pooled_done;
-        add(attn_states_[i].pooled_keys, prompt_cache_.attn_states[i].pooled_keys, uint64_t(pooled) * idx_row_bytes);
+    if (prompt_cache_.pages.empty()) {
+        for (size_t i = 0; i < attn_states_.size(); ++i) {
+            add(attn_states_[i].k_cache, prompt_cache_.attn_states[i].k_cache, len * kv_row_bytes);
+            add(attn_states_[i].v_cache, prompt_cache_.attn_states[i].v_cache, len * kv_row_bytes);
+            add(attn_states_[i].idx_raw_k, prompt_cache_.attn_states[i].idx_raw_k, len * idx_row_bytes);
+            uint32_t pooled = save ? attn_states_[i].pooled_done : prompt_cache_.attn_states[i].pooled_done;
+            add(attn_states_[i].pooled_keys, prompt_cache_.attn_states[i].pooled_keys, uint64_t(pooled) * idx_row_bytes);
+        }
+    } else {
+        for (const auto& page : prompt_cache_.pages) {
+            if (save && !page->populate) continue;
+            for (size_t i = 0; i < attn_states_.size(); ++i) {
+                add_region(attn_states_[i].k_cache, page->k_cache, uint64_t(page->count) * kv_row_bytes,
+                           uint64_t(page->start) * kv_row_bytes, uint64_t(i) * page->count * kv_row_bytes);
+                add_region(attn_states_[i].v_cache, page->v_cache, uint64_t(page->count) * kv_row_bytes,
+                           uint64_t(page->start) * kv_row_bytes, uint64_t(i) * page->count * kv_row_bytes);
+                add_region(attn_states_[i].idx_raw_k, page->idx_raw_k, uint64_t(page->count) * idx_row_bytes,
+                           uint64_t(page->start) * idx_row_bytes, uint64_t(i) * page->count * idx_row_bytes);
+                const uint32_t pool_start = page->start / 4u;
+                const uint32_t total_pooled = save ? attn_states_[i].pooled_done : prompt_cache_.attn_states[i].pooled_done;
+                const uint32_t pooled = total_pooled > pool_start ? std::min(page->pooled_count, total_pooled - pool_start) : 0u;
+                add_region(attn_states_[i].pooled_keys, page->pooled_keys, uint64_t(pooled) * idx_row_bytes,
+                           uint64_t(pool_start) * idx_row_bytes, uint64_t(i) * page->pooled_count * idx_row_bytes);
+            }
+        }
     }
     if (has_ple_ && ple_conv_state_buf_)
         add(ple_conv_state_buf_, prompt_cache_.ple_conv_state, ple_conv_state_buf_->size);
