@@ -167,12 +167,15 @@ public:
 
     bool mtp_available() const { return has_mtp_; }
     void set_draft_vocab_cols(uint32_t v) { uint32_t cols = v / 128u * 128u; uint32_t ds = uint32_t((cfg.eos_token_id / 128) * 128); draft_tail_start_ = ds; draft_v_cols_ = (ds < cols) ? 0u : cols; }
-    // Greedy generation; if num_draft_tokens > 0 and MTP is loaded, runs exact speculative verification.
+    // Greedy generation; positive draft counts use exact MTP verification, while -2 selects lookup drafting.
     std::vector<int64_t> generate_greedy(const std::vector<int64_t>& prompt_ids, int max_new_tokens,
                                          int num_draft_tokens = 0, int eos_token = -1);
     struct MtpStats {
         long long rounds = 0, draft_proposed = 0, draft_accepted = 0, tokens_emitted = 0;
     } mtp_stats;
+    struct LookupStats {
+        long long rounds = 0, draft_proposed = 0, draft_accepted = 0, tokens_emitted = 0;
+    } lookup_stats;
     std::vector<int64_t> last_mtp_round_emitted;
     void prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids);
     void prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp, bool save_cache = true,
@@ -183,6 +186,7 @@ public:
     uint32_t last_prefix_reuse() const { return last_prefix_reuse_; }
     int64_t mtp_begin_greedy();
     std::vector<int64_t> mtp_speculative_round(int num_draft, int eos_token);
+    std::vector<int64_t> lookup_speculative_round(int max_draft);
     double last_record_s = 0, last_submit_s = 0, last_download_s = 0, last_upload_s = 0;
     double gpu_ms_accum = 0.0, wall_ms_accum = 0.0, prefill_wall_ms = 0.0;
     bool profile_next_token = false;

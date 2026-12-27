@@ -33,6 +33,7 @@ struct Args {
     int chunk_size = 4096;
     int max_new_tokens = 512;
     int num_draft_tokens = 0;
+    bool prompt_lookup = false;
     double temperature = 1.0;
     double top_p = 0.95;
     int top_k = 20;
@@ -67,6 +68,7 @@ Args parse_args(int argc, char** argv) {
         else if (s == "--max_tokens" || s == "--max-new-tokens" || s == "-n") a.max_new_tokens = std::stoi(need(i));
         else if (s == "--num_draft_tokens" || s == "--num-draft-tokens" || s == "--mtp_draft") a.num_draft_tokens = std::stoi(need(i));
         else if (s == "--mtp") a.num_draft_tokens = std::getenv("STRIXWIN_DRAFT_TOKENS") ? std::atoi(std::getenv("STRIXWIN_DRAFT_TOKENS")) : 2;
+        else if (s == "--prompt_lookup" || s == "--prompt-lookup") a.prompt_lookup = true;
         else if (s == "--temperature") a.temperature = std::stod(need(i));
         else if (s == "--top_p") a.top_p = std::stod(need(i));
         else if (s == "--top_k") a.top_k = std::stoi(need(i));
@@ -369,15 +371,16 @@ struct Engine {
         std::mt19937_64& active_rng = seed_opt.has_value() ? (local_rng.seed(*seed_opt), local_rng) : rng;
         out.finish_reason = "length";
 
-        bool use_mtp_greedy = (scfg.temperature <= 1e-5 && args.num_draft_tokens > 0 && model.mtp_available());
         bool greedy = (scfg.temperature <= 1e-5);
+        bool use_lookup_greedy = (greedy && args.prompt_lookup);
+        bool use_mtp_greedy = (greedy && !use_lookup_greedy && args.num_draft_tokens > 0 && model.mtp_available());
         auto t0 = std::chrono::steady_clock::now();
         LiveMetricsGuard live_metrics_guard(*this, t0, int(prompt_ids.size()));
         bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
         model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy, checkpoints);
         out.prefix_reused_tokens = model.last_prefix_reuse();
-        if (use_mtp_greedy) {
+        if (use_mtp_greedy || use_lookup_greedy) {
             mtp_first_tok = model.mtp_begin_greedy();
         }
         auto t1 = std::chrono::steady_clock::now();
@@ -445,7 +448,26 @@ struct Engine {
             prompt_cache_saved = true;
         };
 
-        if (use_mtp_greedy) {
+        if (use_lookup_greedy) {
+            int64_t current_tok = mtp_first_tok;
+            if (current_tok >= 0) handle_tok(current_tok);
+            save_prompt_after_first();
+            while (out.completion_tokens < max_new && out.finish_reason == "length") {
+                auto batch = model.lookup_speculative_round(3);
+                if (batch.empty()) {
+                    current_tok = model.forward_chunk_argmax_gpu({current_tok});
+                    if (!handle_tok(current_tok)) break;
+                    continue;
+                }
+                current_tok = batch.back();
+                bool stop = false;
+                for (int64_t tok : batch) {
+                    if (!handle_tok(tok)) { stop = true; break; }
+                    if (out.completion_tokens >= max_new) break;
+                }
+                if (stop) break;
+            }
+        } else if (use_mtp_greedy) {
             if (mtp_first_tok >= 0) handle_tok(mtp_first_tok);
             save_prompt_after_first();
             while (out.completion_tokens < max_new && out.finish_reason == "length") {
@@ -581,7 +603,7 @@ int main(int argc, char** argv) {
             std::vector<int64_t> gen;
             double pf = 0.0;
             if (args.temperature <= 1e-5 || args.num_draft_tokens > 0) {
-                gen = model.generate_greedy(ids, args.max_new_tokens, args.num_draft_tokens);
+                gen = model.generate_greedy(ids, args.max_new_tokens, args.prompt_lookup ? -2 : args.num_draft_tokens);
                 pf = model.prefill_wall_ms / 1000.0;
             } else {
                 model.forward_chunk(ids, true);

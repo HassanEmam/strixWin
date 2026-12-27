@@ -885,6 +885,7 @@ void Model::reset_state() {
     hc_pending_ = false;
     hc_pending_sub_out_ = nullptr;
     mtp_stats = MtpStats{};
+    lookup_stats = LookupStats{};
     gpu_ms_accum = 0.0;
     wall_ms_accum = 0.0;
     last_logits_.assign(size_t(cfg.vocab_size), 0.0f);
@@ -2586,6 +2587,67 @@ std::vector<int64_t> Model::mtp_speculative_round(int num_draft, int eos_token) 
     return emitted_new;
 }
 
+std::vector<int64_t> Model::lookup_speculative_round(int max_draft) {
+    const int D = std::clamp(max_draft, 1, 3);
+    const uint32_t N = pos_;
+    if (N < 4u || mtp_pending_tok_ < 0) return {};
+    std::array<int64_t, 3> tail = {hist_tokens_[N - 2u], hist_tokens_[N - 1u], mtp_pending_tok_};
+    size_t match = std::string::npos;
+    for (size_t i = N - 3u;; --i) {
+        if (hist_tokens_[i] == tail[0] && hist_tokens_[i + 1u] == tail[1] && hist_tokens_[i + 2u] == tail[2] && i + 3u < N) {
+            match = i;
+            break;
+        }
+        if (i == 0) break;
+    }
+    if (match == std::string::npos) return {};
+    std::vector<int64_t> drafts;
+    for (size_t p = match + 3u; p < N && drafts.size() < size_t(D); ++p) drafts.push_back(hist_tokens_[p]);
+    if (drafts.empty()) return {};
+
+    round_pos_ = N;
+    round_pooled_done_.clear();
+    for (const auto& st : attn_states_) round_pooled_done_.push_back(st.pooled_done);
+    std::vector<int64_t> verify_inputs;
+    verify_inputs.push_back(mtp_pending_tok_);
+    for (size_t k = 0; k + 1u < drafts.size(); ++k) verify_inputs.push_back(drafts[k]);
+    forward_chunk_all_logits(verify_inputs, false);
+    std::vector<uint32_t> pred_ids(drafts.size());
+    ctx_.download(*argmax_buf_, pred_ids.data(), pred_ids.size() * 4);
+
+    std::vector<int64_t> emitted;
+    size_t first_bad = drafts.size();
+    for (size_t k = 0; k < drafts.size(); ++k) {
+        if (drafts[k] != int64_t(pred_ids[k])) {
+            first_bad = k;
+            emitted.insert(emitted.end(), drafts.begin(), drafts.begin() + std::ptrdiff_t(k));
+            emitted.push_back(int64_t(pred_ids[k]));
+            break;
+        }
+    }
+    uint32_t committed_rows = first_bad == drafts.size() ? uint32_t(drafts.size()) : uint32_t(first_bad + 1u);
+    const uint32_t HD = uint32_t(cfg.hc_mult) * uint32_t(cfg.hidden_size);
+    std::vector<float> verify_stacks(size_t(committed_rows) * HD);
+    ctx_.download(*streams_buf_, verify_stacks.data(), verify_stacks.size() * 4);
+    if (first_bad == drafts.size()) {
+        emitted = drafts;
+        mtp_pending_tok_ = drafts.back();
+    } else {
+        restore_prefix_state(committed_rows);
+        hist_tokens_.resize(N);
+        hist_tokens_.push_back(mtp_pending_tok_);
+        for (size_t j = 0; j < first_bad; ++j) hist_tokens_.push_back(drafts[j]);
+        mtp_pending_tok_ = emitted.back();
+    }
+    last_trunk_stacks_.swap(verify_stacks);
+    last_trunk_stack_base_ = N;
+    ++lookup_stats.rounds;
+    lookup_stats.draft_proposed += long long(drafts.size());
+    lookup_stats.draft_accepted += long long(first_bad == drafts.size() ? drafts.size() : first_bad);
+    lookup_stats.tokens_emitted += long long(emitted.size());
+    return emitted;
+}
+
 void Model::prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids) {
     reset_state();
     run_mtp_prefill(prompt_ids);
@@ -2927,6 +2989,25 @@ std::vector<int64_t> Model::generate_greedy(const std::vector<int64_t>& prompt_i
         prefill_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
         gpu_ms_accum = 0.0; wall_ms_accum = 0.0;
         if (!is_eos(first_tok)) out.push_back(first_tok); else stop = true;
+        if (num_draft_tokens == -2) {
+            mtp_pending_tok_ = first_tok;
+            while (int(out.size()) < max_new_tokens && !stop) {
+                auto batch = lookup_speculative_round(3);
+                if (batch.empty()) {
+                    int64_t t = forward_chunk_argmax_gpu({out.back()});
+                    if (is_eos(t)) break;
+                    out.push_back(t);
+                    mtp_pending_tok_ = t;
+                    continue;
+                }
+                for (int64_t t : batch) {
+                    if (is_eos(t)) { stop = true; break; }
+                    out.push_back(t);
+                    if (int(out.size()) >= max_new_tokens) break;
+                }
+            }
+            return out;
+        }
         while (int(out.size()) < max_new_tokens && !stop) {
             int64_t t = forward_chunk_argmax_gpu({out.back()});
             if (is_eos(t)) break;
