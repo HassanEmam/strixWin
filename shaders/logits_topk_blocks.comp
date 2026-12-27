@@ -1,0 +1,52 @@
+#version 460
+#include "common.glsl"
+
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+
+layout(local_size_x = 256) in;
+shared float sh_val[256];
+shared uint sh_idx[256];
+shared float prev_val;
+shared uint prev_idx;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint block = gl_WorkGroupID.x;
+    uint n = p.u0, k_count = p.u1, blocks = p.u2;
+    uint out_base = block * k_count;
+    for (uint k = 0u; k < k_count; ++k) {
+        float best = -3.402823466e38f;
+        uint best_i = 0xffffffffu;
+        for (uint i = block * 256u + tid; i < n; i += blocks * 256u) {
+            float v = uintBitsToFloat(b0.data[i]);
+            bool after_prev = k == 0u || v < prev_val || (v == prev_val && i > prev_idx);
+            if (after_prev && (v > best || (v == best && i < best_i))) {
+                best = v;
+                best_i = i;
+            }
+        }
+        sh_val[tid] = best;
+        sh_idx[tid] = best_i;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (tid < off) {
+                float ov = sh_val[tid + off];
+                uint oi = sh_idx[tid + off];
+                if (ov > sh_val[tid] || (ov == sh_val[tid] && oi < sh_idx[tid])) {
+                    sh_val[tid] = ov;
+                    sh_idx[tid] = oi;
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            b1.data[out_base + k] = sh_idx[0];
+            b2.data[out_base + k] = floatBitsToUint(sh_val[0]);
+            prev_val = sh_val[0];
+            prev_idx = sh_idx[0];
+        }
+        barrier();
+    }
+}

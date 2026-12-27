@@ -163,6 +163,7 @@ public:
     void run_one_chunk(const std::vector<int64_t>& ids_chunk, bool compute_logits, bool all_logits_rows = false,
                        bool download_logits = true, bool gpu_argmax = false);
     const std::vector<float>& last_logits() const { return last_logits_; }
+    void last_logits_topk_gpu(std::vector<int>& ids, std::vector<float>& values, int k);
     std::vector<float> last_chunk_all_logits_;
 
     bool mtp_available() const { return has_mtp_; }
@@ -383,6 +384,8 @@ private:
     std::shared_ptr<GpuBuffer> ple_gated_buf_, ple_nc_buf_;
 
     std::shared_ptr<GpuBuffer> logits_buf_, verify_logits_buf_, argmax_buf_, mixer_hidden_buf_;
+    std::shared_ptr<GpuBuffer> logits_topk_ids_buf_, logits_topk_vals_buf_;
+    std::shared_ptr<GpuBuffer> logits_topk_work_ids_buf_, logits_topk_work_vals_buf_;
     std::shared_ptr<GpuBuffer> dummy_buf_;
     std::shared_ptr<GpuBuffer> mtp_th_buf_, mtp_normed_h_buf_, mtp_h_out_buf_, mtp_emb_raw_buf_, mtp_emb_n_buf_, mtp_emb_out_buf_, mtp_stack_keep_buf_;
 

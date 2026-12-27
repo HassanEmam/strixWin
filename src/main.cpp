@@ -372,13 +372,14 @@ struct Engine {
         out.finish_reason = "length";
 
         bool greedy = (scfg.temperature <= 1e-5);
+        bool gpu_sample = (!greedy && scfg.top_k > 0 && scfg.top_k <= 64 && !std::getenv("STRIXWIN_OLD_SAMPLING"));
         bool use_lookup_greedy = (greedy && args.prompt_lookup);
         bool use_mtp_greedy = (greedy && !use_lookup_greedy && args.num_draft_tokens > 0 && model.mtp_available());
         auto t0 = std::chrono::steady_clock::now();
         LiveMetricsGuard live_metrics_guard(*this, t0, int(prompt_ids.size()));
         bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
-        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy, checkpoints);
+        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy && !gpu_sample, checkpoints);
         out.prefix_reused_tokens = model.last_prefix_reuse();
         if (use_mtp_greedy || use_lookup_greedy) {
             mtp_first_tok = model.mtp_begin_greedy();
@@ -489,12 +490,22 @@ struct Engine {
                 if (!handle_tok(tok)) break;
             }
         } else {
+            std::vector<int> top_ids;
+            std::vector<float> top_values;
             for (int step = 0; step < max_new; ++step) {
-                int64_t tok = sample_token(model.last_logits(), scfg, active_rng);
+                int64_t tok;
+                if (gpu_sample) {
+                    model.last_logits_topk_gpu(top_ids, top_values, scfg.top_k);
+                    tok = sample_topk_candidates(top_ids, top_values, scfg, active_rng);
+                } else {
+                    tok = sample_token(model.last_logits(), scfg, active_rng);
+                }
                 if (!handle_tok(tok)) break;
                 if (step == 0) save_prompt_after_first();
-                if (step + 1 < max_new && out.completion_tokens < max_new)
-                    model.forward_chunk({tok}, true);
+                if (step + 1 < max_new && out.completion_tokens < max_new) {
+                    if (gpu_sample) model.run_one_chunk({tok}, true, false, false, false);
+                    else model.forward_chunk({tok}, true);
+                }
             }
             save_prompt_after_first();
         }

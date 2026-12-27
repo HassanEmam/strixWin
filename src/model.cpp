@@ -715,6 +715,7 @@ struct P16 {
     uint32_t u[16] = {0};
 };
 uint32_t f_to_u(float f) { uint32_t v; std::memcpy(&v, &f, 4); return v; }
+float u_to_f(uint32_t v) { float f; std::memcpy(&f, &v, 4); return f; }
 } // namespace
 
 void Model::allocate_runtime_buffers() {
@@ -818,6 +819,10 @@ void Model::allocate_runtime_buffers() {
         ctx_.upload(*draft_logits_buf_, negf.data(), negf.size() * 4);
     }
     argmax_buf_ = ctx_.create_buffer(64);
+    logits_topk_ids_buf_ = ctx_.create_buffer(64 * 4);
+    logits_topk_vals_buf_ = ctx_.create_buffer(64 * 4);
+    logits_topk_work_ids_buf_ = ctx_.create_buffer(64 * 64 * 4);
+    logits_topk_work_vals_buf_ = ctx_.create_buffer(64 * 64 * 4);
     mixer_hidden_buf_ = ctx_.create_buffer(size_t(M) * D * 4);
     dummy_buf_ = ctx_.create_buffer(1024);
     uint32_t mt_cap = std::max<uint32_t>(uint32_t(chunk_size_), 64u);
@@ -2277,6 +2282,30 @@ void Model::forward_chunk_all_logits(const std::vector<int64_t>& ids_chunk, bool
     try { run_one_chunk(ids_chunk, true, true, download_logits); }
     catch (...) { save_hist_states_ = false; throw; }
     save_hist_states_ = false;
+}
+
+void Model::last_logits_topk_gpu(std::vector<int>& ids, std::vector<float>& values, int k) {
+    k = std::clamp(k, 1, 64);
+    std::vector<uint32_t> out_ids(static_cast<size_t>(k));
+    std::vector<uint32_t> out_vals(static_cast<size_t>(k));
+    const uint32_t blocks = 40u;
+    ctx_.begin_commands();
+    P16 tk{};
+    tk.u[0] = uint32_t(cfg.vocab_size); tk.u[1] = uint32_t(k); tk.u[2] = blocks;
+    ctx_.record_dispatch("logits_topk_blocks", tk.u, sizeof(tk.u), blocks, 1, 1,
+                         {{logits_buf_.get(), 0}, {logits_topk_work_ids_buf_.get(), 0}, {logits_topk_work_vals_buf_.get(), 0}});
+    tk.u[0] = blocks * uint32_t(k);
+    ctx_.record_dispatch("logits_topk_merge", tk.u, sizeof(tk.u), 1, 1, 1,
+                         {{logits_topk_work_ids_buf_.get(), 0}, {logits_topk_work_vals_buf_.get(), 0},
+                          {logits_topk_ids_buf_.get(), 0}, {logits_topk_vals_buf_.get(), 0}});
+    ctx_.submit_and_wait();
+    ctx_.download(*logits_topk_ids_buf_, out_ids.data(), out_ids.size() * 4);
+    ctx_.download(*logits_topk_vals_buf_, out_vals.data(), out_vals.size() * 4);
+    ids.resize(size_t(k)); values.resize(size_t(k));
+    for (int i = 0; i < k; ++i) {
+        ids[size_t(i)] = int(out_ids[size_t(i)]);
+        values[size_t(i)] = u_to_f(out_vals[size_t(i)]);
+    }
 }
 
 int64_t Model::last_argmax_gpu() {

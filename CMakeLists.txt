@@ -169,3 +169,6 @@ target_link_libraries(test_gdn_pair PRIVATE strixwin_core)
 
 add_executable(bench_dense_router tests/bench_dense_router.cpp)
 target_link_libraries(bench_dense_router PRIVATE strixwin_core)
+
+add_executable(bench_sampling tests/bench_sampling.cpp)
+target_link_libraries(bench_sampling PRIVATE strixwin_core)

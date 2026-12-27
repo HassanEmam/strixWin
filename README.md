@@ -119,6 +119,7 @@ prefill without the shared-mask or reduced-budget approximations.
     acceptance (~0.59 vs ~0.64), so `98304` remains the default here.
   - `STRIXWIN_PLE_VRAM=1`: load the ~45 GB PLE n-gram tables into VRAM and run GPU `ple_gather` (opt-in for A/B; default is SSD mmap streaming).
   - `STRIXWIN_OLD_QSA=1`: use legacy `qsa_select` and `attn_qsa` for decode/verify (default uses `qsa_select_fast` and `attn_qsa_fast`+merge for `M <= 8`).
+  - `STRIXWIN_OLD_SAMPLING=1`: restore full-vocabulary logit downloads and host `partial_sort` for sampled requests. By default, top-k 1–64 uses two-stage Vulkan top-k (40 workgroups plus merge), downloads only the candidates, and preserves the existing seeded sampler output.
   - `STRIXWIN_OLD_DENSE=1`: use legacy dense paths for all dense linear ops (default `dense_wg` for `M<=16, N<=64` and `dense_small` for `M>16, N<=2048`).
   - `STRIXWIN_OLD_PAIR=1`: disable gate+up+silu pair fusion (default on for shared expert at `M<=4` and routed MoE at `M<16` with uniform bits).
   - `STRIXWIN_TRACE=1`: record per-section GPU timestamps inside one command buffer and print aggregated section times for the chunk.
