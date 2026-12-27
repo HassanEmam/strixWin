@@ -89,7 +89,10 @@ Layout & pack cache:
   Attention cache buffers grow with used length. Cached entries store FP32 K/V and indexer state; FP16 mirrors are
   regenerated on demand after restore instead of duplicated. Caching is skipped above 16 GiB of attention state in
   one entry and saved entries use a configurable 16 GiB total attention-state budget by default
-  (`STRIXWIN_PREFIX_CACHE_GIB=4..32`). Request logs and `/metrics` report prefix hits and reused token counts.
+  (`STRIXWIN_PREFIX_CACHE_GIB=4..32`). Chat prefill also saves exact semantic prefixes at the end of a long system/tool
+  prompt (at least 256 tokens) and before the last user message of a multi-message conversation. These checkpoints are
+  token boundaries produced during template rendering; ordinary short single-message chats do not incur extra splits.
+  Request logs and `/metrics` report prefix hits and reused token counts.
   SSD PLE gather for `M >= 256` prefetches touched pages, unpacks rows on four CPU threads, and overlaps that gather
   with the first prefill block (`STRIXWIN_OLD_PLE_OVERLAP=1` restores serial gather during command recording).
   Small-M non-expert projections use `wgemm_wmma_m16` at `M=5..16`, `wgemm_wmma_m32` at `M=17..32`, and

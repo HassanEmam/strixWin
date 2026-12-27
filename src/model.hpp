@@ -176,7 +176,7 @@ public:
     std::vector<int64_t> last_mtp_round_emitted;
     void prepare_mtp_prefill(const std::vector<int64_t>& prompt_ids);
     void prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp, bool save_cache = true,
-                                bool host_logits = true);
+                                bool host_logits = true, const std::vector<uint32_t>& checkpoints = {});
     void save_prompt_prefix_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
     void ensure_last_logits();
     void save_generation_cache(bool use_mtp);

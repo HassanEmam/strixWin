@@ -360,7 +360,8 @@ struct Engine {
     void generate(const std::vector<int64_t>& prompt_ids, int max_new, const SamplingConfig& scfg,
                   const std::vector<std::string>& stops, bool expect_thinking,
                   bool stream, const std::function<bool(const std::string& content, const std::string& reasoning)>& emit_delta,
-                  GenResult& out, std::optional<uint64_t> seed_opt = std::nullopt) {
+                  GenResult& out, std::optional<uint64_t> seed_opt = std::nullopt,
+                  const std::vector<uint32_t>& checkpoints = {}) {
         (void)stream;
         InFlightGuard metrics_guard(*this);
         std::lock_guard<std::mutex> lk(mtx);
@@ -374,7 +375,7 @@ struct Engine {
         LiveMetricsGuard live_metrics_guard(*this, t0, int(prompt_ids.size()));
         bool ttft_recorded = false;
         int64_t mtp_first_tok = -1;
-        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy);
+        model.prepare_prompt_prefill(prompt_ids, use_mtp_greedy, false, !greedy, checkpoints);
         out.prefix_reused_tokens = model.last_prefix_reuse();
         if (use_mtp_greedy) {
             mtp_first_tok = model.mtp_begin_greedy();
@@ -658,6 +659,7 @@ int main(int argc, char** argv) {
                 Json body = parse_json(req.body);
                 bool is_chat = (req.path == "/v1/chat/completions");
                 std::vector<int64_t> prompt_ids;
+                std::vector<uint32_t> prompt_checkpoints;
                 bool expect_think = false;
                 if (is_chat) {
                     std::vector<ChatMessage> msgs = parse_messages(body.at("messages"));
@@ -675,7 +677,7 @@ int main(int argc, char** argv) {
                     }
                     if (body.has("reasoning_effort")) effort = body.at("reasoning_effort").as_string();
                     const Json* tools = body.has("tools") ? &body.at("tools") : nullptr;
-                    prompt_ids = engine.model.tokenizer().encode_chat(msgs, add_generation_prompt, et_set, et, effort, preserve_thinking, tools);
+                    prompt_ids = engine.model.tokenizer().encode_chat(msgs, add_generation_prompt, et_set, et, effort, preserve_thinking, tools, &prompt_checkpoints);
                     expect_think = (et || (!et_set && effort != "off")) && effort != "off";
                     if (effort == "off" || (et_set && !et)) expect_think = false;
                 } else {
@@ -700,7 +702,7 @@ int main(int argc, char** argv) {
                 if (!stream) {
                     Engine::GenResult r;
                     engine.generate(prompt_ids, max_new, scfg, stops, expect_think, false,
-                                    nullptr, r, seed_opt);
+                                    nullptr, r, seed_opt, prompt_checkpoints);
                     std::cout << "[strixwin] req prompt_tokens=" << r.prompt_tokens << " completion_tokens=" << r.completion_tokens
                               << " prefix_reused_tokens=" << r.prefix_reused_tokens
                               << " ttft_s=" << r.ttft_s
@@ -727,7 +729,7 @@ int main(int argc, char** argv) {
                 }
 
                 resp.is_sse = true;
-                resp.sse_runner = [&, prompt_ids, max_new, scfg, stops, expect_think, is_chat, seed_opt](const std::function<bool(const std::string&)>& emit) {
+                resp.sse_runner = [&, prompt_ids, prompt_checkpoints, max_new, scfg, stops, expect_think, is_chat, seed_opt](const std::function<bool(const std::string&)>& emit) {
                     std::string cid = gen_id();
                     std::string created = std::to_string(epoch_now());
                     std::string model_s = Json::escape_string(args.served_name);
@@ -764,7 +766,7 @@ int main(int argc, char** argv) {
                     };
 
                     Engine::GenResult r;
-                    engine.generate(prompt_ids, max_new, scfg, stops, expect_think, true, emit_delta, r, seed_opt);
+                    engine.generate(prompt_ids, max_new, scfg, stops, expect_think, true, emit_delta, r, seed_opt, prompt_checkpoints);
                     std::cout << "[strixwin] stream req prompt_tokens=" << r.prompt_tokens << " completion_tokens=" << r.completion_tokens
                               << " prefix_reused_tokens=" << r.prefix_reused_tokens
                               << " ttft_s=" << r.ttft_s

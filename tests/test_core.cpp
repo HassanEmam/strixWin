@@ -215,6 +215,26 @@ int main(int argc, char** argv) {
         try { (void)tok.render_chat_template(tool_msgs, true, true, true, "off"); }
         catch (const std::exception&) { thinking_conflict = true; }
         check(thinking_conflict, "Chat template rejects conflicting thinking options");
+
+        std::string long_system;
+        for (int i = 0; i < 80; ++i) long_system += "Stable agent instruction " + std::to_string(i) + ": preserve tools and conversation state. ";
+        std::vector<ChatMessage> checkpoint_msgs = {
+            {"system", long_system, "", false},
+            {"user", "First question", "", false},
+            {"assistant", "First answer", "", false},
+            {"user", "Changed final question", "", false},
+        };
+        std::vector<uint32_t> checkpoints;
+        auto checkpoint_ids = tok.encode_chat(checkpoint_msgs, true, true, false, "", true, nullptr, &checkpoints);
+        auto plain_ids = tok.encode_chat(checkpoint_msgs, true, true, false);
+        check(checkpoint_ids == plain_ids && checkpoints.size() == 2 && checkpoints[0] < checkpoints[1] && checkpoints[1] < plain_ids.size(),
+              "Chat semantic checkpoints preserve tokenization");
+        auto system_ids = tok.encode_chat({checkpoint_msgs[0]}, false, true, false);
+        std::vector<ChatMessage> history_msgs(checkpoint_msgs.begin(), checkpoint_msgs.end() - 1);
+        auto history_ids = tok.encode_chat(history_msgs, false, true, false);
+        check(std::equal(system_ids.begin(), system_ids.end(), checkpoint_ids.begin()) && system_ids.size() == checkpoints[0] &&
+              std::equal(history_ids.begin(), history_ids.end(), checkpoint_ids.begin()) && history_ids.size() == checkpoints[1],
+              "Chat semantic checkpoints identify exact token prefixes");
     } catch (const std::exception& e) {
         std::cerr << "Tokenizer test exception: " << e.what() << "\n";
         ++failures;

@@ -214,6 +214,23 @@ assert last_reused == cache_a1["usage"]["prompt_tokens"], (last_reused, cache_a1
 assert cache_a2["choices"][0]["text"] == cache_a1["choices"][0]["text"], (cache_a1, cache_a2)
 print("PREFIX CACHE A-B-A LRU OK:", last_reused, "tokens reused")
 
+semantic_system = "".join(f"Stable rule {i}: inspect valve {i}, retain tool definitions, and preserve this context exactly. " for i in range(300))
+def semantic_payload(question):
+    return {"model": "cyber-frost", "messages": [{"role": "system", "content": semantic_system},
+            {"role": "user", "content": question}], "temperature": 0, "max_tokens": 1,
+            "enable_thinking": False, "seed": 123}
+_, semantic_old_body, _ = req("POST", "/v1/chat/completions", semantic_payload("What is the first maintenance rule?"))
+_, semantic_new_body, _ = req("POST", "/v1/chat/completions", semantic_payload("What is the last maintenance rule?"))
+semantic_old = json.loads(semantic_old_body)
+semantic_new = json.loads(semantic_new_body)
+semantic_reused = semantic_new["usage"]["prompt_tokens_details"]["cached_tokens"]
+assert 256 <= semantic_reused < semantic_new["usage"]["prompt_tokens"], semantic_new
+_, semantic_repeat_body, _ = req("POST", "/v1/chat/completions", semantic_payload("What is the last maintenance rule?"))
+semantic_repeat = json.loads(semantic_repeat_body)
+assert semantic_repeat["choices"][0]["message"]["content"] == semantic_new["choices"][0]["message"]["content"]
+assert semantic_repeat["usage"]["prompt_tokens_details"]["cached_tokens"] == semantic_new["usage"]["prompt_tokens"]
+print("SEMANTIC PREFIX CACHE OK:", semantic_reused, "of", semantic_new["usage"]["prompt_tokens"], "tokens reused after question change")
+
 st, metrics_body, metrics_headers = req("GET", "/metrics")
 assert st == 200 and metrics_headers.get("Content-Type", "").startswith("text/plain"), metrics_headers
 required_metrics = [

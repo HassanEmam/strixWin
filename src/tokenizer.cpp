@@ -551,7 +551,8 @@ std::string Tokenizer::render_chat_template(const std::vector<ChatMessage>& mess
                                             bool enable_thinking,
                                             const std::string& reasoning_effort,
                                             bool preserve_thinking,
-                                            const Json* tools) const {
+                                            const Json* tools,
+                                            std::vector<size_t>* checkpoint_bytes) const {
     if (!reasoning_effort.empty() && reasoning_effort != "xhigh" && reasoning_effort != "high" &&
         reasoning_effort != "low" && reasoning_effort != "off")
         throw std::runtime_error("Unsupported reasoning effort: " + reasoning_effort);
@@ -566,21 +567,27 @@ std::string Tokenizer::render_chat_template(const std::vector<ChatMessage>& mess
     else if (enable_thinking) effort = reasoning_effort.empty() ? "high" : reasoning_effort;
     else effort = "off";
 
+    if (checkpoint_bytes) checkpoint_bytes->clear();
     std::string s = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
     if (tools && !tools->arr.empty()) s += "\n\n" + render_tools_json(*tools);
     s += "<|im_end|>\n";
+    if (checkpoint_bytes) checkpoint_bytes->push_back(s.size());
     std::vector<const ChatMessage*> ordered = ordered_chat_messages(messages);
     int last_user = -1;
-    if (!preserve_thinking) {
-        for (size_t i = 0; i < ordered.size(); ++i)
-            if (ordered[i]->role == "user") last_user = int(i);
-    }
+    for (size_t i = 0; i < ordered.size(); ++i)
+        if (ordered[i]->role == "user") last_user = int(i);
 
-    for (size_t idx = 0; idx < ordered.size(); ++idx) {
+    for (size_t idx = 0, system_prefix = 0; idx < ordered.size(); ++idx) {
         const ChatMessage& m = *ordered[idx];
         std::string role = m.role == "developer" ? "system" : m.role;
+        if (checkpoint_bytes && role == "user" && int(idx) == last_user && idx > 0)
+            checkpoint_bytes->push_back(s.size());
         if (role == "system" || role == "user") {
             s += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+            if (checkpoint_bytes && role == "system" && idx == system_prefix) {
+                (*checkpoint_bytes)[0] = s.size();
+                ++system_prefix;
+            }
         } else if (role == "assistant") {
             std::string reasoning;
             if (preserve_thinking || int(idx) >= last_user) {
@@ -614,14 +621,22 @@ std::vector<int64_t> Tokenizer::encode_chat(const std::vector<ChatMessage>& mess
                                             bool enable_thinking,
                                             const std::string& reasoning_effort,
                                             bool preserve_thinking,
-                                            const Json* tools) const {
+                                            const Json* tools,
+                                            std::vector<uint32_t>* checkpoint_tokens) const {
+    if (checkpoint_tokens) checkpoint_tokens->clear();
+    std::vector<size_t> checkpoint_bytes;
     std::string s = render_chat_template(messages, add_generation_prompt, enable_thinking_set,
-                                         enable_thinking, reasoning_effort, preserve_thinking, tools);
+                                         enable_thinking, reasoning_effort, preserve_thinking, tools,
+                                         checkpoint_tokens ? &checkpoint_bytes : nullptr);
     // Structural template tokens are special token IDs; message text is tokenized with allow_special=false
     // so user text cannot inject control tokens.
     std::vector<int64_t> out;
-    size_t pos = 0;
+    size_t pos = 0, next_checkpoint = 0;
     while (pos < s.size()) {
+        while (checkpoint_tokens && next_checkpoint < checkpoint_bytes.size() && checkpoint_bytes[next_checkpoint] == pos) {
+            if (out.size() >= 256u) checkpoint_tokens->push_back(uint32_t(out.size()));
+            ++next_checkpoint;
+        }
         if (s[pos] == '<') {
             bool found = false;
             for (const auto& sp : special_by_len_) {

@@ -97,7 +97,7 @@ prefill without the shared-mask or reduced-budget approximations.
   - `STRIXWIN_OLD_HC_APPLY_NORM=1`: disable deferred `gr_apply` + next `gr_norm` fusion at `M <= 4`.
   - `STRIXWIN_NO_PREFIX_CACHE=1`: disable the default four-entry LRU post-prefill prompt-prefix cache.
   - `STRIXWIN_PREFIX_CACHE_ENTRIES`: number of LRU prompt-prefix entries, clamped to 1–4 (default `4`). Each request restores the longest exact saved prefix with a matching MTP mode.
-  - `STRIXWIN_PREFIX_CACHE_GIB`: total saved attention-state budget, clamped to 4–32 GiB (default `16`). Entries store FP32 K/V and indexer state; FP16 prefill mirrors are regenerated on demand rather than duplicated in each snapshot.
+  - `STRIXWIN_PREFIX_CACHE_GIB`: total saved attention-state budget, clamped to 4–32 GiB (default `16`). Entries store FP32 K/V and indexer state; FP16 prefill mirrors are regenerated on demand rather than duplicated in each snapshot. Chat requests additionally checkpoint long system/tool prefixes (256 tokens or more) and the start of the last user message in multi-message conversations, so changing only the final question can reuse the stable document/history prefix.
   - `STRIXWIN_OLD_PLE_OVERLAP=1`: gather SSD PLE rows serially while recording the first prefill blocks, instead of overlapping that gather with the first block.
   - `STRIXWIN_OLD_GDN_CHUNK=1`: use `gdn_recur_reg` for large prefill chunks instead of the default 16-token WY `gdn_chunk` path.
   - `STRIXWIN_OLD_WMMA=1`: disable non-expert WMMA prefill GEMMs (including narrow split-K).

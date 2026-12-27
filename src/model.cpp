@@ -2838,7 +2838,7 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
 }
 
 void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp, bool save_cache,
-                                  bool host_logits) {
+                                  bool host_logits, const std::vector<uint32_t>& checkpoints) {
     static const bool cache_enabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") == nullptr;
     last_prefix_reuse_ = 0;
     if (prompt_ids.empty()) { reset_state(); return; }
@@ -2871,13 +2871,29 @@ void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool 
             gpu_argmax_ready_ = true;
         }
     }
+    auto prefill_from = [&](size_t start) {
+        size_t done = start;
+        auto run_to = [&](size_t end) {
+            if (end <= done) return;
+            std::vector<int64_t> segment(prompt_ids.begin() + std::ptrdiff_t(done), prompt_ids.begin() + std::ptrdiff_t(end));
+            if (use_mtp) run_mtp_prefill(segment, host_logits);
+            else forward_chunk(segment, true, host_logits, !host_logits);
+            done = end;
+            if (end < prompt_ids.size()) {
+                std::vector<int64_t> prefix(prompt_ids.begin(), prompt_ids.begin() + std::ptrdiff_t(end));
+                save_prompt_cache(prefix, use_mtp);
+            }
+        };
+        for (uint32_t cp : checkpoints) {
+            if (cp > done && cp < prompt_ids.size()) run_to(cp);
+        }
+        run_to(prompt_ids.size());
+    };
     if (reused == 0) {
-        if (use_mtp) { reset_state(); run_mtp_prefill(prompt_ids, host_logits); }
-        else { reset_state(); forward_chunk(prompt_ids, true, host_logits, !host_logits); }
+        reset_state();
+        prefill_from(0);
     } else if (reused < prompt_ids.size()) {
-        std::vector<int64_t> suffix(prompt_ids.begin() + std::ptrdiff_t(reused), prompt_ids.end());
-        if (use_mtp) run_mtp_prefill(suffix, host_logits);
-        else forward_chunk(suffix, true, host_logits, !host_logits);
+        prefill_from(reused);
     }
     live_session_ = true;
     live_use_mtp_ = use_mtp;

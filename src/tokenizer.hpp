@@ -41,7 +41,8 @@ public:
                                      bool enable_thinking = true,
                                      const std::string& reasoning_effort = "",
                                      bool preserve_thinking = true,
-                                     const Json* tools = nullptr) const;
+                                     const Json* tools = nullptr,
+                                     std::vector<uint32_t>* checkpoint_tokens = nullptr) const;
 
     std::string render_chat_template(const std::vector<ChatMessage>& messages,
                                      bool add_generation_prompt = true,
@@ -49,7 +50,8 @@ public:
                                      bool enable_thinking = true,
                                      const std::string& reasoning_effort = "",
                                      bool preserve_thinking = true,
-                                     const Json* tools = nullptr) const;
+                                     const Json* tools = nullptr,
+                                     std::vector<size_t>* checkpoint_bytes = nullptr) const;
 
     int special_token_id(const std::string& content) const;
     int eos_token_id() const { return eos_id_; }
