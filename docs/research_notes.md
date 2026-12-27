@@ -529,3 +529,9 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Prototyped independent GDN, attention, PLE, logits, positions, history, and pending tokens per session. Shared HC/MoE/head work was batched while stateful branches ran per row with explicit offsets. PLE required a per-row gather-state reset and a submission before host staging reuse.
     - One direct 64-token run reached size 2 **52.325 versus 40.981 tok/s** sequential aggregate (**1.277×**) with 2/2 exact outputs, and size 4 **61.968 versus 37.097** (**1.670×**) with 4/4 exact. A capped repeat instead produced only **1/2 and 2/4 exact** at 64 tokens. Sixteen-token runs passed repeatedly, but the longer exactness gate was not stable across repetitions. Size 8 was also 0/8 exact.
     - Because output exactness was flaky despite reproducible aggregate gains, the session API, row offsets, and benchmark were removed. No multi-session production code is retained.
+
+
+63. **Dynamic HTTP multi-session scheduling (2026-12-27, rejected)**:
+    - Prototyped a worker-thread queue with at most four greedy sessions, GPU exclusion against prefill, per-request streaming/cancellation, fixed-width groups, finished-row padding, and a group barrier preventing unconsumed-token overwrite. Cold-prefill isolation was used after warm-prefix interactions proved unsafe.
+    - One fresh concurrent run produced exact outputs and **49.116 tok/s** end-to-end aggregate including prefill, but repeated runs still returned coherent alternative greedy sequences. Fixed grouping removed skipped-token corruption but did not restore repeatable serial-greedy equivalence.
+    - The scheduler, CLI flag, HTTP tests, and request metrics changes were reverted. Existing single-session HTTP behavior and the accepted cache/MTP/DFlash paths remain unchanged.
