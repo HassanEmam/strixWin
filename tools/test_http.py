@@ -214,6 +214,23 @@ assert last_reused == cache_a1["usage"]["prompt_tokens"], (last_reused, cache_a1
 assert cache_a2["choices"][0]["text"] == cache_a1["choices"][0]["text"], (cache_a1, cache_a2)
 print("PREFIX CACHE A-B-A LRU OK:", last_reused, "tokens reused")
 
+continuation_prompt = "The capital of France is"
+continuation_base = {"model": "cyber-frost", "prompt": continuation_prompt, "temperature": 0}
+_, continuation_8_body, _ = req("POST", "/v1/completions", dict(continuation_base, max_tokens=8))
+continuation_8 = json.loads(continuation_8_body)
+first_8 = continuation_8["choices"][0]["text"]
+_, continuation_next_body, _ = req("POST", "/v1/completions", {
+    "model": "cyber-frost", "prompt": continuation_prompt + first_8, "temperature": 0, "max_tokens": 1})
+continuation_next = json.loads(continuation_next_body)
+_, continuation_9_body, _ = req("POST", "/v1/completions", dict(continuation_base, max_tokens=9))
+continuation_9 = json.loads(continuation_9_body)
+first_9 = continuation_9["choices"][0]["text"]
+assert first_9.startswith(first_8), (first_8, first_9)
+assert continuation_next["choices"][0]["text"] == first_9[len(first_8):], (continuation_next, first_8, first_9)
+assert continuation_next["usage"]["prompt_tokens_details"]["cached_tokens"] > 0, continuation_next
+print("GENERATION FRONTIER CACHE OK:", continuation_next["usage"]["prompt_tokens_details"]["cached_tokens"],
+      "tokens reused with continuous next-token match")
+
 semantic_system = "".join(f"Stable rule {i}: inspect valve {i}, retain tool definitions, and preserve this context exactly. " for i in range(300))
 def semantic_payload(question):
     return {"model": "cyber-frost", "messages": [{"role": "system", "content": semantic_system},

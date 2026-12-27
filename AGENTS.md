@@ -89,7 +89,11 @@ Layout & pack cache:
   Attention cache buffers grow with used length. Cached entries store FP32 K/V and indexer state; FP16 mirrors are
   regenerated on demand after restore instead of duplicated. Caching is skipped above 16 GiB of attention state in
   one entry and saved entries use a configurable 16 GiB total attention-state budget by default
-  (`STRIXWIN_PREFIX_CACHE_GIB=4..32`). Chat prefill also saves exact semantic prefixes at the end of a long system/tool
+  (`STRIXWIN_PREFIX_CACHE_GIB=4..32`). Optional `STRIXWIN_PREFIX_CACHE_DISK=1` spills evicted entries to SSD and restores
+  exact prefixes after eviction/restart. Disk snapshots use coherent host RAM, transfer ownership of retired mapped buffers
+  to one asynchronous writer, validate model and full token IDs, atomically rename completed files, and restore in 64 MiB
+  chunks. `STRIXWIN_PREFIX_CACHE_DISK_DIR` overrides `pack_cache/prompt_cache`; `STRIXWIN_PREFIX_CACHE_DISK_GIB=4..512`
+  sets the default 64 GiB disk budget. Spill is best-effort when a write is already active. Chat prefill also saves exact semantic prefixes at the end of a long system/tool
   prompt (at least 256 tokens) and before the last user message of a multi-message conversation. These checkpoints are
   token boundaries produced during template rendering; ordinary short single-message chats do not incur extra splits.
   Request logs and `/metrics` report prefix hits and reused token counts.

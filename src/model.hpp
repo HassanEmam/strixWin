@@ -131,6 +131,8 @@ struct PleWeights {
     uint32_t norm_key_w_off = 0, norm_query_w_off = 0, norm_conv_w_off = 0, conv_w_off = 0;
 };
 
+class AsyncDiskWriter;
+
 class Model {
 public:
     Model();
@@ -299,6 +301,12 @@ private:
     size_t restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
     bool live_prefix_match(const std::vector<int64_t>& prompt_ids, bool use_mtp) const;
     void transfer_prompt_cache_state(bool save, PromptCacheState& cache);
+    void spill_prompt_cache(PromptCacheState& cache);
+    size_t restore_disk_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp);
+    void retire_prompt_cache(PromptCacheState& cache);
+    std::unique_ptr<AsyncDiskWriter> disk_writer_;
+    std::string prompt_disk_dir_;
+    uint64_t prompt_disk_model_hash_ = 0;
     void convert_kv_h16_range(AttnState& st, uint32_t from_pos, uint32_t to_pos);
     void refresh_kv_h16_mirrors();
     void run_mtp_prefill(const std::vector<int64_t>& prompt_ids, bool host_logits = true);

@@ -4,12 +4,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -34,6 +37,111 @@ uint32_t fbits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 std::string join_path(const std::string& a, const std::string& b) {
     return (std::filesystem::path(a) / b).string();
 }
+
+uint64_t fnv1a_bytes(const void* data, size_t size, uint64_t hash = 1469598103934665603ull) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+} // namespace
+
+class AsyncDiskWriter {
+public:
+    AsyncDiskWriter() : worker_([this] { run(); }) {}
+    ~AsyncDiskWriter() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+    struct Segment {
+        std::shared_ptr<GpuBuffer> buffer;
+        uint64_t bytes = 0;
+    };
+    bool enqueue(std::string path, std::vector<uint8_t>&& prefix, std::vector<Segment>&& segments,
+                 uint64_t max_directory_bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_) return false;
+        active_ = true;
+        path_ = std::move(path);
+        prefix_ = std::move(prefix);
+        segments_ = std::move(segments);
+        max_directory_bytes_ = max_directory_bytes;
+        cv_.notify_one();
+        return true;
+    }
+private:
+    void run() {
+        for (;;) {
+            std::string path;
+            std::vector<uint8_t> prefix;
+            std::vector<Segment> segments;
+            uint64_t max_bytes = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [&] { return stop_ || active_; });
+                if (stop_ && !active_) return;
+                path = path_;
+                prefix = std::move(prefix_);
+                segments = std::move(segments_);
+                max_bytes = max_directory_bytes_;
+            }
+            try {
+                const std::filesystem::path final_path(path);
+                const std::filesystem::path temp_path(path + ".tmp");
+                {
+                    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+                    out.write(reinterpret_cast<const char*>(prefix.data()), std::streamsize(prefix.size()));
+                    for (const auto& segment : segments) {
+                        if (!segment.buffer->mapped) throw std::runtime_error("unmapped asynchronous prompt segment");
+                        out.write(static_cast<const char*>(segment.buffer->mapped), std::streamsize(segment.bytes));
+                    }
+                    out.flush();
+                    if (!out) throw std::runtime_error("failed writing prompt cache spill");
+                }
+                std::filesystem::rename(temp_path, final_path);
+                std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+                uint64_t total = 0;
+                for (const auto& item : std::filesystem::directory_iterator(final_path.parent_path())) {
+                    if (!item.is_regular_file() || item.path().extension() != ".swprompt") continue;
+                    const uint64_t size = item.file_size();
+                    files.push_back({item.last_write_time(), item.path()});
+                    total += size;
+                }
+                std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                for (const auto& [time, old_path] : files) {
+                    if (total <= max_bytes) break;
+                    const uint64_t size = std::filesystem::file_size(old_path);
+                    std::filesystem::remove(old_path);
+                    total -= std::min(total, size);
+                }
+            } catch (const std::exception& e) {
+                std::cerr << "[strixwin] prompt disk spill failed: " << e.what() << "\n";
+                std::error_code ec;
+                std::filesystem::remove(path + ".tmp", ec);
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            active_ = false;
+            path_.clear();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool active_ = false, stop_ = false;
+    std::string path_;
+    std::vector<uint8_t> prefix_;
+    std::vector<Segment> segments_;
+    uint64_t max_directory_bytes_ = 0;
+};
+
+namespace {
 
 std::vector<uint32_t> pack_u16_to_u32_raw(const void* src, size_t u16_count) {
     std::vector<uint32_t> out(u16_count / 2);
@@ -113,7 +221,7 @@ uint32_t load_bits(const TensorView& tv) {
 } // namespace
 
 Model::Model() = default;
-Model::~Model() = default;
+Model::~Model() { disk_writer_.reset(); }
 
 void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
                  const std::string& pack_cache_dir, int max_ctx, int chunk_size, int device_index) {
@@ -139,6 +247,19 @@ void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
     build_hc_q8_weights();
     build_draft_q8_weights();
     reset_state();
+    if (std::getenv("STRIXWIN_PREFIX_CACHE_DISK")) {
+        const char* dir_env = std::getenv("STRIXWIN_PREFIX_CACHE_DISK_DIR");
+        prompt_disk_dir_ = dir_env ? dir_env : join_path(pack_cache_dir, "prompt_cache");
+        std::filesystem::create_directories(prompt_disk_dir_);
+        std::string key = std::filesystem::absolute(model_dir_).string() + "|" + cfg.architecture;
+        for (const char* file : {"weights.pack", "manifest.json"}) {
+            const auto path = std::filesystem::path(pack_cache_dir) / file;
+            key += "|" + std::to_string(std::filesystem::file_size(path));
+            key += "|" + std::to_string(std::filesystem::last_write_time(path).time_since_epoch().count());
+        }
+        prompt_disk_model_hash_ = fnv1a_bytes(key.data(), key.size());
+        disk_writer_ = std::make_unique<AsyncDiskWriter>();
+    }
 }
 
 void Model::build_or_load_weights(const std::string& pack_cache_dir) {
@@ -2842,6 +2963,24 @@ void Model::run_mtp_prefill(const std::vector<int64_t>& prompt_ids, bool host_lo
     wall_ms_accum = 0.0;
 }
 
+namespace {
+
+struct DiskPromptHeader {
+    char magic[8];
+    uint64_t model_hash = 0, ids_hash = 0, total_bytes = 0;
+    uint64_t ids_count = 0, logits_count = 0, trunk_count = 0, created_ms = 0;
+    uint32_t pos = 0, last_chunk_rows = 0, last_trunk_stack_base = 0, mtp_kv_synced_pos = 0;
+    uint32_t use_mtp = 0, gdn_count = 0, attn_count = 0, has_ple = 0;
+    uint32_t pooled_done[16]{};
+};
+
+uint64_t prompt_clock_ms() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+} // namespace
+
 static uint32_t prefix_cache_entries() {
     const char* env = std::getenv("STRIXWIN_PREFIX_CACHE_ENTRIES");
     return env ? uint32_t(std::clamp(std::atoi(env), 1, 4)) : 4u;
@@ -2880,6 +3019,189 @@ void Model::save_prompt_prefix_cache(const std::vector<int64_t>& prompt_ids, boo
     save_prompt_cache(prompt_ids, use_mtp);
 }
 
+void Model::spill_prompt_cache(PromptCacheState& cache) {
+    if (!disk_writer_ || !cache.valid || cache.ids.empty()) return;
+    try {
+        DiskPromptHeader header{};
+        std::memcpy(header.magic, "SWPC0001", 8);
+        header.model_hash = prompt_disk_model_hash_;
+        header.ids_hash = fnv1a_bytes(cache.ids.data(), cache.ids.size() * sizeof(cache.ids[0]));
+        header.ids_count = cache.ids.size();
+        header.logits_count = cache.last_logits.size();
+        header.trunk_count = cache.last_trunk_stacks.size();
+        header.created_ms = prompt_clock_ms();
+        header.pos = cache.pos;
+        header.last_chunk_rows = cache.last_chunk_rows;
+        header.last_trunk_stack_base = cache.last_trunk_stack_base;
+        header.mtp_kv_synced_pos = cache.mtp_kv_synced_pos;
+        header.use_mtp = cache.use_mtp;
+        header.gdn_count = uint32_t(cache.gdn_states.size());
+        header.attn_count = uint32_t(cache.attn_states.size());
+        header.has_ple = cache.ple_conv_state != nullptr;
+        if (header.attn_count > 16 || header.gdn_count != gdn_states_.size() ||
+            header.attn_count != attn_states_.size() || header.logits_count != size_t(cfg.vocab_size)) return;
+        const uint64_t kv_row_bytes = uint64_t(cfg.num_kv_heads) * cfg.head_dim * 4ull;
+        const uint64_t idx_row_bytes = uint64_t(cfg.indexer_head_dim) * 4ull;
+        uint64_t total = sizeof(DiskPromptHeader) + header.ids_count * 8ull +
+                         header.logits_count * 4ull + header.trunk_count * 4ull;
+        for (const auto& state : cache.gdn_states)
+            total += state.conv_state->size + state.recur_state->size;
+        for (size_t i = 0; i < cache.attn_states.size(); ++i) {
+            const auto& state = cache.attn_states[i];
+            header.pooled_done[i] = state.pooled_done;
+            total += 2ull * cache.pos * kv_row_bytes + uint64_t(cache.pos) * idx_row_bytes;
+            total += uint64_t(state.pooled_done) * idx_row_bytes;
+        }
+        if (cache.ple_conv_state) total += cache.ple_conv_state->size;
+        header.total_bytes = total;
+        const size_t prefix_size = static_cast<size_t>(sizeof(DiskPromptHeader) + header.ids_count * 8ull +
+                                   header.logits_count * 4ull + header.trunk_count * 4ull);
+        std::vector<uint8_t> prefix(prefix_size);
+        size_t offset = 0;
+        auto append_host = [&](const void* source, uint64_t size) {
+            if (size == 0) return;
+            std::memcpy(prefix.data() + offset, source, static_cast<size_t>(size));
+            offset += static_cast<size_t>(size);
+        };
+        append_host(&header, sizeof(header));
+        append_host(cache.ids.data(), header.ids_count * 8ull);
+        append_host(cache.last_logits.data(), header.logits_count * 4ull);
+        append_host(cache.last_trunk_stacks.data(), header.trunk_count * 4ull);
+        std::vector<AsyncDiskWriter::Segment> segments;
+        auto append_gpu = [&](const std::shared_ptr<GpuBuffer>& source, uint64_t size) {
+            if (size == 0) return;
+            if (!source || !source->mapped) throw std::runtime_error("prompt cache buffer is not host mapped");
+            segments.push_back({source, size});
+        };
+        for (const auto& state : cache.gdn_states) {
+            append_gpu(state.conv_state, state.conv_state->size);
+            append_gpu(state.recur_state, state.recur_state->size);
+        }
+        for (const auto& state : cache.attn_states) {
+            append_gpu(state.k_cache, uint64_t(cache.pos) * kv_row_bytes);
+            append_gpu(state.v_cache, uint64_t(cache.pos) * kv_row_bytes);
+            append_gpu(state.idx_raw_k, uint64_t(cache.pos) * idx_row_bytes);
+            append_gpu(state.pooled_keys, uint64_t(state.pooled_done) * idx_row_bytes);
+        }
+        if (cache.ple_conv_state) append_gpu(cache.ple_conv_state, cache.ple_conv_state->size);
+        char name[160];
+        std::snprintf(name, sizeof(name), "sw-%016llx-%llu-%u-%u.swprompt",
+                      static_cast<unsigned long long>(header.ids_hash),
+                      static_cast<unsigned long long>(header.created_ms), header.pos, header.use_mtp);
+        const char* gib_env = std::getenv("STRIXWIN_PREFIX_CACHE_DISK_GIB");
+        const uint64_t gib = gib_env ? uint64_t(std::clamp(std::atoi(gib_env), 4, 512)) : 64ull;
+        if (disk_writer_->enqueue(join_path(prompt_disk_dir_, name), std::move(prefix), std::move(segments),
+                                  gib * 1024ull * 1024ull * 1024ull)) {
+            for (auto& state : cache.gdn_states) {
+                state.conv_state.reset();
+                state.recur_state.reset();
+            }
+            for (auto& state : cache.attn_states) {
+                state.k_cache.reset();
+                state.v_cache.reset();
+                state.idx_raw_k.reset();
+                state.pooled_keys.reset();
+            }
+            cache.ple_conv_state.reset();
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[strixwin] prompt disk spill preparation failed: " << e.what() << "\n";
+    }
+}
+
+void Model::retire_prompt_cache(PromptCacheState& cache) {
+    if (cache.valid) spill_prompt_cache(cache);
+    cache.valid = false;
+    cache.ids.clear();
+    cache.attention_bytes = 0;
+}
+
+size_t Model::restore_disk_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
+    if (!disk_writer_ || prompt_disk_dir_.empty()) return 0;
+    struct Candidate { DiskPromptHeader header; std::vector<int64_t> ids; std::filesystem::path path; };
+    std::optional<Candidate> selected;
+    std::error_code ec;
+    for (const auto& item : std::filesystem::directory_iterator(prompt_disk_dir_, ec)) {
+        if (ec || !item.is_regular_file() || item.path().extension() != ".swprompt") continue;
+        std::ifstream in(item.path(), std::ios::binary);
+        DiskPromptHeader header{};
+        in.read(reinterpret_cast<char*>(&header), sizeof(header));
+        if (!in || std::memcmp(header.magic, "SWPC0001", 8) != 0 ||
+            header.model_hash != prompt_disk_model_hash_ || header.use_mtp != uint32_t(use_mtp) ||
+            header.ids_count == 0 || header.ids_count > prompt_ids.size() || header.pos != header.ids_count ||
+            header.gdn_count != gdn_states_.size() || header.attn_count != attn_states_.size() ||
+            header.attn_count > 16 || header.logits_count != size_t(cfg.vocab_size) ||
+            header.total_bytes != item.file_size()) continue;
+        if (selected && (header.ids_count < selected->header.ids_count ||
+            (header.ids_count == selected->header.ids_count && header.created_ms <= selected->header.created_ms))) continue;
+        std::vector<int64_t> ids(static_cast<size_t>(header.ids_count));
+        in.read(reinterpret_cast<char*>(ids.data()), std::streamsize(ids.size() * sizeof(ids[0])));
+        if (!in || !std::equal(ids.begin(), ids.end(), prompt_ids.begin())) continue;
+        const uint64_t actual_hash = fnv1a_bytes(ids.data(), ids.size() * sizeof(ids[0]));
+        if (actual_hash != header.ids_hash) continue;
+        selected = Candidate{header, std::move(ids), item.path()};
+    }
+    if (!selected) return 0;
+    Candidate candidate = std::move(*selected);
+    std::ifstream in(candidate.path, std::ios::binary);
+    in.seekg(sizeof(DiskPromptHeader) + candidate.header.ids_count * 8ull);
+    last_logits_.resize(static_cast<size_t>(candidate.header.logits_count));
+    last_trunk_stacks_.resize(static_cast<size_t>(candidate.header.trunk_count));
+    in.read(reinterpret_cast<char*>(last_logits_.data()), std::streamsize(last_logits_.size() * 4ull));
+    in.read(reinterpret_cast<char*>(last_trunk_stacks_.data()), std::streamsize(last_trunk_stacks_.size() * 4ull));
+    if (!in) return 0;
+    std::vector<uint8_t> staging(64ull * 1024ull * 1024ull);
+    auto read_upload = [&](GpuBuffer& destination, uint64_t bytes) {
+        uint64_t done = 0;
+        while (done < bytes) {
+            const size_t count = static_cast<size_t>(std::min<uint64_t>(staging.size(), bytes - done));
+            in.read(reinterpret_cast<char*>(staging.data()), std::streamsize(count));
+            if (!in || size_t(in.gcount()) != count) throw std::runtime_error("truncated prompt disk cache");
+            ctx_.upload(destination, staging.data(), count, done);
+            done += count;
+        }
+    };
+    try {
+        for (auto& state : gdn_states_) {
+            read_upload(*state.conv_state, state.conv_state->size);
+            read_upload(*state.recur_state, state.recur_state->size);
+        }
+        const uint64_t kv_row_bytes = uint64_t(cfg.num_kv_heads) * cfg.head_dim * 4ull;
+        const uint64_t idx_row_bytes = uint64_t(cfg.indexer_head_dim) * 4ull;
+        for (size_t i = 0; i < attn_states_.size(); ++i) {
+            auto& state = attn_states_[i];
+            read_upload(*state.k_cache, uint64_t(candidate.header.pos) * kv_row_bytes);
+            read_upload(*state.v_cache, uint64_t(candidate.header.pos) * kv_row_bytes);
+            read_upload(*state.idx_raw_k, uint64_t(candidate.header.pos) * idx_row_bytes);
+            read_upload(*state.pooled_keys, uint64_t(candidate.header.pooled_done[i]) * idx_row_bytes);
+            state.pooled_done = candidate.header.pooled_done[i];
+            state.kv_h16_done = 0;
+        }
+        if (candidate.header.has_ple) read_upload(*ple_conv_state_buf_, ple_conv_state_buf_->size);
+        ctx_.upload(*logits_buf_, last_logits_.data(), last_logits_.size() * 4ull);
+    } catch (const std::exception& e) {
+        std::cerr << "[strixwin] prompt disk restore failed: " << e.what() << "\n";
+        reset_state();
+        return 0;
+    }
+    pos_ = candidate.header.pos;
+    last_chunk_rows_ = candidate.header.last_chunk_rows;
+    last_trunk_stack_base_ = candidate.header.last_trunk_stack_base;
+    mtp_kv_synced_pos_ = candidate.header.mtp_kv_synced_pos;
+    hist_tokens_ = std::move(candidate.ids);
+    mtp_pending_tok_ = -1;
+    hc_pending_ = false;
+    hc_pending_sub_out_ = nullptr;
+    gpu_ms_accum = 0.0;
+    wall_ms_accum = 0.0;
+    last_prefix_reuse_ = pos_;
+    live_session_ = true;
+    live_use_mtp_ = use_mtp;
+    last_logits_ready_ = true;
+    gpu_argmax_ready_ = false;
+    return pos_;
+}
+
 void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_mtp) {
     if (prompt_ids.empty() || prompt_ids.size() != size_t(pos_)) return;
     ensure_last_logits();
@@ -2911,9 +3233,10 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
         }
     }
     PromptCacheState& prompt_cache_ = *selected;
+    if (prompt_cache_.valid && prompt_cache_.ids != prompt_ids) spill_prompt_cache(prompt_cache_);
     prompt_cache_.valid = false;
     auto alloc_like = [&](std::shared_ptr<GpuBuffer>& dst, const std::shared_ptr<GpuBuffer>& src) {
-        if (!dst || dst->size != src->size) dst = ctx_.create_buffer(src->size, true, 0, false);
+        if (!dst || dst->size != src->size) dst = ctx_.create_buffer(src->size, disk_writer_ == nullptr, 0, false);
     };
     uint64_t kv_row_bytes = uint64_t(cfg.num_kv_heads) * cfg.head_dim * 4ull;
     uint64_t idx_row_bytes = uint64_t(cfg.indexer_head_dim) * 4ull;
@@ -2942,9 +3265,7 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
             if (!victim || entry.last_used < victim->last_used) victim = &entry;
         }
         if (!victim) break;
-        victim->valid = false;
-        victim->ids.clear();
-        victim->attention_bytes = 0;
+        retire_prompt_cache(*victim);
     }
     if (cached_bytes_except(&prompt_cache_) + attention_bytes > cache_budget) {
         prompt_cache_.ids.clear();
@@ -2954,7 +3275,7 @@ void Model::save_prompt_cache(const std::vector<int64_t>& prompt_ids, bool use_m
         uint64_t required = std::max<uint64_t>(256ull, bytes);
         if (!dst || dst->size < required) {
             uint64_t grown = dst ? std::max(required, uint64_t(dst->size) * 2ull) : required;
-            dst = ctx_.create_buffer(std::min<uint64_t>(src->size, grown), true, 0, false);
+            dst = ctx_.create_buffer(std::min<uint64_t>(src->size, grown), disk_writer_ == nullptr, 0, false);
         }
     };
     prompt_cache_.gdn_states.resize(gdn_states_.size());
@@ -2996,7 +3317,7 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
         if (!selected || entry.ids.size() > selected->ids.size() ||
             (entry.ids.size() == selected->ids.size() && entry.last_used > selected->last_used)) selected = &entry;
     }
-    if (!selected) return 0;
+    if (!selected) return restore_disk_prompt_cache(prompt_ids, use_mtp);
     PromptCacheState& prompt_cache_ = *selected;
     transfer_prompt_cache_state(false, prompt_cache_);
     pos_ = prompt_cache_.pos;
