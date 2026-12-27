@@ -4,6 +4,7 @@
 #include "safetensors.hpp"
 #include "sampling_distribution.hpp"
 #include "tokenizer.hpp"
+#include "tool_parser.hpp"
 
 #include <array>
 #include <cassert>
@@ -59,6 +60,26 @@ int main(int argc, char** argv) {
         check(j.at("a").at(4).as_string() == std::string("A\xF0\x9F\x98\x80"), "JSON unicode + surrogate pair");
         Json round = parse_json(j.dump());
         check(round.at("a").at(0).as_int() == 1 && round.at("b").at("c").as_string() == "x", "JSON dump roundtrip");
+    }
+
+    // 1b. Qwen function markup -> OpenAI tool calls
+    {
+        auto pure = parse_qwen_tool_calls("<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>");
+        check(pure.calls.size() == 1 && pure.content.empty(), "Tool parser extracts pure function call");
+        check(pure.calls[0].name == "get_weather" && pure.calls[0].arguments.at("city").as_string() == "Paris" &&
+              pure.calls[0].arguments.at("days").as_int() == 3, "Tool parser preserves names and typed arguments");
+        auto bare = parse_qwen_tool_calls("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n");
+        check(bare.calls.size() == 1 && bare.content.empty() && bare.calls[0].name == "get_weather" &&
+              bare.calls[0].arguments.at("city").as_string() == "Paris", "Tool parser accepts bare function markup");
+        auto multiple = parse_qwen_tool_calls("Checking.\n<tool_call>\n<function=a>\n</function>\n</tool_call>\nThen\n<tool_call>\n<function=b>\n<parameter=options>\n{\"x\":true}\n</parameter>\n</function>\n</tool_call>");
+        check(multiple.calls.size() == 2 && multiple.content == "Checking.\n\nThen", "Tool parser handles multiple calls and surrounding content");
+        check(multiple.calls[1].arguments.at("options").at("x").as_bool(), "Tool parser decodes JSON object arguments");
+        auto response = parse_json(tool_calls_json(multiple.calls, "resp", false));
+        check(response.at(0).at("type").as_string() == "function" && response.at(0).at("id").as_string() == "resp_call_0" &&
+              response.at(0).at("function").at("arguments").is_string(), "OpenAI tool_calls JSON schema");
+        const std::string malformed = "prefix <tool_call> incomplete";
+        auto bad = parse_qwen_tool_calls(malformed);
+        check(bad.calls.empty() && bad.content == malformed, "Malformed tool markup remains ordinary content");
     }
 
     // 2. Half/BF16 roundtrip

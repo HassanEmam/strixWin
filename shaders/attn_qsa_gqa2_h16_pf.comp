@@ -26,6 +26,7 @@ shared float sh_s[16 * 32 + 16];
 shared float16_t sh_p[16 * 40];
 shared float sh_m[16];
 shared float sh_l[16];
+shared uint sh_rescale[1];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -130,16 +131,25 @@ void main() {
         }
         barrier();
 
+        if (tid == 0u) {
+            uint rescale = 0u;
+            for (uint r = 0u; r < 16u; ++r) rescale |= sh_s[512u + r] != 1.0f ? 1u : 0u;
+            sh_rescale[0] = rescale;
+        }
+        barrier();
+
         for (uint i = tid; i < 512u; i += 128u) {
             uint r = i >> 5u;
             float m_new = sh_m[r], sv = sh_s[i];
             float pv = (sv > -1e20f && m_new > -1e20f) ? exp(sv - m_new) : 0.0f;
             sh_p[r * 40u + (i & 31u)] = float16_t(pv);
         }
-        for (uint i = tid; i < 4096u; i += 128u) {
-            uint r = i >> 8u, c = i & 255u;
-            uint io = r * 264u + c;
-            sh_o[io] = sh_o[io] * sh_s[512u + r];
+        if ((p.u12 & 2u) == 0u || sh_rescale[0] != 0u) {
+            for (uint i = tid; i < 4096u; i += 128u) {
+                uint r = i >> 8u, c = i & 255u;
+                uint io = r * 264u + c;
+                sh_o[io] = sh_o[io] * sh_s[512u + r];
+            }
         }
         barrier();
 

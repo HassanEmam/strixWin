@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "model.hpp"
 #include "sampling.hpp"
+#include "tool_parser.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -719,6 +720,7 @@ int main(int argc, char** argv) {
 
                 Json body = parse_json(req.body);
                 bool is_chat = (req.path == "/v1/chat/completions");
+                bool tools_enabled = false;
                 std::vector<int64_t> prompt_ids;
                 std::vector<uint32_t> prompt_checkpoints;
                 bool expect_think = false;
@@ -738,6 +740,9 @@ int main(int argc, char** argv) {
                     }
                     if (body.has("reasoning_effort")) effort = body.at("reasoning_effort").as_string();
                     const Json* tools = body.has("tools") ? &body.at("tools") : nullptr;
+                    if (body.has("tool_choice") && body.at("tool_choice").is_string() &&
+                        body.at("tool_choice").as_string() == "none") tools = nullptr;
+                    tools_enabled = tools && tools->is_array() && !tools->arr.empty();
                     prompt_ids = engine.model.tokenizer().encode_chat(msgs, add_generation_prompt, et_set, et, effort, preserve_thinking, tools, &prompt_checkpoints);
                     expect_think = (et || (!et_set && effort != "off")) && effort != "off";
                     if (effort == "off" || (et_set && !et)) expect_think = false;
@@ -771,17 +776,24 @@ int main(int argc, char** argv) {
                               << " decode_tok_s=" << (r.gen_s > 0 ? double(r.completion_tokens) / r.gen_s : 0.0)
                               << " finish=" << r.finish_reason << "\n" << std::flush;
                     std::string created = std::to_string(epoch_now());
+                    std::string response_id = gen_id();
                     if (is_chat) {
-                        std::string msg = "{\"role\":\"assistant\",\"content\":\"" + Json::escape_string(r.content) + "\"";
+                        ToolCallParseResult parsed;
+                        parsed.content = r.content;
+                        if (tools_enabled) parsed = parse_qwen_tool_calls(r.content);
+                        const bool has_calls = !parsed.calls.empty();
+                        std::string msg = "{\"role\":\"assistant\",\"content\":";
+                        msg += parsed.content.empty() ? "null" : "\"" + Json::escape_string(parsed.content) + "\"";
+                        if (has_calls) msg += ",\"tool_calls\":" + tool_calls_json(parsed.calls, response_id);
                         if (!r.reasoning.empty()) msg += ",\"reasoning_content\":\"" + Json::escape_string(r.reasoning) + "\"";
                         msg += "}";
-                        std::string finish = r.finish_reason == "length" ? "length" : "stop";
-                        resp.body = "{\"id\":\"" + gen_id() + "\",\"object\":\"chat.completion\",\"created\":" + created +
+                        std::string finish = has_calls ? "tool_calls" : (r.finish_reason == "length" ? "length" : "stop");
+                        resp.body = "{\"id\":\"" + response_id + "\",\"object\":\"chat.completion\",\"created\":" + created +
                                     ",\"model\":\"" + Json::escape_string(args.served_name) + "\",\"choices\":[{\"index\":0,\"message\":" + msg +
                                     ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage_json(r.prompt_tokens, r.completion_tokens, r.prefix_reused_tokens) + "}";
                     } else {
                         std::string finish = r.finish_reason == "length" ? "length" : "stop";
-                        resp.body = "{\"id\":\"" + gen_id() + "\",\"object\":\"text_completion\",\"created\":" + created +
+                        resp.body = "{\"id\":\"" + response_id + "\",\"object\":\"text_completion\",\"created\":" + created +
                                     ",\"model\":\"" + Json::escape_string(args.served_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" +
                                     Json::escape_string(r.content) + "\",\"finish_reason\":\"" + finish + "\"}],\"usage\":" +
                                     usage_json(r.prompt_tokens, r.completion_tokens, r.prefix_reused_tokens) + "}";
@@ -790,7 +802,7 @@ int main(int argc, char** argv) {
                 }
 
                 resp.is_sse = true;
-                resp.sse_runner = [&, prompt_ids, prompt_checkpoints, max_new, scfg, stops, expect_think, is_chat, seed_opt](const std::function<bool(const std::string&)>& emit) {
+                resp.sse_runner = [&, prompt_ids, prompt_checkpoints, max_new, scfg, stops, expect_think, is_chat, seed_opt, tools_enabled](const std::function<bool(const std::string&)>& emit) {
                     std::string cid = gen_id();
                     std::string created = std::to_string(epoch_now());
                     std::string model_s = Json::escape_string(args.served_name);
@@ -802,6 +814,7 @@ int main(int argc, char** argv) {
                     }
                     bool first_delta = true;
                     auto emit_delta = [&](const std::string& content, const std::string& reasoning) -> bool {
+                        if (tools_enabled && !content.empty()) return true;
                         std::string delta = "{";
                         bool any_field = false;
                         if (first_delta) { delta += "\"role\":\"assistant\""; any_field = true; }
@@ -834,7 +847,33 @@ int main(int argc, char** argv) {
                               << " prefill_tok_s=" << (r.prefill_s > 0 ? double(r.prompt_tokens) / r.prefill_s : 0.0)
                               << " decode_tok_s=" << (r.gen_s > 0 ? double(r.completion_tokens) / r.gen_s : 0.0)
                               << " finish=" << r.finish_reason << "\n" << std::flush;
-                    std::string finish = r.finish_reason == "length" ? "length" : "stop";
+                    ToolCallParseResult parsed;
+                    parsed.content = r.content;
+                    bool has_calls = false;
+                    if (tools_enabled) {
+                        parsed = parse_qwen_tool_calls(r.content);
+                        has_calls = !parsed.calls.empty();
+                        auto send_final_delta = [&](const std::string& delta) {
+                            return emit("{\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created +
+                                        ",\"model\":\"" + model_s + "\",\"choices\":[{\"index\":0,\"delta\":" + delta +
+                                        ",\"finish_reason\":null}]}");
+                        };
+                        if (!parsed.content.empty()) {
+                            std::string delta = "{";
+                            if (first_delta) { delta += "\"role\":\"assistant\","; }
+                            delta += "\"content\":\"" + Json::escape_string(parsed.content) + "\"}";
+                            if (!send_final_delta(delta)) return;
+                            first_delta = false;
+                        }
+                        if (has_calls) {
+                            std::string delta = "{";
+                            if (first_delta) { delta += "\"role\":\"assistant\","; }
+                            delta += "\"tool_calls\":" + tool_calls_json(parsed.calls, cid, true) + "}";
+                            if (!send_final_delta(delta)) return;
+                            first_delta = false;
+                        }
+                    }
+                    std::string finish = has_calls ? "tool_calls" : (r.finish_reason == "length" ? "length" : "stop");
                     std::string end_chunk;
                     if (is_chat) {
                         end_chunk = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created +

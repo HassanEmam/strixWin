@@ -61,6 +61,7 @@ add_library(strixwin_core STATIC
     src/safetensors.cpp
     src/exl3.cpp
     src/tokenizer.cpp
+    src/tool_parser.cpp
     src/vk_context.cpp
     src/model.cpp
     src/dflash2.cpp

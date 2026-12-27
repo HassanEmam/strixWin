@@ -18,6 +18,9 @@ Build (MSVC + Ninja + Vulkan SDK `C:\VulkanSDK\1.4.357.0`):
   `powershell.exe -NoProfile -Command "& 'C:\Users\hassa\inference\strixWin\scripts\build.bat'; exit \$LASTEXITCODE"`
 - Always run the build in its own tool call after edits land — never combine `Edit`/`Write` and the dependent `Bash`
   build in the same tool block (parallel execution compiles pre-edit files).
+- Fresh setup/lifecycle scripts: `install.ps1` installs missing tools and builds; `download_models.py` downloads pinned,
+  resumable model/tokenizer/drafter artifacts into ignored `pack_cache/`; `start-server.ps1` starts a health-checked
+  background process; `stop-server.ps1` stops only the PID and executable recorded for that port.
 
 Benchmarks & weights discipline:
 - Microbenchmark weight buffers with **nonzero random data** and rotate non-overlapping offsets within allocation bounds;
@@ -60,7 +63,10 @@ Layout & pack cache:
   token per lane (`STRIXWIN_OLD_QSA_GQA=1` selects the non-overlapping-load `attn_qsa_pf` path; `STRIXWIN_OLD_PF_ATTN=1`
   opts out of both). GQA2 prefill uses FP16 mirrors of the FP32 K/V caches (`attn_qsa_gqa2_h16_pf`) to halve gathered
   cache traffic with bit-exact output; `STRIXWIN_OLD_QSA_H16=1` restores FP32 gathers and skips the mirrors. The mirrors
-  are included in prompt-prefix save/restore. All chunks with `M>=9` use this flash/online-softmax path; smaller decode
+  are included in prompt-prefix save/restore. Online-softmax output rescaling is skipped when all 16 row scales are
+  exactly 1; one thread reduces the stored scales between barriers. `STRIXWIN_OLD_QSA_RESCALE=1` restores unconditional
+  rescaling. The opt-in flag is bit 1 of attention push field `u12`; `u10` is the expansion mask-row offset and must
+  remain zero. All chunks with `M>=9` use this flash/online-softmax path; smaller decode
   chunks use `attn_qsa_fast` and the FP32 caches.
   `qsa_select_fast` retains exact binary-search top-k selection for small batches through 8,192 blocks. For `M>=64`,
   exact four-pass byte-histogram selection starts above 512 blocks (`STRIXWIN_OLD_QSA_EARLY_HIST=1` opts out); smaller
@@ -170,7 +176,9 @@ Layout & pack cache:
 - `--tokenizer_dir` defaults to `model_dir` if `tokenizer.json` exists there, else `.cyber-frost-stage` (HF snapshot of
   Cyber-Frost-EXL3 omits tokenizer files).
 - HTTP capabilities: native Qwen4 text templates support thinking options, tool schemas/calls, and resolved tool-result
-  ordering. `/v1/models` reports serving/model context lengths and distinguishes model vision capability from served
+  ordering. Tool-enabled responses parse wrapped `<tool_call>` and bare `<function=...>` markup into OpenAI
+  `message.tool_calls`/`delta.tool_calls` with `finish_reason="tool_calls"`; `tool_choice="none"` removes schemas and disables
+  parsing. `tools/test_tool_calls.py` covers real required calls, SSE, and none mode. `/v1/models` reports serving/model context lengths and distinguishes model vision capability from served
   modalities. `/metrics` exposes Prometheus request/token/time counters and aggregate/last-request throughput. The
   checkpoint has a vision config, but strixWin has no vision encoder or media-token pipeline; served modalities are text
   only and image/video/audio content parts are rejected with HTTP 400. Sampled requests with top-k 1–64 use two-stage

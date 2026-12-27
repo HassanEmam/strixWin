@@ -535,3 +535,21 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Prototyped a worker-thread queue with at most four greedy sessions, GPU exclusion against prefill, per-request streaming/cancellation, fixed-width groups, finished-row padding, and a group barrier preventing unconsumed-token overwrite. Cold-prefill isolation was used after warm-prefix interactions proved unsafe.
     - One fresh concurrent run produced exact outputs and **49.116 tok/s** end-to-end aggregate including prefill, but repeated runs still returned coherent alternative greedy sequences. Fixed grouping removed skipped-token corruption but did not restore repeatable serial-greedy equivalence.
     - The scheduler, CLI flag, HTTP tests, and request metrics changes were reverted. Existing single-session HTTP behavior and the accepted cache/MTP/DFlash paths remain unchanged.
+
+
+64. **OpenAI structured tool-call responses (2026-12-27, retained)**:
+    - SparkDash `tool-eval-bench` reported raw `<function=...>` content and zero-point initial scenarios. The native prompt renderer supported tool schemas, but HTTP responses never converted generated markup into OpenAI tool calls.
+    - Added a reusable parser for wrapped `<tool_call>...` and bare `<function=...>` blocks, multiple calls, surrounding prose, and typed JSON parameter values. Valid calls return unique IDs, stringified JSON arguments, and `finish_reason="tool_calls"`; pure calls use `content: null`. Malformed markup remains ordinary content. `tool_choice="none"` removes schemas and disables parsing.
+    - Tool-enabled SSE buffers generated content and emits structured `delta.tool_calls` instead of leaking raw markup. Non-tool requests retain incremental streaming.
+    - `test_core` covers wrapped, bare, multiple, typed, schema, and malformed cases. A real `tool_choice="required"` Paris weather request returned `get_weather({"city":"Paris"})` with `content: null` and `finish_reason="tool_calls"` in both non-streaming and SSE forms. `tools/test_tool_calls.py` and the complete HTTP suite passed. The SparkDash executable/package was not available in this shell, so its full 69-scenario suite was not rerun here.
+
+65. **Online-softmax no-op rescale elision (2026-12-27, retained exact)**:
+    - FP16 compact-index prefill previously multiplied every `sh_o` element by its row scale on every 32-token tile, including scales exactly equal to 1. Production now reduces the 16 stored scales between barriers and skips the whole output-rescaling pass when every scale is 1. `STRIXWIN_OLD_QSA_RESCALE=1` restores unconditional scaling.
+    - The experimental flag must use bit 1 of attention push field `u12`; field `u10` is already the expansion mask-row offset. An initial `u10` experiment corrupted real-model masks even though the isolated attention-only test passed; after moving the flag, complete 3K and 37K logit files matched the control byte for byte.
+    - At M=2,987 with 28K history, interleaved old/new attention measured **61.078/52.831 ms**, a **15.6%** improvement, with bit-exact output. The full suite of attention index, QK, softmax, and output checks passed.
+    - A cooled 37,002-token MTP A/B measured **35.9125 s / 1,030.34 tok/s** for the control and **35.1183 s / 1,053.64 tok/s** with elision, a **2.26%** throughput gain. Average background cores were **0.63/0.67**, top-1 logit stayed **19.2196**, and full logits were byte-identical.
+    - A changed-row-only variant was exact but slower (**63.225 versus 61.306 ms** baseline) and was removed. Ballot and shared-atomic prototypes were also removed; the retained barrier-only reduction avoids subgroup-vote and reset-race complexity.
+
+66. **Current exact and reduced-budget 37K comparison (2026-12-27)**:
+    - With rescale elision retained, a cooled 37,002-token MTP run using `STRIXWIN_QSA_PREFILL_BUDGET=1024` measured **32.6847 s / 1,132.09 tok/s** at **0.69** average background cores. The matched exact default measured **35.1183 s / 1,053.64 tok/s**, so the optional budget added **7.45%** throughput; versus the old exact control it was **9.85%** faster.
+    - Top-1 token remained **22**, while its logit changed from **19.2196** to **18.4048** because reduced attention is approximate. The setting remains opt-in, and decode is unchanged.

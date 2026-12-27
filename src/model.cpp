@@ -1673,6 +1673,7 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     AttnState& st = attn_states_[attn_slot];
     static const bool old_pf_attn = std::getenv("STRIXWIN_OLD_PF_ATTN") != nullptr;
     static const bool old_qsa_gqa = std::getenv("STRIXWIN_OLD_QSA_GQA") != nullptr;
+    static const bool old_qsa_rescale = std::getenv("STRIXWIN_OLD_QSA_RESCALE") != nullptr;
     uint32_t past_len = chunk_past_len_;
     uint32_t total_len = past_len + M;
 
@@ -1764,7 +1765,8 @@ void Model::forward_attn(const BlockWeights& w, uint32_t attn_slot, uint32_t M) 
     P16 at{};
     at.u[0] = M; at.u[1] = uint32_t(cfg.num_q_heads); at.u[2] = uint32_t(cfg.num_kv_heads); at.u[3] = uint32_t(cfg.head_dim);
     at.u[4] = past_len; at.u[5] = 0; at.u[6] = 0; at.u[7] = 0; at.u[8] = 0; at.u[9] = 0;
-    at.u[10] = 0; at.u[11] = mask_words; at.u[12] = 1;
+    at.u[10] = 0; at.u[11] = mask_words;
+    at.u[12] = 1u | ((make_h16 && !old_qsa_rescale) ? 2u : 0u);
     if (!old_qsa && !old_pf_attn && M >= 9u && cfg.head_dim == 256u && cfg.indexer_compress_ratio == 4) {
         at.u[13] = uint32_t(cfg.indexer_compress_ratio);
         if (!old_qsa_gqa && uint32_t(cfg.num_q_heads) == 8u * uint32_t(cfg.num_kv_heads)) {

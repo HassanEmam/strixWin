@@ -150,6 +150,7 @@ int main() try {
     auto bq = ctx.create_buffer(q.size()*4), bg = ctx.create_buffer(g.size()*4), bk = ctx.create_buffer(kc.size()*4), bv = ctx.create_buffer(vc.size()*4), bm = ctx.create_buffer(mask.size()*4);
     auto bo_pf = ctx.create_buffer(size_t(M)*NQ*HD*4), bo_new = ctx.create_buffer(size_t(M)*NQ*HD*4);
     auto bo_h16 = ctx.create_buffer(size_t(M)*NQ*HD*4);
+    auto bo_skip = ctx.create_buffer(size_t(M)*NQ*HD*4);
     auto bc = ctx.create_buffer(size_t(pairs)*4), bi = ctx.create_buffer(size_t(pairs)*index_stride*4), bvalid = ctx.create_buffer(size_t(pairs)*index_stride*4);
     auto bd0 = ctx.create_buffer(16), bd1 = ctx.create_buffer(16);
     ctx.upload(*bq, q.data(), q.size()*4); ctx.upload(*bg, g.data(), g.size()*4);
@@ -173,12 +174,32 @@ int main() try {
         best_new = std::min(best_new, ctx.last_gpu_submit_ms/5.0);
     }
     double best_h16 = 1e9;
+    p.u[12] = 1;
     for (int t = 0; t < 5; ++t) {
         ctx.begin_commands();
         for (int i = 0; i < 5; ++i) ctx.record_dispatch("attn_qsa_gqa2_h16_pf", p.u, 64, pairs, NK, 1, {{bq.get(),0},{bg.get(),0},{bkh.get(),0},{bvh.get(),0},{bo_h16.get(),0},{bm.get(),0},{bc.get(),0},{bi.get(),0},{bvalid.get(),0},{bd0.get(),0},{bd1.get(),0}});
         ctx.submit_and_wait();
         best_h16 = std::min(best_h16, ctx.last_gpu_submit_ms/5.0);
     }
+    auto run_h16 = [&](bool skip_rescale) {
+        p.u[12] = skip_rescale ? 3u : 1u;
+        auto& out = skip_rescale ? bo_skip : bo_h16;
+        ctx.begin_commands();
+        for (int i = 0; i < 5; ++i) ctx.record_dispatch("attn_qsa_gqa2_h16_pf", p.u, 64, pairs, NK, 1, {{bq.get(),0},{bg.get(),0},{bkh.get(),0},{bvh.get(),0},{out.get(),0},{bm.get(),0},{bc.get(),0},{bi.get(),0},{bvalid.get(),0},{bd0.get(),0},{bd1.get(),0}});
+        ctx.submit_and_wait();
+        return ctx.last_gpu_submit_ms/5.0;
+    };
+    double inter_old = 1e9, inter_skip = 1e9;
+    for (int t = 0; t < 8; ++t) {
+        if ((t & 1) == 0) {
+            inter_old = std::min(inter_old, run_h16(false));
+            inter_skip = std::min(inter_skip, run_h16(true));
+        } else {
+            inter_skip = std::min(inter_skip, run_h16(true));
+            inter_old = std::min(inter_old, run_h16(false));
+        }
+    }
+    p.u[12] = 1;
     double best_pf = 1e9;
     for (int t = 0; t < 5; ++t) {
         ctx.begin_commands();
@@ -186,13 +207,16 @@ int main() try {
         ctx.submit_and_wait();
         best_pf = std::min(best_pf, ctx.last_gpu_submit_ms/5.0);
     }
-    std::vector<float> pf(size_t(M)*NQ*HD), out(size_t(M)*NQ*HD), h16out(size_t(M)*NQ*HD);
+    std::vector<float> pf(size_t(M)*NQ*HD), out(size_t(M)*NQ*HD), h16out(size_t(M)*NQ*HD), skipout(size_t(M)*NQ*HD);
     ctx.download(*bo_pf, pf.data(), pf.size()*4); ctx.download(*bo_new, out.data(), out.size()*4); ctx.download(*bo_h16, h16out.data(), h16out.size()*4);
+    ctx.download(*bo_skip, skipout.data(), skipout.size()*4);
     double out_rel = rel_l2(pf, out);
     bool h16_exact = std::memcmp(out.data(), h16out.data(), out.size()*4) == 0;
+    bool skip_exact = std::memcmp(h16out.data(), skipout.data(), out.size()*4) == 0;
     std::printf("M=%u past=%u speed: attn_qsa_pf=%.3f ms expand2=%.3f ms attn_qsa_gqa2_pf=%.3f ms h16=%.3f ms (x%.2f, x%.2f with expand) out_rel=%.3e h16_bit_exact=%d\n",
                 M, past, best_pf, best_expand, best_new, best_h16, best_pf/best_new, best_pf/(best_new+best_expand), out_rel, h16_exact ? 1 : 0);
-    ok = ok && out_rel < 4e-4 && h16_exact;
+    std::printf("rescale skip: old=%.3f ms new=%.3f ms (x%.3f) bit_exact=%d\n", inter_old, inter_skip, inter_old/inter_skip, skip_exact ? 1 : 0);
+    ok = ok && out_rel < 4e-4 && h16_exact && skip_exact;
     std::printf("test_attn_pf: %s\n", ok ? "PASS" : "FAIL");
     std::fflush(stdout);
     std::_Exit(ok ? 0 : 1);
