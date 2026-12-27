@@ -474,3 +474,9 @@ The repositories and articles below were studied for design choices, pitfalls, a
     - Tested the existing server/benchmark path with `BENCH_CHUNK=8192`, 37,146–37,147-token MTP prompts, and the unchanged four-block submission boundary. Top-1 tokens remained 22/23/24, but chunk-dependent FP32 accumulation changed top-1 logits, as expected.
     - Three sequential seeds measured **1049.25 / 861.74 / 613.45 tok/s** at 8,192 and **1033.90 / 709.99 / 648.90 tok/s** at 4,096 after cooldowns. Both runs showed severe thermal drift; average background cores were **0.58/0.59**. The first-prompt difference was only 1.5%, later differences were inconsistent, and the 8,192 run slowed to 613 tok/s on its final seed.
     - These measurements do not establish an improvement beyond the noise/thermal floor. The default remains `chunk_size=4096`; no production code changed.
+
+
+55. **Large-M HC activation/conversion fusion (2026-12-27, rejected)**:
+    - Prototyped `f32_to_f16_silu4` to remove the standalone `act_vec` pass before HC-up WMMA. It used the same FP32 SiLU followed by one FP16 rounding, gated to eligible M>=16 WMMA paths with legacy fallbacks.
+    - The multiplication-by-0.25 and original division-by-4 shader forms both retained top token 22 but changed its logit from the control **19.9316 to 19.7787** on the 2,976-token MTP prompt. Thus the fused shader did not meet the exactness gate despite the algebraically equivalent expression.
+    - It also failed the performance gate: control wall time **2.8050 s / 1060.95 tok/s**, fused division form **2.8860 s / 1031.17 tok/s**. HC-up section time moved only **54.63 to 53.67 ms** in this pair. The implementation and shader were removed.
