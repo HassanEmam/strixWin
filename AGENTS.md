@@ -124,6 +124,8 @@ Layout & pack cache:
   The same inline-transform approach at MoE down K=512 was bit-exact but 4.9% slower. Sharing one FP16 conversion across
   paired prefill projections was neutral (1211.45 vs 1211.81 tok/s) and was removed rather than retained as complexity.
   Direct-global-B 16-row WMMA and broad eight-row GEMV were also slower; eight-row GEMV is retained only for the full-vocabulary head.
+  A bit-exact direct-global FP16 `W_code` down-projection sidecar was 1.46–1.68x slower than `moe_wmma5_b4` at M=128..1024
+  and was removed; the ~20 GB full-model memory expansion has no performance justification.
   M=16 wide K=2048 four-row GEMV was slower end to end despite isolated timings and remains on the 128-row WMMA tile.
   Wave-local MoE epilogue drains, double-buffered MoE A tiles, padded 20-half MoE B tiles, native-FP16 MoE A staging,
   and QSA exponential reuse were also slower or neutral; none are retained. Fusing the first long-QSA histogram into
