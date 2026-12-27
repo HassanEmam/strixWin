@@ -132,6 +132,7 @@ struct PleWeights {
 };
 
 class AsyncDiskWriter;
+class DFlash2;
 
 class Model {
 public:
@@ -170,6 +171,10 @@ public:
     std::vector<float> last_chunk_all_logits_;
 
     bool mtp_available() const { return has_mtp_; }
+    void enable_dflash2(const std::string& dir);
+    bool dflash2_available() const { return dflash2_ != nullptr; }
+    void set_dflash2_active(bool active) { dflash2_active_ = active; }
+    std::vector<int64_t> dflash2_round();
     void set_draft_vocab_cols(uint32_t v) { uint32_t cols = v / 128u * 128u; uint32_t ds = uint32_t((cfg.eos_token_id / 128) * 128); draft_tail_start_ = ds; draft_v_cols_ = (ds < cols) ? 0u : cols; }
     // Greedy generation; positive draft counts use exact MTP verification, while -2 selects lookup drafting.
     std::vector<int64_t> generate_greedy(const std::vector<int64_t>& prompt_ids, int max_new_tokens,
@@ -208,7 +213,10 @@ public:
     // CPU reference forward on a small prompt for verification (independent scalar math).
 
 private:
+    friend class DFlash2;
     VkContext ctx_;  // declared first so it is destroyed last (all GpuBuffers must die before device)
+    std::unique_ptr<DFlash2> dflash2_;
+    bool dflash2_active_ = true;
     void prof_section(const char* label, const std::function<void()>& fn);
     bool prof_active_ = false;
     std::unordered_map<std::string, double> prof_ms_;
@@ -228,7 +236,8 @@ private:
                           GpuBuffer* out_b, uint32_t out_b_off, uint32_t out_b_stride, uint32_t M,
                           bool barrier_after = true);
     void dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
-                      GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M);
+                      GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M,
+                      const GpuBuffer* weights = nullptr);
     void hc_mix(const HCRef& hc, uint32_t M);
     void hc_apply(const HCRef& hc, const GpuBuffer* sub_out, uint32_t sub_off, uint32_t M);
     void flush_hc_pending();

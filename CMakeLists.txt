@@ -63,6 +63,7 @@ add_library(strixwin_core STATIC
     src/tokenizer.cpp
     src/vk_context.cpp
     src/model.cpp
+    src/dflash2.cpp
     src/http_server.cpp
     "${SHADERS_HEADER}"
 )
@@ -107,6 +108,9 @@ target_link_libraries(dump_logits PRIVATE strixwin_core)
 
 add_executable(test_mtp tests/test_mtp.cpp)
 target_link_libraries(test_mtp PRIVATE strixwin_core)
+
+add_executable(test_dflash2 tests/test_dflash2.cpp)
+target_link_libraries(test_dflash2 PRIVATE strixwin_core)
 
 add_executable(bench_weff tests/bench_weff.cpp)
 target_link_libraries(bench_weff PRIVATE strixwin_core)

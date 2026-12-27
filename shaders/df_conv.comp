@@ -1,0 +1,22 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+layout(local_size_x = 256) in;
+void main() {
+    uint index = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    uint M = p.u0, D = p.u1, total = M * D;
+    if (index >= total) return;
+    uint row = index / D, d = index - row * D;
+    uint side = p.u3, groups = D / 16u, group = d / 16u;
+    uint pos = row & 7u;
+    float x = uintBitsToFloat(b0.data[index]);
+    float c0 = uintBitsToFloat(b3.data[p.u2 + (side * 2u) * D + d]) +
+               uintBitsToFloat(b2.data[row * (4u * groups) + (side * 2u) * groups + group]);
+    float c1 = uintBitsToFloat(b3.data[p.u2 + (side * 2u + 1u) * D + d]) +
+               uintBitsToFloat(b2.data[row * (4u * groups) + (side * 2u + 1u) * groups + group]);
+    float previous = pos == 0u ? 0.0 : uintBitsToFloat(b0.data[index - D]);
+    b1.data[index] = floatBitsToUint(c0 * x + c1 * previous);
+}

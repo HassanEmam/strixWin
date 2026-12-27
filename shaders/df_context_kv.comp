@@ -1,0 +1,35 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+layout(local_size_x = 128) in;
+shared float sh_x[128];
+shared float sh_red[128];
+void main() {
+    uint row = gl_WorkGroupID.x, head = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    uint layer = p.u0, start = p.u1, ring = p.u2;
+    float x = uintBitsToFloat(b0.data[row * 256u + head * 128u + tid]);
+    sh_x[tid] = x;
+    sh_red[tid] = x * x;
+    barrier();
+    for (uint step = 64u; step > 0u; step >>= 1u) {
+        if (tid < step) sh_red[tid] += sh_red[tid + step];
+        barrier();
+    }
+    float scale = inversesqrt(sh_red[0] / 128.0 + uintBitsToFloat(p.u4));
+    sh_x[tid] *= scale * uintBitsToFloat(b4.data[p.u3 + tid]);
+    barrier();
+    uint pos = (start + row) % ring;
+    uint out_base = layer * ring * 256u + pos * 256u + head * 128u;
+    if (tid < 64u) {
+        uint j = tid + 64u;
+        float angle = float(start + row) * pow(10000000.0, -2.0 * float(tid) / 128.0);
+        float c = cos(angle), s = sin(angle);
+        b2.data[out_base + tid] = floatBitsToUint(sh_x[tid] * c - sh_x[j] * s);
+        b2.data[out_base + j] = floatBitsToUint(sh_x[j] * c + sh_x[tid] * s);
+    }
+    b3.data[out_base + tid] = b1.data[row * 256u + head * 128u + tid];
+}

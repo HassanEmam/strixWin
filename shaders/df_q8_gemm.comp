@@ -1,0 +1,40 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+layout(local_size_x = 256) in;
+shared float sh[2048];
+float signed_byte(uint packed, uint shift) {
+    return float(int(packed << (24u - shift)) >> 24);
+}
+void main() {
+    uint n = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint M = p.u0, K = p.u1;
+    float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
+    for (uint word = tid; word < K / 4u; word += 256u) {
+        uint packed = b1.data[(p.u3 >> 2u) + n * (K / 4u) + word];
+        uint k = word * 4u;
+        for (uint j = 0u; j < 4u; ++j) {
+            float w = signed_byte(packed, j * 8u);
+            uint index = p.u5 + k + j;
+            a0 += w * uintBitsToFloat(b0.data[index]);
+            if (M > 1u) a1 += w * uintBitsToFloat(b0.data[index + p.u6]);
+            if (M > 2u) a2 += w * uintBitsToFloat(b0.data[index + 2u * p.u6]);
+            if (M > 3u) a3 += w * uintBitsToFloat(b0.data[index + 3u * p.u6]);
+            if (M > 4u) a4 += w * uintBitsToFloat(b0.data[index + 4u * p.u6]);
+            if (M > 5u) a5 += w * uintBitsToFloat(b0.data[index + 5u * p.u6]);
+            if (M > 6u) a6 += w * uintBitsToFloat(b0.data[index + 6u * p.u6]);
+            if (M > 7u) a7 += w * uintBitsToFloat(b0.data[index + 7u * p.u6]);
+        }
+    }
+    sh[tid] = a0; sh[256u + tid] = a1; sh[512u + tid] = a2; sh[768u + tid] = a3;
+    sh[1024u + tid] = a4; sh[1280u + tid] = a5; sh[1536u + tid] = a6; sh[1792u + tid] = a7;
+    barrier();
+    if (tid < M) {
+        float sum = 0.0;
+        for (uint i = 0u; i < 256u; ++i) sum += sh[tid * 256u + i];
+        b3.data[p.u7 + tid * p.u8 + n] = floatBitsToUint(sum * uintBitsToFloat(b2.data[p.u4 + n]));
+    }
+}

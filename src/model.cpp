@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "dflash2.hpp"
 #include "sampling_distribution.hpp"
 
 #include <algorithm>
@@ -223,6 +224,14 @@ uint32_t load_bits(const TensorView& tv) {
 
 Model::Model() = default;
 Model::~Model() { disk_writer_.reset(); }
+
+void Model::enable_dflash2(const std::string& dir) {
+    dflash2_ = std::make_unique<DFlash2>(*this, dir);
+}
+
+std::vector<int64_t> Model::dflash2_round() {
+    return dflash2_ ? dflash2_->speculative_round() : std::vector<int64_t>{};
+}
 
 void Model::load(const std::string& model_dir, const std::string& tokenizer_dir,
                  const std::string& pack_cache_dir, int max_ctx, int chunk_size, int device_index) {
@@ -1005,6 +1014,7 @@ void Model::reset_state() {
     for (auto& as : attn_states_) { as.pooled_done = 0; as.kv_h16_done = 0; }
     pos_ = 0;
     live_session_ = false;
+    if (dflash2_) dflash2_->reset();
     last_chunk_rows_ = 0;
     hist_tokens_.clear();
     mtp_kv_synced_pos_ = 0;
@@ -1271,15 +1281,17 @@ bool Model::exl3_linear_pair(const Exl3Ref& a, const Exl3Ref& b, const GpuBuffer
 }
 
 void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in_off, uint32_t in_stride,
-                         GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M) {
+                         GpuBuffer* out_buf, uint32_t out_off, uint32_t out_stride, uint32_t M,
+                         const GpuBuffer* weights) {
     if (M == 0) return;
+    const GpuBuffer* dense_weights = weights ? weights : dense_w_buf_.get();
     static const bool old_dense = std::getenv("STRIXWIN_OLD_DENSE") != nullptr;
     if (!old_dense && ((M <= 16u && r.N <= 64u) || (M <= 4u && r.N <= 256u))) {
         P16 dw{};
         dw.u[0] = M; dw.u[1] = r.K; dw.u[2] = r.N; dw.u[3] = in_off; dw.u[4] = r.w_off;
         dw.u[5] = out_off; dw.u[6] = in_stride; dw.u[7] = out_stride; dw.u[8] = r.N;
         ctx_.record_dispatch("dense_wg", dw.u, sizeof(dw.u), r.N, M, 1,
-                             {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
+                             {{in_buf, 0}, {dense_weights, 0}, {out_buf, 0}});
         return;
     }
     if (!old_dense && M > 16u && r.N <= 2048u) {
@@ -1287,7 +1299,7 @@ void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in
         ds.u[0] = M; ds.u[1] = r.K; ds.u[2] = r.N; ds.u[3] = in_off; ds.u[4] = r.w_off;
         ds.u[5] = out_off; ds.u[6] = in_stride; ds.u[7] = out_stride; ds.u[8] = r.N;
         ctx_.record_dispatch("dense_small", ds.u, sizeof(ds.u), (r.N + 127u) / 128u, M, 1,
-                             {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
+                             {{in_buf, 0}, {dense_weights, 0}, {out_buf, 0}});
         return;
     }
     if (r.N <= 4096u) {
@@ -1301,7 +1313,7 @@ void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in
             dg.u[0] = ms; dg.u[1] = r.K; dg.u[2] = r.N; dg.u[3] = in_off + mb * in_stride; dg.u[4] = r.w_off;
             dg.u[5] = ks_local; dg.u[6] = in_stride; dg.u[7] = 0; dg.u[8] = r.N;
             ctx_.record_dispatch("dense_gemv_reg", dg.u, sizeof(dg.u), (r.N + 63u) / 64u, ks_local, 1,
-                                 {{in_buf, 0}, {dense_w_buf_.get(), 0}, {part_scratch_buf_.get(), 0}});
+                                 {{in_buf, 0}, {dense_weights, 0}, {part_scratch_buf_.get(), 0}});
             P16 dr{};
             dr.u[0] = r.N; dr.u[1] = ms; dr.u[2] = 0; dr.u[3] = out_off + mb * out_stride;
             dr.u[4] = out_stride; dr.u[5] = ks_local;
@@ -1314,7 +1326,7 @@ void Model::dense_linear(const DenseRef& r, const GpuBuffer* in_buf, uint32_t in
     p.u[0] = M; p.u[1] = r.K; p.u[2] = r.N; p.u[3] = in_off; p.u[4] = r.w_off; p.u[5] = out_off;
     p.u[6] = in_stride; p.u[7] = out_stride; p.u[8] = r.N;
     ctx_.record_dispatch("dense_gemm", p.u, sizeof(p.u), (r.N + 63u) / 64u, (M + 15u) / 16u, 1,
-                         {{in_buf, 0}, {dense_w_buf_.get(), 0}, {out_buf, 0}});
+                         {{in_buf, 0}, {dense_weights, 0}, {out_buf, 0}});
 }
 
 void Model::build_hc_q8_weights() {
@@ -2199,6 +2211,7 @@ void Model::compute_ngram_rows(const std::vector<int64_t>& ids_chunk, uint32_t p
 void Model::forward_block(uint32_t block_idx, uint32_t M) {
     const BlockWeights& w = blocks_[block_idx];
     hc_mix(w.attn_hc, M);
+    if (dflash2_ && dflash2_active_) dflash2_->capture_tap(block_idx, M);
     if (!w.is_full_attn)
         forward_gdn(w, uint32_t(gdn_slot_of_block_[block_idx]), M);
     else
@@ -3515,7 +3528,8 @@ void Model::transfer_prompt_cache_state(bool save, PromptCacheState& cache) {
 
 void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool use_mtp, bool save_cache,
                                   bool host_logits, const std::vector<uint32_t>& checkpoints) {
-    static const bool cache_enabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") == nullptr;
+    static const bool cache_disabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") != nullptr;
+    const bool cache_enabled = !cache_disabled && !dflash2_;
     last_prefix_reuse_ = 0;
     if (prompt_ids.empty()) { reset_state(); return; }
     size_t reused = 0;
@@ -3577,7 +3591,8 @@ void Model::prepare_prompt_prefill(const std::vector<int64_t>& prompt_ids, bool 
 }
 
 void Model::save_generation_cache(bool use_mtp) {
-    static const bool cache_enabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") == nullptr;
+    static const bool cache_disabled = std::getenv("STRIXWIN_NO_PREFIX_CACHE") != nullptr;
+    const bool cache_enabled = !cache_disabled && !dflash2_;
     if (!cache_enabled || hist_tokens_.empty() || hist_tokens_.size() != size_t(pos_)) return;
     save_prompt_cache(hist_tokens_, use_mtp);
 }

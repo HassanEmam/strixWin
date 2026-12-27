@@ -154,6 +154,7 @@ Layout & pack cache:
     gate/up bits. `moe_xh_buf_` is sized `2*R*D` floats (double) and `xh_pair_buf_` is allocated; `moe_expert_gemv_wave_gu` binds gate
     `off_tab` at binding 1 and up `off_tab` at binding 8.
   - Prompt lookup (`--prompt_lookup`, off by default): greedy-only three-token suffix matching with at most three exact target-verified drafts and plain-decode fallback. It takes precedence over MTP and is intended for copy/tool workloads. Keep verification at M<=3: wider prototypes used different M=5..8 projection numerics and were not serial-greedy exact.
+  - Native DFlash2 (`--dflash2`, off by default): greedy-only five-layer Cyber-Frost drafter loaded directly from BF16 Safetensors (`--dflash2_dir`, default `pack_cache/cyber_dflash2`). Captures mixed reads at trunk blocks 20/24/28/32/36 (the +1 capture convention for checkpoint taps 19/23/27/31/35), maintains five projected K/V rings over 2,048 positions, runs an eight-row block with INT8 projections and top-16 selector, then target-verifies seven proposals in exact M<=3 chunks. Sampled requests retain sampled MTP. Prefix snapshots are disabled while DFlash is active. `STRIXWIN_DFLASH_FP32=1` selects FP32 draft projections.
   - QSA (`STRIXWIN_OLD_QSA=1` opt out): `qsa_select_fast` (`cr==4, n_heads==4, idx_hd==128, nb_complete<=8192`) and `attn_qsa_fast` +
     `attn_qsa_merge` (`head_dim==256, M<=8, nq<=32`, using `qsa_part_buf_`, push `u13=272, u14=4`, grid `(M, nq, 4)` for partials).
     `attn_qsa_fast` stays decode-only; prefill uses `attn_qsa_pf` as described above.

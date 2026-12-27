@@ -1,0 +1,11 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+layout(local_size_x = 256) in;
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= p.u0) return;
+    b0.data[i] = floatBitsToUint(uintBitsToFloat(b0.data[i]) + uintBitsToFloat(b1.data[i]));
+}

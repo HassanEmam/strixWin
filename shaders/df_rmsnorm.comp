@@ -1,0 +1,33 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+layout(local_size_x = 256) in;
+shared float sh_x[2048];
+shared float sh_red[256];
+void main() {
+    uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint D = p.u0, off = p.u1, mode = p.u2;
+    float eps = uintBitsToFloat(p.u3);
+    for (uint d = tid; d < D; d += 256u) {
+        float x = uintBitsToFloat(b0.data[row * D + d]);
+        if (mode != 0u) {
+            x += uintBitsToFloat(b3.data[row * D + d]);
+            b3.data[row * D + d] = floatBitsToUint(x);
+        }
+        sh_x[d] = x;
+    }
+    float sum = 0.0;
+    for (uint d = tid; d < D; d += 256u) sum += sh_x[d] * sh_x[d];
+    sh_red[tid] = sum;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) sh_red[tid] += sh_red[tid + step];
+        barrier();
+    }
+    float scale = inversesqrt(sh_red[0] / float(D) + eps);
+    for (uint d = tid; d < D; d += 256u)
+        b1.data[row * D + d] = floatBitsToUint(sh_x[d] * scale * uintBitsToFloat(b2.data[off + d]));
+}

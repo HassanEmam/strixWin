@@ -1,0 +1,50 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b5);
+DECL_RW_BUF(6, b6);
+layout(local_size_x = 128) in;
+shared float sh_x[128];
+shared float sh_red[128];
+void main() {
+    uint row = gl_WorkGroupID.x, which = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    uint past = p.u0, layer = p.u1;
+    bool is_q = which < 16u;
+    uint head = is_q ? which : which - 16u;
+    uint in_index = is_q ? row * 2048u + head * 128u + tid : row * 256u + head * 128u + tid;
+    float x = uintBitsToFloat(is_q ? b0.data[in_index] : b1.data[in_index]);
+    sh_x[tid] = x;
+    sh_red[tid] = x * x;
+    barrier();
+    for (uint step = 64u; step > 0u; step >>= 1u) {
+        if (tid < step) sh_red[tid] += sh_red[tid + step];
+        barrier();
+    }
+    float scale = inversesqrt(sh_red[0] / 128.0 + uintBitsToFloat(p.u4));
+    uint norm_off = is_q ? p.u2 : p.u3;
+    sh_x[tid] *= scale * uintBitsToFloat(b6.data[norm_off + tid]);
+    barrier();
+    if (tid < 64u) {
+        uint j = tid + 64u;
+        float angle = float(past + row) * pow(10000000.0, -2.0 * float(tid) / 128.0);
+        float c = cos(angle), s = sin(angle);
+        float lo = sh_x[tid] * c - sh_x[j] * s;
+        float hi = sh_x[j] * c + sh_x[tid] * s;
+        if (is_q) {
+            b3.data[row * 2048u + head * 128u + tid] = floatBitsToUint(lo);
+            b3.data[row * 2048u + head * 128u + j] = floatBitsToUint(hi);
+        } else {
+            uint out_base = layer * 2048u * 256u + ((past + row) & 2047u) * 256u + head * 128u;
+            b4.data[out_base + tid] = floatBitsToUint(lo);
+            b4.data[out_base + j] = floatBitsToUint(hi);
+        }
+    }
+    if (!is_q) {
+        uint out_base = layer * 2048u * 256u + ((past + row) & 2047u) * 256u + head * 128u;
+        b5.data[out_base + tid] = b2.data[in_index];
+    }
+}

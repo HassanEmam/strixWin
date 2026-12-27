@@ -1,0 +1,48 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+layout(local_size_x = 32) in;
+shared float sh_score[2056];
+shared float sh_max;
+shared float sh_sum;
+void main() {
+    uint row = gl_WorkGroupID.x, head = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x;
+    uint past = p.u0, layer = p.u1;
+    uint start = past > 2048u ? past - 2048u : 0u;
+    uint end = past + row;
+    uint count = end - start + 1u;
+    uint kv_head = head / 8u;
+    for (uint i = lane; i < count; i += 32u) {
+        uint pos = start + i;
+        uint base = layer * 2048u * 256u + (pos & 2047u) * 256u + kv_head * 128u;
+        float dot = 0.0;
+        for (uint d = 0u; d < 128u; ++d)
+            dot += uintBitsToFloat(b0.data[row * 2048u + head * 128u + d]) * uintBitsToFloat(b1.data[base + d]);
+        sh_score[i] = dot * 0.08838834765;
+    }
+    barrier();
+    if (lane == 0u) {
+        float mx = -3.402823466e38;
+        for (uint i = 0u; i < count; ++i) mx = max(mx, sh_score[i]);
+        float sum = 0.0;
+        for (uint i = 0u; i < count; ++i) {
+            sh_score[i] = exp(sh_score[i] - mx);
+            sum += sh_score[i];
+        }
+        sh_max = mx;
+        sh_sum = sum;
+    }
+    barrier();
+    for (uint d = lane * 4u; d < lane * 4u + 4u; ++d) {
+        float accum = 0.0;
+        for (uint i = 0u; i < count; ++i) {
+            uint pos = start + i;
+            uint base = layer * 2048u * 256u + (pos & 2047u) * 256u + kv_head * 128u;
+            accum += sh_score[i] * uintBitsToFloat(b2.data[base + d]);
+        }
+        b3.data[row * 2048u + head * 128u + d] = floatBitsToUint(accum / sh_sum);
+    }
+}

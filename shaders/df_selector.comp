@@ -1,0 +1,37 @@
+#version 460
+#include "common.glsl"
+DECL_RW_BUF(0, b0);
+DECL_RW_BUF(1, b1);
+DECL_RW_BUF(2, b2);
+DECL_RW_BUF(3, b3);
+DECL_RW_BUF(4, b4);
+DECL_RW_BUF(5, b5);
+DECL_RW_BUF(6, b6);
+layout(local_size_x = 32) in;
+shared uint sh_previous;
+shared float sh_score[16];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) sh_previous = 0u;
+    barrier();
+    for (uint slot = 0u; slot < 7u; ++slot) {
+        if (lane < 16u) {
+            uint previous = slot == 0u ? b5.data[0] : b2.data[(slot - 1u) * 16u + sh_previous];
+            uint current = b2.data[slot * 16u + lane];
+            float dot = 0.0;
+            for (uint r = 0u; r < 256u; ++r)
+                dot += uintBitsToFloat(b0.data[previous * 256u + r]) * uintBitsToFloat(b4.data[slot * 256u + r]) *
+                       uintBitsToFloat(b1.data[current * 256u + r]);
+            sh_score[lane] = uintBitsToFloat(b3.data[slot * 16u + lane]) + dot;
+        }
+        barrier();
+        if (lane == 0u) {
+            uint best = 0u;
+            for (uint i = 1u; i < 16u; ++i)
+                if (sh_score[i] > sh_score[best]) best = i;
+            sh_previous = best;
+            b6.data[slot] = b2.data[slot * 16u + best];
+        }
+        barrier();
+    }
+}

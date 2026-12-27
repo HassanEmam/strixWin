@@ -85,6 +85,7 @@ prefill without the shared-mask or reduced-budget approximations.
   - `STRIXWIN_DRAFT_TOKENS`: default draft count for `--mtp` (default `2`).
   - `STRIXWIN_DRAFT_VOCAB`: draft head vocabulary slice size in columns, multiple of 128 (default `98304`; `0` = full vocab).
   - `--prompt_lookup` / `--prompt-lookup`: opt in to exact greedy suffix lookup for copy-heavy workloads. It searches the last three committed tokens, verifies at most three proposals with the target model, and falls back to plain decode when no match exists. This takes precedence over `--mtp`; general prose is usually faster with MTP, while repeated code/tool output benefits from lookup.
+  - `--dflash2`: opt in to the native Vulkan Cyber-Frost DFlash2 drafter for greedy requests. It uses the BF16 Safetensors checkpoint in `pack_cache/cyber_dflash2` (override with `--dflash2_dir`), INT8 draft projections, a 2,048-token context ring, seven proposals, and exact target verification in chunks of at most three rows. Sampled requests retain sampled MTP. DFlash currently disables prompt-prefix snapshots while active. `STRIXWIN_DFLASH_FP32=1` bypasses INT8 draft projections for A/B.
   - `STRIXWIN_NE_FP16=1`: force non-expert linears on pre-decoded FP16 `W_eff` (`weff_gemv_b4` / `weff_gemm_t64`) instead of the default
     wave trellis GEMV for `M <= 4` (`exl3_gemv_wave`).
   - `STRIXWIN_EXL3_TRELLIS=1`: run non-expert linears from trellis GEMV for all `M` (default uses wave trellis GEMV for `M <= 4` and FP16 tiled GEMM for `M >= 64`).

@@ -34,6 +34,8 @@ struct Args {
     int max_new_tokens = 512;
     int num_draft_tokens = 0;
     bool prompt_lookup = false;
+    bool dflash2 = false;
+    std::string dflash2_dir;
     double temperature = 1.0;
     double top_p = 0.95;
     int top_k = 20;
@@ -69,6 +71,8 @@ Args parse_args(int argc, char** argv) {
         else if (s == "--num_draft_tokens" || s == "--num-draft-tokens" || s == "--mtp_draft") a.num_draft_tokens = std::stoi(need(i));
         else if (s == "--mtp") a.num_draft_tokens = std::getenv("STRIXWIN_DRAFT_TOKENS") ? std::atoi(std::getenv("STRIXWIN_DRAFT_TOKENS")) : 2;
         else if (s == "--prompt_lookup" || s == "--prompt-lookup") a.prompt_lookup = true;
+        else if (s == "--dflash2") a.dflash2 = true;
+        else if (s == "--dflash2_dir" || s == "--dflash2-dir") a.dflash2_dir = need(i);
         else if (s == "--temperature") a.temperature = std::stod(need(i));
         else if (s == "--top_p") a.top_p = std::stod(need(i));
         else if (s == "--top_k") a.top_k = std::stoi(need(i));
@@ -90,6 +94,7 @@ Args parse_args(int argc, char** argv) {
         else a.tokenizer_dir = "C:/Users/hassa/inference/.cyber-frost-stage";
     }
     if (a.pack_cache.empty()) a.pack_cache = "C:/Users/hassa/inference/strixWin/pack_cache";
+    if (a.dflash2_dir.empty()) a.dflash2_dir = a.pack_cache + "/cyber_dflash2";
     return a;
 }
 
@@ -372,9 +377,11 @@ struct Engine {
         out.finish_reason = "length";
 
         bool greedy = (scfg.temperature <= 1e-5);
+        bool use_dflash_greedy = (greedy && args.dflash2 && model.dflash2_available());
+        model.set_dflash2_active(use_dflash_greedy);
         bool gpu_sample = (!greedy && scfg.top_k > 0 && scfg.top_k <= 64 && !std::getenv("STRIXWIN_OLD_SAMPLING"));
-        bool use_lookup_greedy = (greedy && args.prompt_lookup);
-        bool use_mtp = (!use_lookup_greedy && args.num_draft_tokens > 0 && model.mtp_available());
+        bool use_lookup_greedy = (greedy && args.prompt_lookup && !use_dflash_greedy);
+        bool use_mtp = (!use_dflash_greedy && !use_lookup_greedy && args.num_draft_tokens > 0 && model.mtp_available());
         bool use_mtp_greedy = (greedy && use_mtp);
         bool use_mtp_sampled = (!greedy && use_mtp && scfg.top_k > 0 && scfg.top_k <= 64 &&
                                 std::getenv("STRIXWIN_NO_SAMPLED_MTP") == nullptr);
@@ -384,7 +391,7 @@ struct Engine {
         int64_t mtp_first_tok = -1;
         model.prepare_prompt_prefill(prompt_ids, use_mtp, false, use_mtp_sampled || (!greedy && !gpu_sample), checkpoints);
         out.prefix_reused_tokens = model.last_prefix_reuse();
-        if (use_mtp_greedy || use_lookup_greedy) {
+        if (use_dflash_greedy || use_mtp_greedy || use_lookup_greedy) {
             mtp_first_tok = model.mtp_begin_greedy();
         } else if (use_mtp_sampled) {
             mtp_first_tok = model.mtp_begin_sampled(scfg, active_rng);
@@ -454,7 +461,20 @@ struct Engine {
             prompt_cache_saved = true;
         };
 
-        if (use_lookup_greedy) {
+        if (use_dflash_greedy) {
+            if (mtp_first_tok >= 0) handle_tok(mtp_first_tok);
+            save_prompt_after_first();
+            while (out.completion_tokens < max_new && out.finish_reason == "length") {
+                auto batch = model.dflash2_round();
+                if (batch.empty()) { out.finish_reason = "length"; break; }
+                bool stop = false;
+                for (int64_t tok : batch) {
+                    if (!handle_tok(tok)) { stop = true; break; }
+                    if (out.completion_tokens >= max_new) break;
+                }
+                if (stop) break;
+            }
+        } else if (use_lookup_greedy) {
             int64_t current_tok = mtp_first_tok;
             if (current_tok >= 0) handle_tok(current_tok);
             save_prompt_after_first();
@@ -610,6 +630,7 @@ int main(int argc, char** argv) {
         Model& model = engine.model;
         std::cout << "[strixwin] loading model from " << args.model_dir << "\n" << std::flush;
         model.load(args.model_dir, args.tokenizer_dir, args.pack_cache, args.max_ctx, args.chunk_size, -1);
+        if (args.dflash2) model.enable_dflash2(args.dflash2_dir);
 
         if (args.mode == "generate" || args.mode == "bench") {
             std::vector<ChatMessage> msgs;
