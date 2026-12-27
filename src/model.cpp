@@ -3127,7 +3127,7 @@ size_t Model::restore_disk_prompt_cache(const std::vector<int64_t>& prompt_ids, 
         DiskPromptHeader header{};
         in.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (!in || std::memcmp(header.magic, "SWPC0001", 8) != 0 ||
-            header.model_hash != prompt_disk_model_hash_ || header.use_mtp != uint32_t(use_mtp) ||
+            header.model_hash != prompt_disk_model_hash_ || (header.use_mtp != uint32_t(use_mtp) && !header.use_mtp) ||
             header.ids_count == 0 || header.ids_count > prompt_ids.size() || header.pos != header.ids_count ||
             header.gdn_count != gdn_states_.size() || header.attn_count != attn_states_.size() ||
             header.attn_count > 16 || header.logits_count != size_t(cfg.vocab_size) ||
@@ -3312,7 +3312,7 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
     prompt_caches_.resize(prefix_cache_entries());
     PromptCacheState* selected = nullptr;
     for (auto& entry : prompt_caches_) {
-        if (!entry.valid || entry.use_mtp != use_mtp || entry.ids.empty() || entry.ids.size() > prompt_ids.size()) continue;
+        if (!entry.valid || (entry.use_mtp != use_mtp && !entry.use_mtp) || entry.ids.empty() || entry.ids.size() > prompt_ids.size()) continue;
         if (!std::equal(entry.ids.begin(), entry.ids.end(), prompt_ids.begin())) continue;
         if (!selected || entry.ids.size() > selected->ids.size() ||
             (entry.ids.size() == selected->ids.size() && entry.last_used > selected->last_used)) selected = &entry;
@@ -3345,7 +3345,7 @@ size_t Model::restore_prompt_cache(const std::vector<int64_t>& prompt_ids, bool 
 }
 
 bool Model::live_prefix_match(const std::vector<int64_t>& prompt_ids, bool use_mtp) const {
-    if (!live_session_ || live_use_mtp_ != use_mtp || pos_ == 0) return false;
+    if (!live_session_ || (live_use_mtp_ != use_mtp && !live_use_mtp_) || pos_ == 0) return false;
     if (hist_tokens_.size() != size_t(pos_) || prompt_ids.size() < hist_tokens_.size()) return false;
     return std::equal(hist_tokens_.begin(), hist_tokens_.end(), prompt_ids.begin());
 }

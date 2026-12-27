@@ -83,7 +83,8 @@ Layout & pack cache:
   sequence; otherwise the longest exact saved-prefix match restores GDN/PLE state, used attention ranges, logits, and
   MTP stacks, then prefill only the suffix. After generation the processed token sequence is saved as an additional
   cache entry so later turns can skip re-prefilling the previous completion. Short prompts below 2,048 tokens do not
-  evict longer cached sessions. Cache mode must match MTP use. FP16 K/V mirrors are filled for any decode-written
+  evict longer cached sessions. Plain requests may restore MTP snapshots because their complete trunk state is valid;
+  MTP requests require MTP snapshots because plain entries lack draft history. FP16 K/V mirrors are filled for any decode-written
   range before compact-index prefill attention. Serving TTFT records the first token before the
   prompt-prefix snapshot is copied, and greedy serving uses GPU argmax without downloading the full vocabulary first.
   Attention cache buffers grow with used length. Cached entries store FP32 K/V and indexer state; FP16 mirrors are
